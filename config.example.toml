@@ -1,0 +1,15 @@
+# WebMap2 configuration example
+# Override path via WEBMAP_CONFIG environment variable
+
+[server]
+host = "127.0.0.1"
+port = 8765
+
+[storage]
+projects_dir = "./projects"
+
+[analysis]
+node_bin = "node"
+timeout_sec = 20
+max_body_bytes = 5242880
+max_js_url_strings = 300

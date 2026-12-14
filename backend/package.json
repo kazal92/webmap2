@@ -1,0 +1,12 @@
+{
+  "name": "webmap2-backend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WebMap2 backend JS AST analyzer and static UI vendor libraries",
+  "dependencies": {
+    "@babel/parser": "^7.26.0",
+    "@babel/traverse": "^7.26.0",
+    "cytoscape": "^3.30.2",
+    "prismjs": "^1.29.0"
+  }
+}

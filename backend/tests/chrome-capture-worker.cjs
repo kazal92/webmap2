@@ -1,0 +1,182 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  UPLOAD_CONCURRENCY,
+  RECORD_TIMEOUT_MS,
+  siteDomain,
+  inCaptureScope,
+  createUploadQueue,
+  RequestTracker,
+  WebSocketTracker,
+} = require("../../chrome-capture-extension/worker.js");
+
+test("2-level ccTLD siteDomain and inCaptureScope", () => {
+  assert.equal(siteDomain("app.example.co.kr"), "example.co.kr");
+  assert.equal(siteDomain("auth.gov.uk"), "auth.gov.uk");
+  assert.equal(siteDomain("api.corp.co.jp"), "corp.co.jp");
+  assert.equal(siteDomain("127.0.0.1"), "127.0.0.1");
+
+  assert.equal(
+    inCaptureScope("https://api.example.co.kr/v2/users", "https://app.example.co.kr", true),
+    true
+  );
+  assert.equal(
+    inCaptureScope("https://evil-example.co.kr/v2/users", "https://app.example.co.kr", true),
+    false
+  );
+  assert.equal(
+    inCaptureScope("https://api.example.co.kr/v2/users", "https://app.example.co.kr", false),
+    false
+  );
+  assert.equal(
+    inCaptureScope("https://co.kr/evil", "https://co.kr", true),
+    true
+  );
+  assert.equal(
+    inCaptureScope("https://other.co.kr/evil", "https://co.kr", true),
+    false
+  );
+});
+
+test("uploadQueue enforces UPLOAD_CONCURRENCY=4 and timeoutMs", async () => {
+  assert.equal(UPLOAD_CONCURRENCY, 4);
+  assert.equal(RECORD_TIMEOUT_MS, 30000);
+
+  let current = 0;
+  let maxSeen = 0;
+  const queue = createUploadQueue({
+    concurrency: UPLOAD_CONCURRENCY,
+    timeoutMs: 2000,
+    uploader: async (payload) => {
+      current += 1;
+      if (current > maxSeen) maxSeen = current;
+      await new Promise((r) => setTimeout(r, 25));
+      current -= 1;
+      return payload.id;
+    },
+  });
+
+  const jobs = Array.from({ length: 12 }, (_, i) => queue.enqueue({ id: i }));
+  const results = await Promise.all(jobs);
+  await queue.drain();
+
+  assert.equal(maxSeen <= 4, true);
+  assert.equal(maxSeen >= 2, true);
+  assert.equal(results.length, 12);
+  assert.equal(queue.stats().completed, 12);
+
+  // Timeout abort check
+  const slowQueue = createUploadQueue({
+    concurrency: 2,
+    timeoutMs: 30,
+    uploader: (_payload, { signal }) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+  });
+  await assert.rejects(() => slowQueue.enqueue({ id: 1 }), /aborted/);
+});
+
+test("RequestTracker correlates wire_request_headers and redirect hops", () => {
+  const tracker = new RequestTracker();
+
+  tracker.onRequestWillBeSent({
+    requestId: "req-1",
+    timestamp: 100.0,
+    type: "Document",
+    initiator: { url: "https://app.example.co.kr/" },
+    request: {
+      url: "https://app.example.co.kr/login",
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      postData: "user=admin",
+    },
+  });
+
+  tracker.onRequestWillBeSentExtraInfo({
+    requestId: "req-1",
+    headers: { Cookie: "SESSION=secret123", "X-Real-Wire": "1" },
+  });
+
+  tracker.onRequestWillBeSent({
+    requestId: "req-1",
+    timestamp: 100.05,
+    type: "Document",
+    redirectResponse: {
+      status: 302,
+      headers: { Location: "https://app.example.co.kr/dashboard" },
+    },
+    request: {
+      url: "https://app.example.co.kr/dashboard",
+      method: "GET",
+      headers: {},
+    },
+  });
+
+  tracker.onResponseReceived({
+    requestId: "req-1",
+    timestamp: 100.12,
+    type: "Document",
+    response: {
+      status: 200,
+      mimeType: "text/html",
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    },
+  });
+
+  const rec = tracker.consumeRecord("req-1", "<html>OK</html>");
+  assert.equal(rec.url, "https://app.example.co.kr/dashboard");
+  assert.equal(rec.method, "GET");
+  assert.equal(rec.status, 200);
+  assert.equal(rec.wire_request_headers.Cookie, "SESSION=secret123");
+  assert.equal(rec.redirect_chain.length, 1);
+  assert.equal(rec.redirect_chain[0].status, 302);
+  assert.equal(rec.redirect_chain[0].url, "https://app.example.co.kr/login");
+});
+
+test("ws:// and wss:// scope and WebSocketTracker CDP frame correlation", () => {
+  assert.equal(
+    inCaptureScope("wss://app.example.co.kr/ws", "https://app.example.co.kr", false),
+    true
+  );
+  assert.equal(
+    inCaptureScope("wss://chat.example.co.kr/ws", "https://app.example.co.kr", true),
+    true
+  );
+  assert.equal(
+    inCaptureScope("wss://evil-example.co.kr/ws", "https://app.example.co.kr", true),
+    false
+  );
+
+  const wsTracker = new WebSocketTracker();
+  wsTracker.onWebSocketCreated({ requestId: "ws-9", url: "wss://chat.example.co.kr/live" });
+  const sent = wsTracker.onWebSocketFrameSent({
+    requestId: "ws-9",
+    response: { opcode: 1, payloadData: '{"type":"auth","token":"x"}' },
+  });
+  assert.equal(sent.protocol, "ws");
+  assert.equal(sent.direction, "sent");
+  assert.equal(sent.url, "wss://chat.example.co.kr/live");
+
+  const recv = wsTracker.onWebSocketFrameReceived({
+    requestId: "ws-9",
+    response: { opcode: 1, payloadData: '{"ok":true}' },
+  });
+  assert.equal(recv.direction, "received");
+
+  wsTracker.onWebSocketClosed({ requestId: "ws-9" });
+  assert.equal(
+    wsTracker.onWebSocketFrameSent({ requestId: "ws-9", response: { opcode: 1, payloadData: "x" } }),
+    null
+  );
+
+  const sse = wsTracker.onEventSourceMessageReceived(
+    { requestId: "sse-1", eventName: "update", data: '{"v":2}' },
+    "https://chat.example.co.kr/stream"
+  );
+  assert.equal(sse.protocol, "sse");
+  assert.equal(sse.event_type, "update");
+});

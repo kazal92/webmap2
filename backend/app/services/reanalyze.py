@@ -1,0 +1,301 @@
+"""Full reanalysis orchestration for stored JS and HTML documents."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from urllib.parse import urlsplit
+
+from ..analyzers.html_analyzer import analyze_html_document
+from ..analyzers.js_parser import analyze_js_code
+from ..analyzers.route_catalog import is_noise_target, normalize_path_template, resolve_target_url
+from ..launcher_config import AnalysisConfig
+from ..settings import host_of, in_capture_scope, origin_of, site_domain
+from ..store.audit_store import clear_target_findings, upsert_finding
+from ..store.project_store import ProjectStore
+from ..store.route_store import add_location, ensure_site, upsert_route
+from ..store.script_store import (
+    clear_script_locations,
+    get_script_in_project,
+    recompute_site_route_flags,
+    update_script_analysis,
+)
+from ..store.sqlite_base import db_session
+
+SAST_SCHEMA_VERSION = 3
+
+
+def persist_analysis_output(
+    conn,
+    *,
+    script: dict[str, Any],
+    analysis_res: dict[str, Any],
+    scope_origin: str,
+    include_subdomains: bool,
+) -> dict[str, int]:
+    """Persist JS/HTML analyzer refs & strings into target-origin routes and locations."""
+    source_site_id = script["site_id"]
+    script_id = script["id"]
+    page_url = script["url"]
+    refs_added = 0
+    strings_added = 0
+
+    affected_sites = set(clear_script_locations(conn, script_id))
+    affected_sites.add(source_site_id)
+
+    all_items = list(analysis_res.get("refs", [])) + list(analysis_res.get("strings", []))
+    for item in all_items:
+        raw_target = (item.get("raw_target") or "").strip()
+        base_url = (item.get("base_url") or "").strip()
+        ref_kind = (item.get("ref_kind") or "STRING").upper()
+        if is_noise_target(raw_target, has_base_url=bool(base_url)):
+            continue
+
+        resolved_url = resolve_target_url(raw_target, base_url=base_url, page_url=page_url)
+        if not resolved_url or is_noise_target(resolved_url):
+            continue
+
+        if scope_origin and not in_capture_scope(resolved_url, scope_origin, include_subdomains):
+            continue
+
+        target_origin = origin_of(resolved_url)
+        if not target_origin:
+            continue
+
+        target_site = ensure_site(conn, target_origin)
+        target_site_id = target_site["id"]
+        affected_sites.add(target_site_id)
+
+        parsed = urlsplit(resolved_url)
+        path_tpl = normalize_path_template(parsed.path or "/")
+        method = (item.get("method") or "GET").upper()
+        fields = [str(f) for f in (item.get("fields") or []) if str(f).strip()]
+        query_fields = [str(f) for f in (item.get("query_fields") or []) if str(f).strip()]
+
+        params_payload: dict[str, list[str]] = {}
+        if query_fields:
+            params_payload["query"] = query_fields
+        if fields:
+            bucket = "form" if ref_kind == "FORM" else "js"
+            params_payload[bucket] = fields
+
+        route_id = upsert_route(
+            conn,
+            site_id=target_site_id,
+            path_template=path_tpl,
+            method=method,
+            source_flag=ref_kind,
+            params=params_payload,
+            increment_hit=False,
+        )
+        add_location(
+            conn,
+            site_id=target_site_id,
+            route_id=route_id,
+            script_id=script_id,
+            source_site_id=source_site_id,
+            ref_kind=ref_kind,
+            method=method,
+            raw_target=raw_target,
+            resolved_url=resolved_url,
+            line=int(item.get("line", 1)),
+            col=int(item.get("col", 0)),
+            end_line=int(item.get("end_line", item.get("line", 1))),
+            end_col=int(item.get("end_col", item.get("col", 0))),
+            start_offset=int(item.get("start_offset", 0)),
+            end_offset=int(item.get("end_offset", 0)),
+            snippet=str(item.get("snippet", "")),
+            callee=str(item.get("callee", "")),
+            fields=fields,
+            query_fields=query_fields,
+            confidence=str(item.get("confidence", "medium")),
+        )
+        if ref_kind == "STRING":
+            strings_added += 1
+        else:
+            refs_added += 1
+
+    for sid in affected_sites:
+        recompute_site_route_flags(conn, sid)
+
+    # Persist client DOM SAST hints for this script/HTML document
+    clear_target_findings(conn, source_site_id, "script", script_id, category="sast")
+    is_vendor = bool(script.get("is_vendor"))
+    for hint in analysis_res.get("sast_hints", []):
+        upsert_finding(
+            conn,
+            site_id=source_site_id,
+            category="sast",
+            rule_id=str(hint.get("rule_id") or "sast_hint"),
+            severity=str(hint.get("severity") or "medium"),
+            title=str(hint.get("title") or "클라이언트 보안 힌트"),
+            detail=str(hint.get("detail") or ""),
+            target_kind="script",
+            target_id=script_id,
+            target_url=page_url,
+            is_vendor=is_vendor,
+            line=int(hint.get("line", 1)),
+            col=int(hint.get("col", 0)),
+            start_offset=int(hint.get("start_offset", 0)),
+            end_offset=int(hint.get("end_offset", 0)),
+            snippet=str(hint.get("snippet", "")),
+            masked_value=str(hint.get("rule_id") or ""),
+            engine="babel-ast",
+            metadata={"source_kind": script.get("source_kind", "js")},
+        )
+
+    return {"refs_added": refs_added, "strings_added": strings_added}
+
+
+def analyze_single_script_sync(
+    project_store: ProjectStore,
+    *,
+    project_id: str,
+    script_id: str,
+    analysis_cfg: AnalysisConfig,
+    scope_origin: str = "",
+    include_subdomains: bool = True,
+) -> dict[str, Any]:
+    """Run static analyzer on one stored script/HTML document and persist results."""
+    db_path = project_store.db_path(project_id)
+    with db_session(db_path) as conn:
+        script = get_script_in_project(conn, script_id)
+    if not script:
+        return {"status": "missing", "refs_added": 0, "strings_added": 0}
+
+    eff_scope = scope_origin or script["origin"]
+    try:
+        if script["source_kind"] == "html":
+            res = analyze_html_document(
+                script["content"],
+                page_url=script["url"],
+                node_bin=analysis_cfg.node_bin,
+                timeout_sec=analysis_cfg.timeout_sec,
+                max_string_refs=analysis_cfg.max_js_url_strings,
+            )
+        else:
+            res = analyze_js_code(
+                script["content"],
+                url=script["url"],
+                node_bin=analysis_cfg.node_bin,
+                timeout_sec=analysis_cfg.timeout_sec,
+                max_string_refs=analysis_cfg.max_js_url_strings,
+            )
+    except Exception as exc:
+        with db_session(db_path) as conn:
+            update_script_analysis(
+                conn,
+                script_id,
+                status="error",
+                limited=False,
+                analysis_data={},
+                error_text=str(exc),
+            )
+        return {"status": "error", "error": str(exc), "refs_added": 0, "strings_added": 0}
+
+    limited = bool(res.get("stats", {}).get("limited", False))
+    with db_session(db_path) as conn:
+        counts = persist_analysis_output(
+            conn,
+            script=script,
+            analysis_res=res,
+            scope_origin=eff_scope,
+            include_subdomains=include_subdomains,
+        )
+        update_script_analysis(
+            conn,
+            script_id,
+            status="done",
+            limited=limited,
+            analysis_data={**(res.get("stats") or {}), "sast_version": SAST_SCHEMA_VERSION},
+            error_text="",
+        )
+    return {"status": "done", "limited": limited, **counts}
+
+
+async def analyze_single_script_async(
+    project_store: ProjectStore,
+    *,
+    project_id: str,
+    script_id: str,
+    analysis_cfg: AnalysisConfig,
+    scope_origin: str = "",
+    include_subdomains: bool = True,
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        analyze_single_script_sync,
+        project_store,
+        project_id=project_id,
+        script_id=script_id,
+        analysis_cfg=analysis_cfg,
+        scope_origin=scope_origin,
+        include_subdomains=include_subdomains,
+    )
+
+
+def reanalyze_project_or_site_sync(
+    project_store: ProjectStore,
+    *,
+    project_id: str,
+    analysis_cfg: AnalysisConfig,
+    site_id: str | None = None,
+    include_subdomains: bool = True,
+) -> dict[str, Any]:
+    """Re-analyze all JS/HTML documents in project (or site + same-domain subdomains)."""
+    db_path = project_store.db_path(project_id)
+    with db_session(db_path) as conn:
+        if site_id:
+            row = conn.execute("SELECT origin FROM chrome_sites WHERE id = ?", (site_id,)).fetchone()
+            if not row:
+                raise FileNotFoundError(f"Site '{site_id}' not found")
+            target_domain = site_domain(host_of(row["origin"]))
+            rows = conn.execute(
+                """
+                SELECT sc.id, s.origin, s.site_domain
+                FROM chrome_scripts sc
+                JOIN chrome_sites s ON s.id = sc.site_id
+                """
+            ).fetchall()
+            targets = [
+                (str(r["id"]), str(r["origin"]))
+                for r in rows
+                if str(r["site_domain"]) == target_domain
+            ]
+        else:
+            rows = conn.execute(
+                """
+                SELECT sc.id, s.origin
+                FROM chrome_scripts sc
+                JOIN chrome_sites s ON s.id = sc.site_id
+                """
+            ).fetchall()
+            targets = [(str(r["id"]), str(r["origin"])) for r in rows]
+
+    analyzed = 0
+    errors = 0
+    refs_total = 0
+    strings_total = 0
+
+    for sc_id, sc_origin in targets:
+        out = analyze_single_script_sync(
+            project_store,
+            project_id=project_id,
+            script_id=sc_id,
+            analysis_cfg=analysis_cfg,
+            scope_origin=sc_origin,
+            include_subdomains=include_subdomains,
+        )
+        if out["status"] == "done":
+            analyzed += 1
+            refs_total += out["refs_added"]
+            strings_total += out["strings_added"]
+        elif out["status"] == "error":
+            errors += 1
+
+    return {
+        "scripts_processed": len(targets),
+        "analyzed": analyzed,
+        "errors": errors,
+        "refs_added": refs_total,
+        "strings_added": strings_total,
+    }

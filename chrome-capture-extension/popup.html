@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <title>WebMap2 Capture</title>
+  <style>
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 12px;
+      background: #0f141c;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+    }
+    h1 { font-size: 14px; margin: 0 0 10px; color: #38bdf8; }
+    label { display: block; margin: 8px 0 4px; color: #94a3b8; font-size: 11px; }
+    input[type="text"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      background: #1e293b;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 4px;
+    }
+    .check { display: flex; align-items: center; gap: 6px; margin: 10px 0; font-size: 12px; }
+    .row { display: flex; gap: 6px; margin-top: 10px; }
+    button {
+      flex: 1;
+      padding: 7px 10px;
+      border: 0;
+      border-radius: 4px;
+      cursor: pointer;
+      font-weight: 600;
+      background: #0284c7;
+      color: #fff;
+    }
+    button.warn { background: #d97706; }
+    button.danger { background: #dc2626; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .status {
+      margin-top: 10px;
+      padding: 8px;
+      background: #161f2c;
+      border: 1px solid #293548;
+      border-radius: 4px;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .err { color: #fca5a5; margin-top: 6px; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <h1>WebMap2 CDP Capture</h1>
+  <label>서버 주소</label>
+  <input id="serverUrl" type="text" value="http://127.0.0.1:8765" />
+  <label>프로젝트 ID</label>
+  <input id="projectId" type="text" value="default" />
+  <label>캡처 스코프 Origin</label>
+  <input id="scopeOrigin" type="text" placeholder="https://app.example.co.kr" />
+  <div class="check">
+    <input id="includeSubdomains" type="checkbox" checked />
+    <span>서브도메인 포함 (eTLD+1)</span>
+  </div>
+  <div class="row">
+    <button id="btnStart">캡처 시작</button>
+    <button id="btnPause" class="warn" disabled>일시중지</button>
+    <button id="btnStop" class="danger" disabled>중지</button>
+  </div>
+  <div id="statusBox" class="status">상태: 대기 중</div>
+  <div id="errBox" class="err"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

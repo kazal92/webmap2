@@ -1,0 +1,637 @@
+"""Tests for universal SPA (Babel AST Sink->Caller) + Legacy SSR (HTML form/inline script) analysis."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from backend.app.analyzers.route_catalog import extract_http_params, is_noise_target, normalize_path_template
+from backend.tests.conftest import (
+    UI_REVIEW_HEADERS,
+    UI_SYNC_HEADERS,
+    create_session,
+    post_capture_record,
+)
+
+MODERN_SPA_BUNDLE = r"""
+const api = axios.create({ baseURL: "https://api.example.co.kr" });
+const { post: apiPost, get: apiGet } = api;
+
+function sendRequest(endpoint, bodyObj) {
+  return apiPost(endpoint, bodyObj);
+}
+
+const submitExport = (payload) => sendRequest("/v2/admin/export", payload);
+
+function triggerAuditExport() {
+  const exportPayload = { format: "csv", includeDeleted: true };
+  return submitExport(exportPayload);
+}
+
+const ADMIN_BASE = "https://api.example.co.kr";
+function fetchTenantUser(userId) {
+  return fetch(`${ADMIN_BASE}/v2/tenants/${userId}/profile?includeRoles=1`, {
+    method: "PATCH",
+    body: JSON.stringify({ role: "admin", active: true }),
+  });
+}
+
+function uploadAvatar() {
+  const fd = new FormData();
+  fd.append("avatarFile", null);
+  fd.append("tenantCode", "acme");
+  return api.post("/v2/users/avatar", fd);
+}
+
+const usp = new URLSearchParams({ sortBy: "createdAt", order: "desc" });
+apiGet("/v2/audit/logs", { params: usp });
+
+// Noise that MUST NOT pollute API routes:
+const svgNs = "http://www.w3.org/2000/svg";
+const mime = "application/json";
+const assetUrl = "/static/logo.png";
+const dateStr = "2026/12/02";
+"""
+
+LEGACY_HTML_DOC = """<!DOCTYPE html>
+<html>
+<head><title>Legacy Member Portal</title></head>
+<body>
+  <form id="profileForm" action="updateProfile.do" method="POST">
+    <input type="text" name="userId" value="u100" />
+    <select name="role"><option value="USER">USER</option></select>
+    <textarea name="bio"></textarea>
+    <button type="submit">Save</button>
+  </form>
+  <input type="hidden" name="csrfToken" form="profileForm" value="xyz" />
+
+  <form method="GET">
+    <input type="text" name="keyword" />
+  </form>
+
+  <a href="../notice/list.jsp?page=1">Notices</a>
+  <a href="javascript:void(0)">Noop</a>
+
+  <script>
+    function checkDuplicate() {
+      $.post("./checkDup.do", { loginId: "tester", channel: "web" });
+    }
+    function legacyXhr() {
+      var xhr = new XMLHttpRequest();
+      xhr.open("POST", "/legacy/saveMemo.aspx");
+      xhr.send("memoId=10&memoBody=hello");
+    }
+    $.ajax("../admin/resetPwd.do", {
+      type: "PUT",
+      data: { targetSeq: 55, notifyEmail: true }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def test_modern_spa_subdomain_sink_to_caller_and_cross_origin_lookup(client: TestClient) -> None:
+    sess = create_session(client, scope_origin="https://app.example.co.kr", include_subdomains=True)
+
+    rec = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.co.kr/assets/main.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": MODERN_SPA_BUNDLE,
+        },
+    )
+    assert rec.status_code == 200
+    app_site_id = rec.json()["site_id"]
+
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]
+    by_origin = {s["origin"]: s for s in sites}
+    assert "https://app.example.co.kr" in by_origin
+    assert "https://api.example.co.kr" in by_origin
+    api_site_id = by_origin["https://api.example.co.kr"]["id"]
+
+    # Check JS call-only filter on api.example.co.kr
+    api_calls = client.get(
+        f"/api/v1/chrome/sites/{api_site_id}/routes?project_id=default&source=js_call_only"
+    ).json()["routes"]
+    by_key = {(r["method"], r["path_template"]): r for r in api_calls}
+
+    assert ("POST", "/v2/admin/export") in by_key
+    export_route = by_key[("POST", "/v2/admin/export")]
+    assert export_route["has_call"] is True
+    assert export_route["has_http"] is False
+    assert set(export_route["params"].get("js", [])) >= {"format", "includeDeleted"}
+
+    assert ("PATCH", "/v2/tenants/{userId}/profile") in by_key
+    tenant_route = by_key[("PATCH", "/v2/tenants/{userId}/profile")]
+    assert tenant_route["has_template"] is True
+    assert "includeRoles" in tenant_route["params"].get("query", [])
+    assert set(tenant_route["params"].get("js", [])) >= {"role", "active"}
+
+    assert ("POST", "/v2/users/avatar") in by_key
+    avatar_route = by_key[("POST", "/v2/users/avatar")]
+    assert set(avatar_route["params"].get("js", [])) >= {"avatarFile", "tenantCode"}
+
+    assert ("GET", "/v2/audit/logs") in by_key
+    logs_route = by_key[("GET", "/v2/audit/logs")]
+    assert set(logs_route["params"].get("query", [])) >= {"sortBy", "order"}
+
+    # Verify noise was filtered out
+    all_routes = client.get(
+        f"/api/v1/chrome/sites/{app_site_id}/routes?project_id=default"
+    ).json()["routes"]
+    all_paths = {r["path_template"] for r in all_routes}
+    assert "/static/logo.png" not in all_paths
+    assert "/2026/12/02" not in all_paths
+
+    # Cross-subdomain jump: route on api.example.co.kr points to script on app.example.co.kr
+    detail = client.get(
+        f"/api/v1/chrome/sites/{api_site_id}/routes/{export_route['id']}?project_id=default"
+    ).json()
+    assert len(detail["locations"]) >= 1
+    loc = detail["locations"][0]
+    assert loc["source_origin"] == "https://app.example.co.kr"
+    assert loc["line"] >= 1
+    assert loc["start_offset"] < loc["end_offset"]
+
+    script_resp = client.get(f"/api/v1/chrome/scripts/{loc['script_id']}?project_id=default")
+    assert script_resp.status_code == 200
+    script_content = script_resp.json()["script"]["content"]
+    assert "submitExport" in script_content[loc["start_offset"] : loc["end_offset"]] or "sendRequest" in script_content[loc["start_offset"] : loc["end_offset"]]
+
+
+def test_legacy_ssr_html_forms_inline_scripts_relative_paths_and_offsets(client: TestClient) -> None:
+    sess = create_session(client, scope_origin="https://legacy.example.com", include_subdomains=True)
+
+    rec = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://legacy.example.com/member/edit.jsp",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "response_body": LEGACY_HTML_DOC,
+        },
+    )
+    assert rec.status_code == 200
+    site_id = rec.json()["site_id"]
+
+    # Also test x-www-form-urlencoded HTTP capture
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://legacy.example.com/member/updateProfile.do",
+            "method": "POST",
+            "status": 302,
+            "request_headers": {"Content-Type": "application/x-www-form-urlencoded"},
+            "request_body": "userId=u100&role=ADMIN&memo=hello+world",
+        },
+    )
+
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    routes = client.get(
+        f"/api/v1/chrome/sites/{site_id}/routes?project_id=default"
+    ).json()["routes"]
+    by_key = {(r["method"], r["path_template"]): r for r in routes}
+
+    # Form with relative action + external form="profileForm" input
+    assert ("POST", "/member/updateProfile.do") in by_key
+    upd = by_key[("POST", "/member/updateProfile.do")]
+    assert upd["has_http"] is True
+    assert upd["has_form"] is True
+    assert set(upd["params"].get("form", [])) >= {"userId", "role", "bio", "csrfToken", "memo"}
+
+    # Form without action resolves to current page
+    assert ("GET", "/member/edit.jsp") in by_key
+    edit_route = by_key[("GET", "/member/edit.jsp")]
+    assert edit_route["has_form"] is True
+    assert "keyword" in edit_route["params"].get("query", [])
+
+    # Inline script relative paths & jQuery/XHR
+    assert ("POST", "/member/checkDup.do") in by_key
+    dup = by_key[("POST", "/member/checkDup.do")]
+    assert dup["has_call"] is True
+    assert set(dup["params"].get("js", [])) >= {"loginId", "channel"}
+
+    assert ("POST", "/legacy/saveMemo.aspx") in by_key
+    memo = by_key[("POST", "/legacy/saveMemo.aspx")]
+    assert set(memo["params"].get("js", [])) >= {"memoId", "memoBody"}
+
+    assert ("PUT", "/admin/resetPwd.do") in by_key
+    reset = by_key[("PUT", "/admin/resetPwd.do")]
+    assert set(reset["params"].get("js", [])) >= {"targetSeq", "notifyEmail"}
+
+    # Verify HTML line/offset remapping points accurately into LEGACY_HTML_DOC
+    memo_detail = client.get(
+        f"/api/v1/chrome/sites/{site_id}/routes/{memo['id']}?project_id=default"
+    ).json()
+    loc = memo_detail["locations"][0]
+    script_doc = client.get(
+        f"/api/v1/chrome/scripts/{loc['script_id']}?project_id=default"
+    ).json()["script"]["content"]
+    sliced = script_doc[loc["start_offset"] : loc["end_offset"]]
+    assert "/legacy/saveMemo.aspx" in sliced
+    lines = script_doc.splitlines()
+    assert "/legacy/saveMemo.aspx" in lines[loc["line"] - 1]
+
+
+def test_vendor_filter_string_cap_and_reanalyze_preserves_reviews(make_app) -> None:
+    app = make_app(max_js_url_strings=15)
+    with TestClient(app) as client:
+        sess = create_session(client, scope_origin="https://spa.example.com")
+
+        # 1. Vendor script
+        post_capture_record(
+            client,
+            sess,
+            {
+                "url": "https://spa.example.com/vendor/jquery-3.7.1.min.js",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/javascript",
+                "response_body": '/*! jQuery v3.7.1 */ var x = "/vendor/internal-only";',
+            },
+        )
+
+        # 2. Large string-heavy app bundle exceeding max_js_url_strings=15
+        many_strings = "\n".join(f'const s{i} = "/api/v1/item{i}";' for i in range(40))
+        many_strings += '\nfetch("/api/v1/confirmed-call", { method: "POST" });\n'
+        rec = post_capture_record(
+            client,
+            sess,
+            {
+                "url": "https://spa.example.com/assets/bundle.js",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/javascript",
+                "response_body": many_strings,
+            },
+        )
+        site_id = rec.json()["site_id"]
+        client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+        scripts = client.get(f"/api/v1/chrome/sites/{site_id}/scripts?project_id=default").json()["scripts"]
+        vendor_sc = next(s for s in scripts if "jquery" in s["url"])
+        app_sc = next(s for s in scripts if "bundle.js" in s["url"])
+        assert vendor_sc["is_vendor"] is True
+        assert app_sc["is_vendor"] is False
+        assert app_sc["analysis_limited"] is True
+
+        # hide_vendor=true excludes vendor-only route
+        routes_no_vendor = client.get(
+            f"/api/v1/chrome/sites/{site_id}/routes?project_id=default&hide_vendor=true"
+        ).json()["routes"]
+        assert all(r["path_template"] != "/vendor/internal-only" for r in routes_no_vendor)
+        assert any(r["path_template"] == "/api/v1/confirmed-call" for r in routes_no_vendor)
+
+        # Hide & review one route, then run full reanalyze and verify preservation
+        confirmed = next(r for r in routes_no_vendor if r["path_template"] == "/api/v1/confirmed-call")
+        client.patch(
+            f"/api/v1/chrome/sites/{site_id}/routes/{confirmed['id']}/hidden?project_id=default",
+            headers=UI_REVIEW_HEADERS,
+            json={"hidden": True},
+        )
+        client.put(
+            f"/api/v1/chrome/sites/{site_id}/routes/{confirmed['id']}/review?project_id=default",
+            headers=UI_REVIEW_HEADERS,
+            json={"status": "done", "priority": "high", "note": "Verified safe"},
+        )
+
+        re_resp = client.post(
+            f"/api/v1/chrome/sites/{site_id}/reanalyze?project_id=default",
+            headers=UI_SYNC_HEADERS,
+        )
+        assert re_resp.status_code == 200
+        assert re_resp.json()["summary"]["analyzed"] == 2
+
+        after_routes = client.get(
+            f"/api/v1/chrome/sites/{site_id}/routes?project_id=default&include_hidden=true"
+        ).json()["routes"]
+        confirmed_after = next(r for r in after_routes if r["path_template"] == "/api/v1/confirmed-call")
+        assert confirmed_after["hidden"] is True
+        assert confirmed_after["review_status"] == "done"
+        assert confirmed_after["review_note"] == "Verified safe"
+
+
+def test_route_catalog_helpers() -> None:
+    assert is_noise_target("http://www.w3.org/2000/svg")
+    assert is_noise_target("application/x-www-form-urlencoded")
+    assert is_noise_target("/assets/app.css")
+    assert not is_noise_target("updateProfile.do")
+    assert normalize_path_template("/users/12345/orders") == "/users/{id}/orders"
+    assert normalize_path_template("/member/update.do") == "/member/update.do"
+    p = extract_http_params(
+        "https://x.test/a?q=1&sort=asc",
+        "application/x-www-form-urlencoded",
+        "userId=10&items[]=a&items[]=b",
+    )
+    assert p["query"] == ["q", "sort"]
+    assert p["form"] == ["items[]", "userId"]
+
+
+def test_round2_ts_object_class_wrappers_new_url_and_noise_filter(client: TestClient) -> None:
+    ts_spa = r"""
+    const client = axios.create({ baseURL: "https://api.example.co.kr" });
+    const userApi = {
+      updateRole: (id: string, body: unknown) => client.patch(`/v2/users/${id}/role`, body as any),
+    };
+    class OrderService {
+      cancel(orderId: string, reasonBody: unknown) {
+        return client.post(`/v2/orders/${orderId}/cancel`, reasonBody as Record<string, unknown>);
+      }
+    }
+    const svc = new OrderService();
+    function execUpdates() {
+      userApi.updateRole("u9", { role: "SUPER_ADMIN", grantBy: "root" });
+      svc.cancel("ord-77", { reason: "duplicate_charge" });
+      const reportUrl = new URL("/v2/reports/export", "https://api.example.co.kr");
+      fetch(new Request(reportUrl, { method: "POST", body: JSON.stringify({ format: "xlsx" }) }));
+      const reqCfg = { url: "https://api.example.co.kr/v2/cache/purge", method: "DELETE", data: { scope: "all" } };
+      axios(reqCfg);
+    }
+    // Noise that MUST NOT leak into routes
+    const flag1 = "/g";
+    const flag2 = "/i";
+    const regexStr = "/^api\\/v1/[gim]";
+    const srcMapComment = "//# sourceMappingURL=main.js.map";
+    """
+
+    sess = create_session(client, scope_origin="https://app.example.co.kr", include_subdomains=True)
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.co.kr/assets/ts-chunk.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": ts_spa,
+        },
+    )
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = {s["origin"]: s for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    api_id = sites["https://api.example.co.kr"]["id"]
+    app_id = sites["https://app.example.co.kr"]["id"]
+
+    api_routes = client.get(f"/api/v1/chrome/sites/{api_id}/routes?project_id=default").json()["routes"]
+    by_key = {(r["method"], r["path_template"]): r for r in api_routes}
+
+    assert ("PATCH", "/v2/users/{id}/role") in by_key
+    assert set(by_key[("PATCH", "/v2/users/{id}/role")]["params"].get("js", [])) >= {"role", "grantBy"}
+
+    assert ("POST", "/v2/orders/{orderId}/cancel") in by_key
+    assert set(by_key[("POST", "/v2/orders/{orderId}/cancel")]["params"].get("js", [])) >= {"reason"}
+
+    assert ("POST", "/v2/reports/export") in by_key
+    assert "format" in by_key[("POST", "/v2/reports/export")]["params"].get("js", [])
+
+    assert ("DELETE", "/v2/cache/purge") in by_key
+    assert "scope" in by_key[("DELETE", "/v2/cache/purge")]["params"].get("js", [])
+
+    app_paths = {
+        r["path_template"]
+        for r in client.get(f"/api/v1/chrome/sites/{app_id}/routes?project_id=default").json()["routes"]
+    }
+    assert "/g" not in app_paths
+    assert "/i" not in app_paths
+
+
+def test_round2_legacy_meta_iframe_formaction_try_xhr_and_korean_utf8(client: TestClient) -> None:
+    html = """<!DOCTYPE html>
+    <html>
+    <head>
+      <meta http-equiv="refresh" content="0;url=/legacy/ssoRedirect.do?next=home">
+    </head>
+    <body>
+      <iframe src="/legacy/menuFrame.jsp"></iframe>
+      <form action="/legacy/saveUser.do" method="POST">
+        <input name="userName" value="홍길동" />
+        <button type="submit" formaction="/legacy/deleteUser.do" formmethod="DELETE">삭제</button>
+      <script>
+        function sendInTry() {
+          var xhr = new XMLHttpRequest();
+          try {
+            xhr.open("POST", "/legacy/tryEndpoint.aspx");
+            xhr.send(JSON.stringify({ koreanKey: "값", itemNo: 1 }));
+          } catch (e) {}
+        }
+      </script>
+    </body>
+    </html>
+    """
+    sess = create_session(client, scope_origin="https://legacy.example.com")
+    rec = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://legacy.example.com/portal/main.jsp",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html; charset=utf-8",
+            "response_body": html,
+        },
+    )
+    site_id = rec.json()["site_id"]
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    routes = client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    by_key = {(r["method"], r["path_template"]): r for r in routes}
+
+    assert ("POST", "/legacy/saveUser.do") in by_key
+    assert ("DELETE", "/legacy/deleteUser.do") in by_key
+    assert ("POST", "/legacy/tryEndpoint.aspx") in by_key
+    assert set(by_key[("POST", "/legacy/tryEndpoint.aspx")]["params"].get("js", [])) >= {"koreanKey", "itemNo"}
+    assert ("GET", "/legacy/ssoRedirect.do") in by_key
+    assert ("GET", "/legacy/menuFrame.jsp") in by_key
+
+    # Korean memo search persistence
+    target = by_key[("DELETE", "/legacy/deleteUser.do")]
+    client.put(
+        f"/api/v1/chrome/sites/{site_id}/routes/{target['id']}/review?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"status": "investigating", "priority": "critical", "note": "관리자 삭제 권한 우회 점검"},
+    )
+    searched = client.get(
+        f"/api/v1/chrome/sites/{site_id}/routes?project_id=default&search=권한"
+    ).json()["routes"]
+    assert len(searched) == 1
+    assert searched[0]["id"] == target["id"]
+
+
+def test_round2_multimegabyte_bundle_performance_and_cap() -> None:
+    import time
+    from backend.app.analyzers.js_parser import analyze_js_code
+
+    # Construct ~2 MB minified JS bundle with thousands of strings + real API calls
+    chunk = 'var a="/static/item_{i}";function f{i}(){return 1+2;}'
+    blocks = [chunk.replace("{i}", str(i)) for i in range(36000)]  # ~2.0 MB
+    big_code = "".join(blocks) + ';fetch("/api/v9/critical-hidden",{method:"POST",body:JSON.stringify({secretKey:1})});'
+    assert len(big_code) > 1_800_000
+
+    t0 = time.perf_counter()
+    res = analyze_js_code(big_code, max_string_refs=300, timeout_sec=20)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 10.0, f"Too slow on 2MB bundle: {elapsed:.2f}s"
+    assert res["stats"]["limited"] is True
+    assert res["stats"]["string_count"] == 300
+    assert any(r["raw_target"] == "/api/v9/critical-hidden" and r["method"] == "POST" for r in res["refs"])
+
+
+def test_minified_shadowed_param_cycles_no_stack_overflow() -> None:
+    from backend.app.analyzers.js_parser import analyze_js_code
+
+    minified_cycle_js = """
+    function f(e, t) {
+      return fetch(e, { method: "POST", body: t });
+    }
+    function g(e, t) {
+      return f(e, t);
+    }
+    function a(e, t) {
+      return b(t, e);
+    }
+    function b(e, t) {
+      return a(t, e);
+    }
+    function h(e, t) {
+      return axios(t);
+    }
+    g("/api/v1/shadow-safe", { token: "abc", userId: 1 });
+    a("/api/v1/unused", { ok: 1 });
+    h(1, { url: "/api/v1/opts-cycle", method: "PUT", data: { active: true } });
+    """
+    res = analyze_js_code(minified_cycle_js, max_string_refs=100, timeout_sec=10)
+    targets = {(r["method"], r["raw_target"]) for r in res["refs"]}
+    assert ("POST", "/api/v1/shadow-safe") in targets
+    shadow_ref = next(r for r in res["refs"] if r["raw_target"] == "/api/v1/shadow-safe")
+    assert set(shadow_ref["fields"]) >= {"token", "userId"}
+    assert ("PUT", "/api/v1/opts-cycle") in targets
+
+
+def test_minified_bundled_axios_promise_wrapper_and_relative_base_url(client: TestClient) -> None:
+    bundled_js = r"""
+    var zl = function(cfg) { return cfg; };
+    zl.AxiosHeaders = function() {};
+    zl.HttpStatusCode = { Ok: 200 };
+    const IU = zl;
+
+    const At = (e, n = !0) => {
+      const headers = { "Content-Type": "application/json" };
+      let d;
+      return e.method === void 0 || e.method === "get" || e.method === "GET"
+        ? (d = { params: e.params })
+        : (d = { data: e.params }),
+        new Promise((r, h) => {
+          IU({
+            baseURL: "https://api.example.co.kr/api",
+            method: e.method === void 0 ? "get" : e.method,
+            url: e.url,
+            ...d,
+            headers,
+          });
+        });
+    };
+
+    const Bs = {
+      login(e, n) {
+        return At({ url: "login", method: "post", params: e, anonymous: !0 });
+      },
+      verifyOtp(e) {
+        return At({ url: "login/otp", method: "post", params: { code: e.code, mfaToken: e.mfaToken } });
+      },
+      getUser() {
+        return At({ url: "user/info" });
+      },
+      deleteById(id) {
+        return At({ url: `user/${id}`, method: "delete" });
+      },
+    };
+
+    async function LoginPageSubmit(l, d) {
+      return await Bs.login({ username: l.value, password: d.value });
+    }
+    """
+
+    sess = create_session(client, scope_origin="https://app.example.co.kr", include_subdomains=True)
+    rec = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.co.kr/assets/index-bundle.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": bundled_js,
+        },
+    )
+    assert rec.status_code == 200
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]
+    by_origin = {s["origin"]: s for s in sites}
+    assert "https://api.example.co.kr" in by_origin
+    api_site_id = by_origin["https://api.example.co.kr"]["id"]
+
+    routes = client.get(f"/api/v1/chrome/sites/{api_site_id}/routes?project_id=default").json()["routes"]
+    by_key = {(r["method"], r["path_template"]): r for r in routes}
+
+    assert ("POST", "/api/login") in by_key
+    login_route = by_key[("POST", "/api/login")]
+    assert login_route["has_call"] is True
+    assert set(login_route["params"].get("js", [])) >= {"username", "password"}
+    # Wrapper option keys must not leak as API fields
+    assert "anonymous" not in login_route["params"].get("js", [])
+    assert "url" not in login_route["params"].get("js", [])
+    assert "method" not in login_route["params"].get("js", [])
+
+    assert ("POST", "/api/login/otp") in by_key
+    assert set(by_key[("POST", "/api/login/otp")]["params"].get("js", [])) >= {"code", "mfaToken"}
+
+    assert ("GET", "/api/user/info") in by_key
+    assert ("DELETE", "/api/user/{id}") in by_key
+    del_route = by_key[("DELETE", "/api/user/{id}")]
+    assert del_route["has_template"] is True
+    assert set(del_route["auto_tags"]) >= {"UNINVOKED", "IDOR"}
+
+
+def test_no_minified_global_identifier_or_generic_method_pollution() -> None:
+    from backend.app.analyzers.js_parser import analyze_js_code
+
+    code = r"""
+    function libA() {
+      const e = { PriorityQueue: 1, daysShort: 2, gaussianBlur: 3 };
+      return e;
+    }
+    const tabs = {
+      create(opts) { return opts; }
+    };
+    const userApi = {
+      create(e) {
+        return axios.post("/api/user", e);
+      }
+    };
+    tabs.create({ avoidRouteWatcher: true, registerTab: true });
+    function submitForm() {
+      return userApi.create({ email: "a@b.com", role: "member" });
+    }
+    submitForm();
+    """
+    res = analyze_js_code(code, max_string_refs=100, timeout_sec=10)
+    post_user = next(r for r in res["refs"] if r["raw_target"] == "/api/user" and r["method"] == "POST")
+    assert set(post_user["fields"]) == {"email", "role"}
+    assert "PriorityQueue" not in post_user["fields"]
+    assert "daysShort" not in post_user["fields"]
+    assert "avoidRouteWatcher" not in post_user["fields"]
+
+
+

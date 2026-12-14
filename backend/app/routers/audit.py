@@ -1,0 +1,89 @@
+"""Passive security audit API routes."""
+
+from __future__ import annotations
+
+import asyncio
+
+from fastapi import APIRouter, HTTPException, Query, Request
+
+from ..analyzers.betterleaks import find_betterleaks_binary
+from ..analyzers.http_privacy import presidio_available
+from ..services.audit_service import run_site_audit_sync
+from ..store.audit_store import list_findings, summarize_findings
+from ..store.route_store import get_site
+from ..store.sqlite_base import db_session
+
+router = APIRouter(prefix="/api/v1/chrome", tags=["audit"])
+
+
+def _resolve_db_path(request: Request, project_id: str):
+    store = request.app.state.project_store
+    try:
+        db_path = store.db_path(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not db_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+    return db_path
+
+
+@router.post("/sites/{site_id}/audit/run")
+async def run_site_audit(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    _resolve_db_path(request, project_id)
+    store = request.app.state.project_store
+    cfg = request.app.state.config.analysis
+    try:
+        result = await asyncio.to_thread(
+            run_site_audit_sync,
+            store,
+            project_id=project_id,
+            site_id=site_id,
+            analysis_cfg=cfg,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return result
+
+
+@router.get("/sites/{site_id}/audit")
+def get_site_audit(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    category: str = Query("all"),
+    severity: str = Query("all"),
+    search: str = Query(""),
+    include_vendor: bool = Query(False),
+    limit: int = Query(500, ge=1, le=2000),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        findings = list_findings(
+            conn,
+            site_id,
+            category=category,
+            severity=severity,
+            search=search,
+            include_vendor=include_vendor,
+            limit=limit,
+        )
+        summary = summarize_findings(conn, site_id, include_vendor=include_vendor)
+
+    return {
+        "site": site,
+        "findings": findings,
+        "summary": summary,
+        "engines": {
+            "pii": "presidio+builtin" if presidio_available() else "builtin",
+            "secret": "betterleaks" if find_betterleaks_binary() else "builtin",
+            "sast": "babel-ast",
+            "http": "builtin",
+        },
+    }

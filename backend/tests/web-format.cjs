@@ -1,0 +1,259 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+
+async function loadFormatModule() {
+  const fullPath = path.resolve(__dirname, "../web/js/format.js");
+  return import(pathToFileURL(fullPath).href);
+}
+
+test("sliceWindow and remapRange handle 200 KB windows accurately", async () => {
+  const { WINDOW_BYTES, sliceWindow, remapRange } = await loadFormatModule();
+  assert.equal(WINDOW_BYTES, 204800);
+
+  const small = "console.log('hi');";
+  const smallSlice = sliceWindow(small, 5);
+  assert.equal(smallSlice.sliced, false);
+  assert.equal(smallSlice.text, small);
+
+  // Build 600 KB JS text with marker near offset 420,000
+  const prefix = "a".repeat(420000);
+  const marker = 'fetch("/api/v2/hidden");';
+  const suffix = "b".repeat(200000);
+  const bigText = prefix + marker + suffix;
+
+  const win = sliceWindow(bigText, 420000);
+  assert.equal(win.sliced, true);
+  assert.ok(win.text.length <= WINDOW_BYTES + 800);
+  assert.ok(win.text.includes(marker));
+
+  const remapped = remapRange(420000, 420000 + marker.length, win.windowStart, win.windowEnd);
+  assert.ok(remapped !== null);
+  assert.equal(win.text.slice(remapped.start, remapped.end), marker);
+
+  // Out-of-window range returns null
+  assert.equal(remapRange(10, 20, win.windowStart, win.windowEnd), null);
+});
+
+test("formatBody handles JSON, x-www-form-urlencoded, HTML/XML, and JS", async () => {
+  const { formatBody, buildCurlCommand } = await loadFormatModule();
+
+  const jsonRes = formatBody('{"a":1,"b":{"c":2}}', "application/json");
+  assert.equal(jsonRes.kind, "json");
+  assert.ok(jsonRes.formatted.includes('\n  "a": 1'));
+
+  const formRes = formatBody("userId=hong&note=hello+world%21", "application/x-www-form-urlencoded");
+  assert.equal(formRes.kind, "form");
+  assert.equal(formRes.pairs.length, 2);
+  assert.equal(formRes.pairs[1].value, "hello world!");
+
+  const htmlRes = formatBody("<div><form><input name='x'></form></div>", "text/html");
+  assert.equal(htmlRes.kind, "html");
+  assert.ok(htmlRes.formatted.includes("\n  <form>"));
+
+  const jsRes = formatBody("function a(){const x=1;return x;}", "application/javascript");
+  assert.equal(jsRes.kind, "js");
+  assert.ok(jsRes.formatted.includes("{\n"));
+
+  const curl = buildCurlCommand({
+    method: "POST",
+    url: "https://api.example.co.kr/v1/login",
+    wire_request_headers: { Cookie: "sid=99", "Content-Type": "application/json" },
+    request_body: '{"id":"test"}',
+  });
+  assert.ok(curl.includes("Cookie: sid=99"));
+  assert.ok(curl.includes("--data-raw"));
+});
+
+test("filterRoutes handles source chips, vendor exclusion, hidden flag, and search", async () => {
+  const { filterRoutes } = await loadFormatModule();
+
+  const routes = [
+    { id: "1", method: "GET", path_template: "/api/http", has_http: true, has_call: false, has_template: false, has_form: false, has_string: false, hidden: false, vendor_only: false, params: {} },
+    { id: "2", method: "POST", path_template: "/api/call", has_http: false, has_call: true, has_template: false, has_form: false, has_string: false, hidden: false, vendor_only: false, params: { js: ["adminFlag"] } },
+    { id: "3", method: "GET", path_template: "/only-str", has_http: false, has_call: false, has_template: false, has_form: false, has_string: true, hidden: false, vendor_only: false, params: {} },
+    { id: "4", method: "GET", path_template: "/vendor-only", has_http: false, has_call: false, has_template: false, has_form: false, has_string: true, hidden: false, vendor_only: true, params: {} },
+    { id: "5", method: "POST", path_template: "/hidden-route", has_http: false, has_call: true, has_template: false, has_form: false, has_string: false, hidden: true, vendor_only: false, params: {} },
+  ];
+
+  assert.deepEqual(filterRoutes(routes, { source: "all" }).map((r) => r.id), ["1", "2", "3"]);
+  assert.deepEqual(filterRoutes(routes, { source: "http_only" }).map((r) => r.id), ["1"]);
+  assert.deepEqual(filterRoutes(routes, { source: "js_call_only" }).map((r) => r.id), ["2"]);
+  assert.deepEqual(filterRoutes(routes, { source: "js_only" }).map((r) => r.id), ["2", "3"]);
+  assert.deepEqual(filterRoutes(routes, { source: "all", hideVendor: false }).map((r) => r.id), ["1", "2", "3", "4"]);
+  assert.deepEqual(filterRoutes(routes, { source: "all", includeHidden: true }).map((r) => r.id), ["1", "2", "3", "5"]);
+  assert.deepEqual(filterRoutes(routes, { source: "all", search: "adminFlag" }).map((r) => r.id), ["2"]);
+});
+
+test("Round 2: >1MB 200KB slicing & Korean UTF-8 form body formatting", async () => {
+  const { WINDOW_BYTES, sliceWindow, remapRange, formatBody } = await loadFormatModule();
+  const huge = "x".repeat(1_200_000) + 'axios.post("/api/korean-test")' + "y".repeat(200_000);
+  const win = sliceWindow(huge, 1_200_005, WINDOW_BYTES);
+  assert.equal(win.sliced, true);
+  assert.ok(win.text.includes('axios.post("/api/korean-test")'));
+  const remapped = remapRange(1_200_000, 1_200_030, win.windowStart, win.windowEnd);
+  assert.equal(win.text.slice(remapped.start, remapped.end), 'axios.post("/api/korean-test")');
+
+  const krForm = formatBody("user=%ED%99%8D%EA%B8%B8%EB%8F%99&memo=%EA%B4%80%EB%A6%AC%EC%9E%90+%EC%A0%90%EA%B2%80", "application/x-www-form-urlencoded");
+  assert.equal(krForm.kind, "form");
+  assert.equal(krForm.pairs[0].value, "홍길동");
+  assert.equal(krForm.pairs[1].value, "관리자 점검");
+});
+
+test("Phase 2: buildSourceTree, formatGraphqlBody, and formatWsPayload", async () => {
+  const { buildSourceTree, formatGraphqlBody, formatWsPayload } = await loadFormatModule();
+
+  const tree = buildSourceTree([
+    { id: "1", source_path: "src/api/admin.ts", is_node_modules: false, has_content: true, size_bytes: 500 },
+    { id: "2", source_path: "src/App.tsx", is_node_modules: false, has_content: true, size_bytes: 1200 },
+  ]);
+  assert.equal(tree.children.length, 1);
+  assert.equal(tree.children[0].name, "src");
+  assert.equal(tree.children[0].children[0].type, "dir"); // api/ before App.tsx
+
+  const gql = formatGraphqlBody(
+    JSON.stringify({
+      operationName: "GetUser",
+      variables: { id: 7 },
+      query: "query GetUser($id: ID!) { user(id: $id) { name } }",
+    })
+  );
+  assert.equal(gql.isGraphql, true);
+  assert.equal(gql.operations[0].operationName, "GetUser");
+  assert.ok(gql.operations[0].variablesJson.includes('"id": 7'));
+
+  const sio = formatWsPayload('42["chat",{"room":3}]');
+  assert.equal(sio.kind, "json");
+  assert.ok(sio.formatted.includes("Packet 42"));
+  assert.ok(sio.formatted.includes('"room": 3'));
+
+  const { filterRoutes } = await loadFormatModule();
+  const sample = [
+    { id: "a", method: "POST", path_template: "/graphql#Me", has_http: true, tags: ["GQL"] },
+    { id: "b", method: "GET", path_template: "/api/ping", has_http: true, tags: [] },
+  ];
+  assert.deepEqual(filterRoutes(sample, { source: "gql_only" }).map((r) => r.id), ["a"]);
+});
+
+test("Phase 3: filterAuditFindings and severityRank", async () => {
+  const { filterAuditFindings, severityRank } = await loadFormatModule();
+  assert.ok(severityRank("critical") < severityRank("high"));
+  assert.ok(severityRank("high") < severityRank("medium"));
+
+  const items = [
+    { id: "1", category: "pii", severity: "low", title: "Email exposed", is_vendor: false, target_url: "/a" },
+    { id: "2", category: "secret", severity: "critical", title: "AWS Key", is_vendor: false, target_url: "/b" },
+    { id: "3", category: "sast", severity: "high", title: "innerHTML sink", is_vendor: true, target_url: "/vendor.js" },
+  ];
+
+  const sorted = filterAuditFindings(items, {});
+  assert.deepEqual(sorted.map((x) => x.id), ["2", "1"]);
+  assert.deepEqual(filterAuditFindings(items, { includeVendor: true, category: "sast" }).map((x) => x.id), ["3"]);
+  assert.deepEqual(filterAuditFindings(items, { search: "AWS" }).map((x) => x.id), ["2"]);
+});
+
+test("Round 3: inspectCodeChunk disables Prism & enables wrap on huge/minified lines", async () => {
+  const { inspectCodeChunk } = await loadFormatModule();
+
+  const normal = inspectCodeChunk("function hello() {\n  return 42;\n}\n");
+  assert.equal(normal.usePrism, true);
+  assert.equal(normal.wrapMinified, false);
+
+  const minified = inspectCodeChunk("var a=1;" + "b=2;".repeat(2500));
+  assert.equal(minified.usePrism, false);
+  assert.equal(minified.wrapMinified, true);
+  assert.ok(minified.maxLineLength > 2000);
+
+  const bigFormatted = inspectCodeChunk(("const line = 1234567890;\n").repeat(3500));
+  assert.equal(bigFormatted.usePrism, false);
+  assert.equal(bigFormatted.wrapMinified, false);
+});
+
+test("Phase 4: filterRoutes triageTag, reviewStatus, and triage sorting", async () => {
+  const { TRIAGE_TAG_LABELS, filterRoutes, reviewPriorityRank } = await loadFormatModule();
+  assert.equal(TRIAGE_TAG_LABELS.UNINVOKED, "미호출 API");
+  assert.ok(reviewPriorityRank("critical") < reviewPriorityRank("high"));
+
+  const routes = [
+    {
+      id: "low",
+      method: "GET",
+      path_template: "/a-public",
+      has_http: true,
+      tags: [],
+      triage_score: 0,
+      review_status: "todo",
+      review_priority: "normal",
+      review_note: "",
+    },
+    {
+      id: "admin",
+      method: "DELETE",
+      path_template: "/z-admin/{id}",
+      has_http: false,
+      has_call: true,
+      tags: ["UNINVOKED", "ADMIN", "IDOR"],
+      triage_score: 85,
+      review_status: "investigating",
+      review_priority: "high",
+      review_note: "check role",
+    },
+    {
+      id: "crit",
+      method: "POST",
+      path_template: "/m-file/upload",
+      has_http: true,
+      tags: ["FILE", "권한체크"],
+      triage_score: 30,
+      review_status: "done",
+      review_priority: "critical",
+      review_note: "confirmed",
+    },
+  ];
+
+  const sorted = filterRoutes(routes, { sortBy: "triage" });
+  assert.deepEqual(sorted.map((r) => r.id), ["crit", "admin", "low"]);
+  assert.deepEqual(filterRoutes(routes, { triageTag: "ADMIN" }).map((r) => r.id), ["admin"]);
+  assert.deepEqual(filterRoutes(routes, { triageTag: "권한체크" }).map((r) => r.id), ["crit"]);
+  assert.deepEqual(filterRoutes(routes, { reviewStatus: "has_note" }).map((r) => r.id), ["admin", "crit"]);
+  assert.deepEqual(filterRoutes(routes, { search: "UNINVOKED" }).map((r) => r.id), ["admin"]);
+});
+
+test("Graph: buildCytoscapeElements maps classes, cross-origin, and search highlights", async () => {
+  const { buildCytoscapeElements } = await loadFormatModule();
+  const graphData = {
+    nodes: [
+      { id: "origin:a", kind: "origin", label: "app.example.co.kr", origin: "https://app.example.co.kr" },
+      { id: "script:s1", kind: "script", label: "/assets/app.js", url: "https://app.example.co.kr/assets/app.js", is_vendor: false },
+      {
+        id: "route:r1",
+        kind: "route",
+        label: "DELETE /admin/users/{id}",
+        path_template: "/admin/users/{id}",
+        risk_level: "critical",
+        auto_tags: ["UNINVOKED", "ADMIN"],
+        manual_tags: [],
+      },
+    ],
+    edges: [
+      { id: "serves:a:s1", source: "origin:a", target: "script:s1", edge_kind: "serves", cross_origin: false },
+      { id: "ref:s1:r1", source: "script:s1", target: "route:r1", edge_kind: "template", cross_origin: true },
+    ],
+  };
+
+  const full = buildCytoscapeElements(graphData, "");
+  assert.equal(full.elements.length, 5);
+  assert.equal(full.matchCount, 0);
+  const crossEdge = full.elements.find((e) => e.data.id === "ref:s1:r1");
+  assert.ok(crossEdge.classes.includes("cross-origin"));
+
+  const searched = buildCytoscapeElements(graphData, "ADMIN");
+  assert.equal(searched.matchCount, 1);
+  const routeNode = searched.elements.find((e) => e.data.id === "route:r1");
+  const originNode = searched.elements.find((e) => e.data.id === "origin:a");
+  assert.ok(routeNode.classes.includes("search-hit"));
+  assert.ok(originNode.classes.includes("search-dim"));
+});

@@ -1,0 +1,357 @@
+"""Stored sites, routes, scripts, review persistence, and reanalysis API routes."""
+
+from __future__ import annotations
+
+import asyncio
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel
+
+from ..services.reanalyze import reanalyze_project_or_site_sync
+from ..store.route_store import (
+    build_attack_surface_graph,
+    get_route_detail,
+    get_site,
+    list_records,
+    list_routes,
+    list_sites,
+    set_route_hidden,
+    set_route_manual_tags,
+    upsert_review,
+)
+from ..store.script_store import (
+    get_script_in_project,
+    get_sourcemap_source_in_project,
+    list_scripts,
+    list_sourcemap_sources,
+    list_sourcemaps,
+    search_sourcemap_sources,
+)
+from ..store.sqlite_base import db_session
+from ..store.ws_store import list_ws_connections, list_ws_frames
+
+router = APIRouter(prefix="/api/v1/chrome", tags=["sites"])
+
+
+class HiddenBody(BaseModel):
+    hidden: bool
+
+
+class ReviewBody(BaseModel):
+    status: str = "todo"
+    priority: str = "normal"
+    note: str = ""
+
+
+class ManualTagsBody(BaseModel):
+    manual_tags: list[str] = []
+
+
+def _resolve_db_path(request: Request, project_id: str):
+    store = request.app.state.project_store
+    try:
+        db_path = store.db_path(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not db_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+    return db_path
+
+
+@router.get("/sites")
+def get_sites(request: Request, project_id: str = Query("default")) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        sites = list_sites(conn)
+    return {"project_id": project_id, "sites": sites}
+
+
+@router.get("/sites/{site_id}/routes")
+def get_site_routes(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    source: str = Query("all"),
+    method: str = Query(""),
+    search: str = Query(""),
+    include_hidden: bool = Query(False),
+    hide_vendor: bool = Query(False),
+    tag: str = Query(""),
+    review_status: str = Query(""),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        routes = list_routes(
+            conn,
+            site_id,
+            source_filter=source,
+            method=method,
+            search=search,
+            include_hidden=include_hidden,
+            hide_vendor=hide_vendor,
+            tag=tag,
+            review_status=review_status,
+        )
+    return {"site": site, "routes": routes}
+
+
+@router.get("/sites/{site_id}/routes/{route_id}")
+def get_site_route_detail(
+    request: Request,
+    site_id: str,
+    route_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        detail = get_route_detail(conn, site_id, route_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Route not found")
+    return detail
+
+
+@router.patch("/sites/{site_id}/routes/{route_id}/hidden")
+def patch_route_hidden(
+    request: Request,
+    site_id: str,
+    route_id: str,
+    body: HiddenBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        ok = set_route_hidden(conn, site_id, route_id, body.hidden)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Route not found")
+    return {"route_id": route_id, "hidden": body.hidden}
+
+
+@router.put("/sites/{site_id}/routes/{route_id}/review")
+def put_route_review(
+    request: Request,
+    site_id: str,
+    route_id: str,
+    body: ReviewBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        review = upsert_review(
+            conn,
+            site_id,
+            route_id,
+            status=body.status,
+            priority=body.priority,
+            note=body.note,
+        )
+    if not review:
+        raise HTTPException(status_code=404, detail="Route not found")
+    return {"review": review}
+
+
+@router.put("/sites/{site_id}/routes/{route_id}/tags")
+def put_route_manual_tags(
+    request: Request,
+    site_id: str,
+    route_id: str,
+    body: ManualTagsBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        res = set_route_manual_tags(conn, site_id, route_id, body.manual_tags)
+    if not res:
+        raise HTTPException(status_code=404, detail="Route not found")
+    return res
+
+
+@router.get("/sites/{site_id}/records")
+def get_site_records(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    limit: int = Query(500, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        records = list_records(conn, site_id, limit=limit, offset=offset)
+    return {"site": site, "records": records}
+
+
+@router.get("/sites/{site_id}/scripts")
+def get_site_scripts(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        scripts = list_scripts(conn, site_id=site_id)
+    return {"site": site, "scripts": scripts}
+
+
+@router.get("/scripts/{script_id}")
+def get_project_script(
+    request: Request,
+    script_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    """Retrieve script/HTML source within the project boundary (supports cross-subdomain jump)."""
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        script = get_script_in_project(conn, script_id)
+    if not script:
+        raise HTTPException(status_code=404, detail="Script not found in project")
+    return {"script": script}
+
+
+@router.post("/sites/{site_id}/reanalyze")
+async def reanalyze_site(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    _resolve_db_path(request, project_id)
+    store = request.app.state.project_store
+    cfg = request.app.state.config.analysis
+    try:
+        summary = await asyncio.to_thread(
+            reanalyze_project_or_site_sync,
+            store,
+            project_id=project_id,
+            analysis_cfg=cfg,
+            site_id=site_id,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"site_id": site_id, "summary": summary}
+
+
+@router.get("/sites/{site_id}/sourcemaps")
+def get_site_sourcemaps(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        sourcemaps = list_sourcemaps(conn, site_id)
+    return {"site": site, "sourcemaps": sourcemaps}
+
+
+@router.get("/sourcemaps/{sourcemap_id}/sources")
+def get_sourcemap_sources(
+    request: Request,
+    sourcemap_id: str,
+    project_id: str = Query("default"),
+    include_node_modules: bool = Query(False),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        sources = list_sourcemap_sources(
+            conn, sourcemap_id, include_node_modules=include_node_modules
+        )
+    return {"sourcemap_id": sourcemap_id, "sources": sources}
+
+
+@router.get("/sourcemaps/source/{source_id}")
+def get_sourcemap_source_detail(
+    request: Request,
+    source_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        source = get_sourcemap_source_in_project(conn, source_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="Source map entry not found in project")
+    return {"source": source}
+
+
+@router.get("/sites/{site_id}/sourcemaps/search")
+def search_site_sourcemaps(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    q: str = Query(""),
+    include_node_modules: bool = Query(False),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        matches = search_sourcemap_sources(
+            conn, site_id, q, include_node_modules=include_node_modules
+        )
+    return {"query": q, "matches": matches}
+
+
+@router.get("/sites/{site_id}/ws-frames")
+def get_site_ws_frames(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    connection_id: str = Query(""),
+    protocol: str = Query(""),
+    direction: str = Query(""),
+    search: str = Query(""),
+    limit: int = Query(500, ge=1, le=2000),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        connections = list_ws_connections(conn, site_id)
+        frames = list_ws_frames(
+            conn,
+            site_id,
+            connection_id=connection_id,
+            protocol=protocol,
+            direction=direction,
+            search=search,
+            limit=limit,
+        )
+    return {"site": site, "connections": connections, "frames": frames}
+
+
+@router.get("/sites/{site_id}/graph")
+def get_site_graph(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    all_sites: bool = Query(True),
+    include_string: bool = Query(False),
+    include_vendor: bool = Query(False),
+    high_risk_only: bool = Query(False),
+    max_nodes: int = Query(250, ge=20, le=400),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        try:
+            graph = build_attack_surface_graph(
+                conn,
+                site_id=site_id,
+                all_sites=all_sites,
+                include_string=include_string,
+                include_vendor=include_vendor,
+                high_risk_only=high_risk_only,
+                max_nodes=max_nodes,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"site_id": site_id, **graph}

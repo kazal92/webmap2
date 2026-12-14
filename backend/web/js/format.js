@@ -1,0 +1,506 @@
+/**
+ * Pure formatting, 200 KB window slicing, route filtering, and cURL utilities.
+ * Shared by the browser UI and `node --test` unit suite.
+ */
+
+export const WINDOW_BYTES = 204800; // 200 KB
+export const MAX_PRISM_CHARS = 65536; // 64 KB
+export const MAX_PRISM_LINE_CHARS = 4000;
+export const MINIFIED_WRAP_LINE_CHARS = 2000;
+
+export function inspectCodeChunk(text) {
+  const source = typeof text === "string" ? text : "";
+  let maxLineLength = 0;
+  let pos = 0;
+  const len = source.length;
+  while (pos < len) {
+    const nl = source.indexOf("\n", pos);
+    const end = nl === -1 ? len : nl;
+    const lineLen = end - pos;
+    if (lineLen > maxLineLength) maxLineLength = lineLen;
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return {
+    maxLineLength,
+    wrapMinified: maxLineLength > MINIFIED_WRAP_LINE_CHARS,
+    usePrism: source.length <= MAX_PRISM_CHARS && maxLineLength <= MAX_PRISM_LINE_CHARS,
+  };
+}
+
+export function sliceWindow(text, centerOffset = 0, windowBytes = WINDOW_BYTES) {
+  const source = typeof text === "string" ? text : "";
+  const totalLength = source.length;
+  if (totalLength <= windowBytes) {
+    return {
+      text: source,
+      windowStart: 0,
+      windowEnd: totalLength,
+      totalLength,
+      sliced: false,
+    };
+  }
+
+  const safeCenter = Math.max(0, Math.min(totalLength, Number(centerOffset) || 0));
+  const half = Math.floor(windowBytes / 2);
+  let start = Math.max(0, safeCenter - half);
+  let end = start + windowBytes;
+  if (end > totalLength) {
+    end = totalLength;
+    start = Math.max(0, end - windowBytes);
+  }
+
+  // Align to nearest line boundaries so we don't split lines mid-token
+  if (start > 0) {
+    const nl = source.indexOf("\n", start);
+    if (nl !== -1 && nl - start < 400) start = nl + 1;
+  }
+  if (end < totalLength) {
+    const nl = source.lastIndexOf("\n", end);
+    if (nl !== -1 && end - nl < 400) end = nl;
+  }
+
+  return {
+    text: source.slice(start, end),
+    windowStart: start,
+    windowEnd: end,
+    totalLength,
+    sliced: true,
+  };
+}
+
+export function remapRange(rawStart, rawEnd, windowStart, windowEnd) {
+  const s = Number(rawStart) || 0;
+  const e = Math.max(s, Number(rawEnd) || s);
+  if (e <= windowStart || s >= windowEnd) {
+    return null;
+  }
+  return {
+    start: Math.max(0, s - windowStart),
+    end: Math.min(windowEnd - windowStart, e - windowStart),
+  };
+}
+
+export function parseFormEncodedPairs(text) {
+  const raw = (text || "").trim();
+  if (!raw) return [];
+  return raw.split("&").map((part) => {
+    const eq = part.indexOf("=");
+    const rawKey = eq === -1 ? part : part.slice(0, eq);
+    const rawVal = eq === -1 ? "" : part.slice(eq + 1);
+    const decode = (s) => {
+      try {
+        return decodeURIComponent(s.replace(/\+/g, " "));
+      } catch {
+        return s;
+      }
+    };
+    return { key: decode(rawKey), value: decode(rawVal) };
+  });
+}
+
+function formatXmlOrHtml(raw) {
+  const cleaned = raw.replace(/>\s*</g, ">\n<").trim();
+  const lines = cleaned.split("\n");
+  let indent = 0;
+  const out = [];
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) continue;
+    if (/^<\/[^>]+>/.test(t)) {
+      indent = Math.max(0, indent - 1);
+    }
+    out.push("  ".repeat(indent) + t);
+    if (
+      /^<[^!?/][^>]*[^/]>$/.test(t) &&
+      !/^<(?:br|hr|img|input|meta|link)\b/i.test(t) &&
+      !/<\/[^>]+>$/.test(t)
+    ) {
+      indent += 1;
+    }
+  }
+  return out.join("\n");
+}
+
+function formatMinifiedJs(raw) {
+  // Lightweight readable break on top-level/statement boundaries when single-line minified
+  if (raw.includes("\n") && raw.split("\n").length > 5) return raw;
+  let indent = 0;
+  let out = "";
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "{") {
+      indent += 1;
+      out += "{\n" + "  ".repeat(indent);
+    } else if (ch === "}") {
+      indent = Math.max(0, indent - 1);
+      out += "\n" + "  ".repeat(indent) + "}";
+    } else if (ch === ";") {
+      out += ";\n" + "  ".repeat(indent);
+    } else {
+      out += ch;
+    }
+  }
+  return out.trim();
+}
+
+export function formatBody(text, contentType = "") {
+  const raw = typeof text === "string" ? text : "";
+  if (!raw.trim()) {
+    return { kind: "empty", formatted: "", pairs: [] };
+  }
+  const ct = (contentType || "").toLowerCase();
+  const trimmed = raw.trim();
+
+  if (ct.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return { kind: "json", formatted: JSON.stringify(parsed, null, 2), pairs: [] };
+    } catch {
+      // fall through
+    }
+  }
+
+  if (ct.includes("x-www-form-urlencoded") || (!ct && trimmed.includes("=") && !trimmed.startsWith("<"))) {
+    const pairs = parseFormEncodedPairs(trimmed);
+    const formatted = pairs.map((p) => `${p.key} = ${p.value}`).join("\n");
+    return { kind: "form", formatted, pairs };
+  }
+
+  if (ct.includes("xml") || ct.includes("html") || trimmed.startsWith("<")) {
+    return { kind: ct.includes("xml") ? "xml" : "html", formatted: formatXmlOrHtml(raw), pairs: [] };
+  }
+
+  if (ct.includes("javascript") || ct.includes("ecmascript")) {
+    return { kind: "js", formatted: formatMinifiedJs(raw), pairs: [] };
+  }
+
+  return { kind: "text", formatted: raw, pairs: [] };
+}
+
+export const TRIAGE_TAG_LABELS = {
+  UNINVOKED: "미호출 API",
+  ADMIN: "관리자",
+  AUTH: "인증",
+  FILE: "파일",
+  IDOR: "IDOR 후보",
+  AUTHZ_DENIED: "401/403",
+};
+
+export function reviewPriorityRank(priority) {
+  const order = { critical: 0, high: 1, normal: 2, low: 3 };
+  return order[String(priority || "normal").toLowerCase()] ?? 2;
+}
+
+export function filterRoutes(routes, opts = {}) {
+  const {
+    source = "all",
+    method = "ALL",
+    search = "",
+    includeHidden = false,
+    hideVendor = true,
+    triageTag = "all",
+    reviewStatus = "all",
+    sortBy = "path",
+  } = opts;
+  const q = (search || "").trim().toLowerCase();
+  const normMethod = (method || "ALL").toUpperCase();
+  const normTag = String(triageTag || "all").toLowerCase();
+  const normReview = String(reviewStatus || "all").toLowerCase();
+
+  const matched = (routes || []).filter((r) => {
+    if (!includeHidden && r.hidden) return false;
+    if (hideVendor && r.vendor_only && !r.has_http) return false;
+    if (normMethod !== "ALL" && (r.method || "").toUpperCase() !== normMethod) return false;
+
+    const hasJsAny = Boolean(r.has_call || r.has_template || r.has_form || r.has_string);
+    const hasJsCall = Boolean(r.has_call || r.has_template);
+    const isGql = Boolean((r.tags && r.tags.includes("GQL")) || (r.path_template || "").includes("#"));
+
+    if (source === "http_only" && !r.has_http) return false;
+    if (source === "js_refs" && !hasJsAny) return false;
+    if (source === "js_call_only" && !hasJsCall) return false;
+    if (source === "js_only" && (r.has_http || !hasJsAny)) return false;
+    if (source === "gql_only" && !isGql) return false;
+
+    if (normTag !== "all") {
+      const routeTags = Array.isArray(r.tags) ? r.tags : [];
+      if (!routeTags.some((t) => String(t).toLowerCase() === normTag)) return false;
+    }
+
+    if (normReview !== "all") {
+      if (normReview === "has_note") {
+        if (!String(r.review_note || "").trim()) return false;
+      } else if ((r.review_status || "todo") !== normReview) {
+        return false;
+      }
+    }
+
+    if (q) {
+      const paramStr = JSON.stringify(r.params || {}).toLowerCase();
+      const noteStr = (r.review_note || "").toLowerCase();
+      const pathStr = (r.path_template || "").toLowerCase();
+      const tagStr = (Array.isArray(r.tags) ? r.tags.join(" ") : "").toLowerCase();
+      if (!pathStr.includes(q) && !paramStr.includes(q) && !noteStr.includes(q) && !tagStr.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (sortBy === "triage") {
+    return matched.slice().sort((a, b) => {
+      const pr = reviewPriorityRank(a.review_priority) - reviewPriorityRank(b.review_priority);
+      if (pr !== 0) return pr;
+      const sc = Number(b.triage_score || 0) - Number(a.triage_score || 0);
+      if (sc !== 0) return sc;
+      return String(a.path_template || "").localeCompare(String(b.path_template || ""));
+    });
+  }
+  return matched;
+}
+
+export function buildCurlCommand(record) {
+  if (!record) return "";
+  const escapeSq = (s) => String(s).replace(/'/g, "'\\''");
+  const parts = [`curl -X ${record.method || "GET"} '${escapeSq(record.url || "")}'`];
+  const headers =
+    record.wire_request_headers && Object.keys(record.wire_request_headers).length > 0
+      ? record.wire_request_headers
+      : record.request_headers || {};
+  for (const [k, v] of Object.entries(headers)) {
+    const kl = k.toLowerCase();
+    if (kl === "content-length" || kl === "host" || kl.startsWith(":")) continue;
+    parts.push(`-H '${escapeSq(`${k}: ${v}`)}'`);
+  }
+  if (record.request_body) {
+    parts.push(`--data-raw '${escapeSq(record.request_body)}'`);
+  }
+  return parts.join(" \\\n  ");
+}
+
+export function buildSourceTree(sources) {
+  const root = { name: "", path: "", type: "dir", children: [], _childMap: new Map() };
+  for (const src of sources || []) {
+    const cleanPath = String(src.source_path || "unknown").replace(/^\/+/, "");
+    const segments = cleanPath.split("/").filter(Boolean);
+    let node = root;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const isLast = i === segments.length - 1;
+      if (isLast) {
+        node.children.push({
+          name: seg,
+          path: cleanPath,
+          type: "file",
+          source: src,
+        });
+      } else {
+        if (!node._childMap.has(seg)) {
+          const dirNode = {
+            name: seg,
+            path: segments.slice(0, i + 1).join("/"),
+            type: "dir",
+            children: [],
+            _childMap: new Map(),
+          };
+          node._childMap.set(seg, dirNode);
+          node.children.push(dirNode);
+        }
+        node = node._childMap.get(seg);
+      }
+    }
+  }
+
+  function finalize(dir) {
+    delete dir._childMap;
+    dir.children.sort((a, b) => {
+      if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const child of dir.children) {
+      if (child.type === "dir") finalize(child);
+    }
+    return dir;
+  }
+
+  return finalize(root);
+}
+
+export function formatGraphqlBody(bodyText) {
+  const raw = typeof bodyText === "string" ? bodyText.trim() : "";
+  if (!raw || (!raw.startsWith("{") && !raw.startsWith("["))) {
+    return { isGraphql: false, operations: [] };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { isGraphql: false, operations: [] };
+  }
+  const items = Array.isArray(parsed) ? parsed : [parsed];
+  const ops = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const hasQuery = typeof item.query === "string";
+    const hasPersisted = item.extensions && typeof item.extensions === "object" && "persistedQuery" in item.extensions;
+    if (!hasQuery && !hasPersisted) continue;
+    let varsJson = "";
+    if (item.variables !== undefined && item.variables !== null) {
+      try {
+        varsJson =
+          typeof item.variables === "string"
+            ? JSON.stringify(JSON.parse(item.variables), null, 2)
+            : JSON.stringify(item.variables, null, 2);
+      } catch {
+        varsJson = String(item.variables);
+      }
+    }
+    ops.push({
+      operationName: item.operationName || "(anonymous)",
+      query: hasQuery ? item.query : "(Persisted Query)",
+      variablesJson: varsJson,
+    });
+  }
+  return { isGraphql: ops.length > 0, operations: ops };
+}
+
+export function formatWsPayload(payload) {
+  const raw = typeof payload === "string" ? payload : "";
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: "empty", formatted: "" };
+
+  // Plain JSON
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return { kind: "json", formatted: JSON.stringify(JSON.parse(trimmed), null, 2) };
+    } catch {
+      // fall through
+    }
+  }
+
+  // Socket.IO framing e.g. 42["message",{"room":1}]
+  const sioMatch = trimmed.match(/^(\d+)([\[{].*)$/s);
+  if (sioMatch) {
+    try {
+      const parsed = JSON.parse(sioMatch[2]);
+      return {
+        kind: "json",
+        formatted: `// Packet ${sioMatch[1]}\n${JSON.stringify(parsed, null, 2)}`,
+      };
+    } catch {
+      // fall through
+    }
+  }
+
+  return { kind: "text", formatted: raw };
+}
+
+export function severityRank(sev) {
+  const order = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+  return order[String(sev || "info").toLowerCase()] ?? 4;
+}
+
+export function filterAuditFindings(findings, opts = {}) {
+  const {
+    category = "all",
+    severity = "all",
+    search = "",
+    includeVendor = false,
+  } = opts;
+  const cat = String(category || "all").toLowerCase();
+  const sev = String(severity || "all").toLowerCase();
+  const q = String(search || "").trim().toLowerCase();
+
+  return (findings || [])
+    .filter((f) => {
+      if (!includeVendor && f.is_vendor) return false;
+      if (cat !== "all" && String(f.category || "").toLowerCase() !== cat) return false;
+      if (sev !== "all" && String(f.severity || "").toLowerCase() !== sev) return false;
+      if (q) {
+        const hay = `${f.title || ""} ${f.detail || ""} ${f.rule_id || ""} ${f.target_url || ""} ${f.snippet || ""} ${f.masked_value || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
+    .slice()
+    .sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
+}
+
+export function buildCytoscapeElements(graphData, searchQuery = "") {
+  const nodesRaw = Array.isArray(graphData?.nodes) ? graphData.nodes : [];
+  const edgesRaw = Array.isArray(graphData?.edges) ? graphData.edges : [];
+  const q = String(searchQuery || "").trim().toLowerCase();
+
+  const elements = [];
+  const matchedIds = new Set();
+
+  for (const n of nodesRaw) {
+    const classes = [`kind-${n.kind || "route"}`];
+    if (n.kind === "route") {
+      classes.push(`risk-${n.risk_level || "normal"}`);
+      if (Array.isArray(n.auto_tags) && n.auto_tags.includes("UNINVOKED")) {
+        classes.push("node-uninvoked");
+      }
+    }
+    if (n.kind === "script" && n.is_vendor) {
+      classes.push("node-vendor");
+    }
+
+    if (q) {
+      const hay = [
+        n.label || "",
+        n.path_template || "",
+        n.origin || "",
+        n.url || "",
+        ...(Array.isArray(n.auto_tags) ? n.auto_tags : []),
+        ...(Array.isArray(n.manual_tags) ? n.manual_tags : []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (hay.includes(q)) {
+        matchedIds.add(n.id);
+        classes.push("search-hit");
+      } else {
+        classes.push("search-dim");
+      }
+    }
+
+    elements.push({
+      group: "nodes",
+      data: { ...n },
+      classes: classes.join(" "),
+    });
+  }
+
+  for (const e of edgesRaw) {
+    const classes = [`edge-${e.edge_kind || "call"}`];
+    if (e.cross_origin) classes.push("cross-origin");
+    if (q && !matchedIds.has(e.source) && !matchedIds.has(e.target)) {
+      classes.push("search-dim");
+    }
+    elements.push({
+      group: "edges",
+      data: { ...e },
+      classes: classes.join(" "),
+    });
+  }
+
+  return { elements, matchCount: matchedIds.size };
+}

@@ -1,0 +1,292 @@
+"""SQLite WAL connection helper and schema initialization."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+SCHEMA_VERSION = 4
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS project_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chrome_sites (
+    id TEXT PRIMARY KEY,
+    origin TEXT UNIQUE NOT NULL,
+    site_domain TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chrome_records (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    session_id TEXT,
+    seq INTEGER NOT NULL DEFAULT 0,
+    method TEXT NOT NULL,
+    url TEXT NOT NULL,
+    path TEXT NOT NULL,
+    path_template TEXT NOT NULL,
+    query_string TEXT NOT NULL DEFAULT '',
+    status INTEGER,
+    mime_type TEXT NOT NULL DEFAULT '',
+    resource_type TEXT NOT NULL DEFAULT '',
+    request_headers_json TEXT NOT NULL DEFAULT '{}',
+    wire_request_headers_json TEXT NOT NULL DEFAULT '{}',
+    request_body TEXT NOT NULL DEFAULT '',
+    response_headers_json TEXT NOT NULL DEFAULT '{}',
+    response_body TEXT NOT NULL DEFAULT '',
+    body_truncated INTEGER NOT NULL DEFAULT 0,
+    redirect_chain_json TEXT NOT NULL DEFAULT '[]',
+    initiator_url TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    duration_ms REAL NOT NULL DEFAULT 0,
+    dedupe_key TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chrome_scripts (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT '',
+    is_vendor INTEGER NOT NULL DEFAULT 0,
+    analysis_status TEXT NOT NULL DEFAULT 'pending',
+    analysis_limited INTEGER NOT NULL DEFAULT 0,
+    analysis_json TEXT NOT NULL DEFAULT '{}',
+    error_text TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(site_id, url, sha256)
+);
+
+CREATE TABLE IF NOT EXISTS chrome_routes (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    path_template TEXT NOT NULL,
+    method TEXT NOT NULL,
+    has_http INTEGER NOT NULL DEFAULT 0,
+    has_call INTEGER NOT NULL DEFAULT 0,
+    has_template INTEGER NOT NULL DEFAULT 0,
+    has_form INTEGER NOT NULL DEFAULT 0,
+    has_string INTEGER NOT NULL DEFAULT 0,
+    last_status INTEGER,
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    params_json TEXT NOT NULL DEFAULT '{}',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    manual_tags_json TEXT NOT NULL DEFAULT '[]',
+    hidden INTEGER NOT NULL DEFAULT 0,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(site_id, path_template, method)
+);
+
+CREATE TABLE IF NOT EXISTS chrome_locations (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    route_id TEXT NOT NULL REFERENCES chrome_routes(id) ON DELETE CASCADE,
+    script_id TEXT NOT NULL REFERENCES chrome_scripts(id) ON DELETE CASCADE,
+    source_site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    ref_kind TEXT NOT NULL,
+    method TEXT NOT NULL DEFAULT 'GET',
+    raw_target TEXT NOT NULL,
+    resolved_url TEXT NOT NULL,
+    line INTEGER NOT NULL DEFAULT 1,
+    col INTEGER NOT NULL DEFAULT 0,
+    end_line INTEGER NOT NULL DEFAULT 1,
+    end_col INTEGER NOT NULL DEFAULT 0,
+    start_offset INTEGER NOT NULL DEFAULT 0,
+    end_offset INTEGER NOT NULL DEFAULT 0,
+    snippet TEXT NOT NULL DEFAULT '',
+    callee TEXT NOT NULL DEFAULT '',
+    fields_json TEXT NOT NULL DEFAULT '[]',
+    query_fields_json TEXT NOT NULL DEFAULT '[]',
+    confidence TEXT NOT NULL DEFAULT 'medium',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chrome_reviews (
+    route_id TEXT PRIMARY KEY REFERENCES chrome_routes(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'todo',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chrome_sourcemaps (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    script_id TEXT REFERENCES chrome_scripts(id) ON DELETE SET NULL,
+    url TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    file_name TEXT NOT NULL DEFAULT '',
+    source_root TEXT NOT NULL DEFAULT '',
+    source_count INTEGER NOT NULL DEFAULT 0,
+    content_count INTEGER NOT NULL DEFAULT 0,
+    raw_size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(site_id, url, sha256)
+);
+
+CREATE TABLE IF NOT EXISTS chrome_sourcemap_sources (
+    id TEXT PRIMARY KEY,
+    sourcemap_id TEXT NOT NULL REFERENCES chrome_sourcemaps(id) ON DELETE CASCADE,
+    source_path TEXT NOT NULL,
+    is_node_modules INTEGER NOT NULL DEFAULT 0,
+    has_content INTEGER NOT NULL DEFAULT 0,
+    content TEXT NOT NULL DEFAULT '',
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(sourcemap_id, source_path)
+);
+
+CREATE TABLE IF NOT EXISTS chrome_ws_frames (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    session_id TEXT,
+    connection_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    protocol TEXT NOT NULL DEFAULT 'ws',
+    direction TEXT NOT NULL,
+    opcode INTEGER NOT NULL DEFAULT 1,
+    event_type TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '',
+    payload_size INTEGER NOT NULL DEFAULT 0,
+    payload_truncated INTEGER NOT NULL DEFAULT 0,
+    timestamp_iso TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chrome_audit_findings (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    category TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL DEFAULT '',
+    target_url TEXT NOT NULL DEFAULT '',
+    is_vendor INTEGER NOT NULL DEFAULT 0,
+    line INTEGER NOT NULL DEFAULT 1,
+    col INTEGER NOT NULL DEFAULT 0,
+    start_offset INTEGER NOT NULL DEFAULT 0,
+    end_offset INTEGER NOT NULL DEFAULT 0,
+    snippet TEXT NOT NULL DEFAULT '',
+    masked_value TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT 'builtin',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(site_id, fingerprint)
+);
+
+CREATE INDEX IF NOT EXISTS idx_records_site_created
+    ON chrome_records(site_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_records_site_dedupe
+    ON chrome_records(site_id, dedupe_key);
+CREATE INDEX IF NOT EXISTS idx_scripts_site_url
+    ON chrome_scripts(site_id, url);
+CREATE INDEX IF NOT EXISTS idx_routes_site_hidden_path
+    ON chrome_routes(site_id, hidden, path_template);
+CREATE INDEX IF NOT EXISTS idx_locations_route
+    ON chrome_locations(route_id);
+CREATE INDEX IF NOT EXISTS idx_locations_script
+    ON chrome_locations(script_id);
+CREATE INDEX IF NOT EXISTS idx_sourcemaps_site
+    ON chrome_sourcemaps(site_id, url);
+CREATE INDEX IF NOT EXISTS idx_sm_sources_sm
+    ON chrome_sourcemap_sources(sourcemap_id, is_node_modules, source_path);
+CREATE INDEX IF NOT EXISTS idx_ws_frames_site_created
+    ON chrome_ws_frames(site_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_ws_frames_conn
+    ON chrome_ws_frames(site_id, connection_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_site_cat_sev
+    ON chrome_audit_findings(site_id, category, severity);
+CREATE INDEX IF NOT EXISTS idx_audit_site_target
+    ON chrome_audit_findings(site_id, target_kind, target_id);
+"""
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently migrate existing DBs to the latest schema version."""
+    conn.executescript(SCHEMA_SQL)
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_routes)").fetchall()}
+    if "manual_tags_json" not in cols:
+        conn.execute("ALTER TABLE chrome_routes ADD COLUMN manual_tags_json TEXT NOT NULL DEFAULT '[]'")
+    conn.execute(
+        "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
+    conn.commit()
+
+
+def open_db(db_path: Path) -> sqlite3.Connection:
+    """Open a SQLite connection configured with WAL, NORMAL sync, and busy_timeout=5000."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    has_meta = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_meta'"
+    ).fetchone()
+    if has_meta:
+        ver_row = conn.execute(
+            "SELECT value FROM project_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        cur_ver = int(ver_row["value"]) if ver_row and str(ver_row["value"]).isdigit() else 1
+        if cur_ver < SCHEMA_VERSION:
+            ensure_schema(conn)
+    return conn
+
+
+def init_schema(conn: sqlite3.Connection, project_id: str, project_name: str) -> None:
+    """Idempotently initialize WebMap2 project tables and metadata."""
+    ensure_schema(conn)
+    now = utc_now_iso()
+    conn.execute(
+        "INSERT OR IGNORE INTO project_meta(key, value) VALUES ('project_id', ?)",
+        (project_id,),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO project_meta(key, value) VALUES ('project_name', ?)",
+        (project_name,),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO project_meta(key, value) VALUES ('created_at', ?)",
+        (now,),
+    )
+    conn.commit()
+
+
+@contextmanager
+def db_session(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Context manager that opens, commits/rolls back, and closes a SQLite connection."""
+    conn = open_db(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
