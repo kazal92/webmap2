@@ -56,7 +56,7 @@ _NOISE_EXACT = frozenset(
 _RELATIVE_BASE_PATH_RE = re.compile(r"^[A-Za-z0-9_.\-/${}?=&%@:+~]+$")
 
 
-def is_noise_target(raw_target: str, *, has_base_url: bool = False) -> bool:
+def is_noise_target(raw_target: str, *, has_base_url: bool = False, ref_kind: str = "") -> bool:
     """Return True if a raw string/URL target is non-endpoint noise."""
     if not raw_target or not isinstance(raw_target, str):
         return True
@@ -91,6 +91,13 @@ def is_noise_target(raw_target: str, *, has_base_url: bool = False) -> bool:
     if clean_path.endswith(".map"):
         return True
     if has_base_url and _RELATIVE_BASE_PATH_RE.match(s) and not s.isdigit():
+        return False
+    if (
+        ref_kind.upper() in {"CALL", "TEMPLATE"}
+        and "/" in s
+        and not s.startswith(".")
+        and _RELATIVE_BASE_PATH_RE.match(s)
+    ):
         return False
     # Reject bare strings without slash or extension unless query/relative endpoint
     if not (

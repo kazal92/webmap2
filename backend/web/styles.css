@@ -516,6 +516,57 @@ body {
   font-size: 12px;
 }
 
+.unresolved-sinks-box {
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--bg-subcard);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.unresolved-sinks-box > summary {
+  cursor: pointer;
+  color: var(--amber);
+  font-weight: 600;
+  user-select: none;
+}
+.unresolved-sinks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.unresolved-sink-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 8px;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 11px;
+}
+.unresolved-sink-item:hover {
+  border-color: var(--accent);
+}
+.unresolved-sink-callee {
+  font-family: var(--mono);
+  color: var(--text-strong);
+  white-space: nowrap;
+}
+.unresolved-sink-snippet {
+  font-family: var(--mono);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .data-table {
   width: 100%;
   border-collapse: collapse;

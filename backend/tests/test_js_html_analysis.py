@@ -634,4 +634,213 @@ def test_no_minified_global_identifier_or_generic_method_pollution() -> None:
     assert "avoidRouteWatcher" not in post_user["fields"]
 
 
+def test_nested_spread_env_config_and_scoped_minified_vars(client: TestClient) -> None:
+    bundle = r"""
+    function libNoise() {
+      const t = "px";
+      const g = "importLibrary";
+      const o = "The Google Maps JavaScript API";
+      return t + g + o;
+    }
+    const envTable = {
+      development: { BASE_API: "https://dev-api.example.com/" },
+      production: { BASE_API: "https://api-www.example.com/" },
+    };
+    const activeEnv = "production";
+    const appCfg = { ...envTable[activeEnv] || envTable.development };
+    const httpMod = function(c) { return c; };
+    httpMod.AxiosHeaders = function() {};
+    httpMod.get = function() {};
+    httpMod.post = function() {};
+
+    function CaptchaWidget() {
+      const t = appCfg.BASE_API;
+      httpMod.get(t + "v1/front/captcha", { responseType: "blob" });
+      return httpMod.post(t + "v1/front/captcha/verify-captcha", { captcha: "1234" });
+    }
+    function FileDownloadBtn(fileObj) {
+      const g = appCfg.BASE_API;
+      return httpMod.get(`${g}v1/front/file/download/${fileObj.id}`, { responseType: "blob" });
+    }
+    """
+    sess = create_session(client, scope_origin="https://www.example.com", include_subdomains=True)
+    rec = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://www.example.com/assets/index.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": bundle,
+        },
+    )
+    assert rec.status_code == 200
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = {s["origin"]: s for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    assert "https://api-www.example.com" in sites
+    api_id = sites["https://api-www.example.com"]["id"]
+    routes = client.get(f"/api/v1/chrome/sites/{api_id}/routes?project_id=default").json()["routes"]
+    by_key = {(r["method"], r["path_template"]): r for r in routes}
+
+    assert ("GET", "/v1/front/captcha") in by_key
+    assert ("POST", "/v1/front/captcha/verify-captcha") in by_key
+    assert "captcha" in by_key[("POST", "/v1/front/captcha/verify-captcha")]["params"].get("js", [])
+    assert ("GET", "/v1/front/file/download/{param}") in by_key
+    assert all("px" not in p and "importLibrary" not in p for _, p in by_key)
+
+
+def test_store_axios_property_and_closure_factory_api_client(client: TestClient) -> None:
+    bundle = r"""
+    const envCfg = { BASE_API: "https://api-www.example.com/" };
+    const ax = function(c) { return c; };
+    ax.AxiosHeaders = function() {};
+    ax.create = function(c) { return c; };
+    const makeStore = fn => ({ getState: () => fn(() => {}, () => makeStoreRes) });
+    let makeStoreRes;
+    const apiStore = (() => {
+      const state = {
+        axiosInstance: ax.create({ baseURL: envCfg.BASE_API }),
+        request: async (s, r, i = "", a) => {
+          const o = getStore().axiosInstance;
+          let g = i ? `${s}/${i}` : s;
+          let h = {};
+          if (r === "delete" && a) h = { data: a };
+          else if (a) h = { data: a };
+          return o({ method: r, url: g, ...h });
+        },
+        createApiClient: s => ({
+          all: () => getStore().request(s, "get"),
+          find: r => getStore().request(s, "get", `${r}`),
+          update: (r, i) => getStore().request(s, "put", `${r}`, i),
+          submit: (r, i, a) => getStore().request(s, r, i, a),
+        }),
+      };
+      const getStore = () => state;
+      return { getState: getStore };
+    })();
+
+    const uploadStore = (() => {
+      const state = {
+        axiosInstance: ax.create({ baseURL: envCfg.BASE_API }),
+        uploadFile: async (s, r) => {
+          const a = getUpload().axiosInstance;
+          return a.post(s, r);
+        },
+        createFileUploadClient: s => ({
+          upload: r => getUpload().uploadFile(s, r),
+        }),
+      };
+      const getUpload = () => state;
+      return { getState: getUpload };
+    })();
+
+    const authClient = apiStore.getState().createApiClient("v1/front/auth");
+    const noticeClient = apiStore.getState().createApiClient("v1/front/notices");
+    const fileClient = uploadStore.getState().createFileUploadClient("v1/front/file/create");
+
+    const doLogin = payload => authClient.submit("post", "login", payload);
+    const listNotices = () => noticeClient.all();
+    const getNotice = id => noticeClient.find(id);
+    const updateNotice = (r, i) => noticeClient.update(r, i);
+
+    function submitLoginForm() {
+      return doLogin({ email: "a@b.com", password: "pw" });
+    }
+    function submitUpdate() {
+      return updateNotice(42, { title: "hello", visible: true });
+    }
+    function uploadDoc(fileObj) {
+      const fd = new FormData();
+      fd.append("fileUploadType", "REPORT");
+      fd.append("file", fileObj);
+      return fileClient.upload(fd);
+    }
+    """
+    sess = create_session(client, scope_origin="https://www.example.com", include_subdomains=True)
+    rec = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://www.example.com/assets/store-bundle.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": bundle,
+        },
+    )
+    assert rec.status_code == 200
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = {s["origin"]: s for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    assert "https://api-www.example.com" in sites
+    api_id = sites["https://api-www.example.com"]["id"]
+    routes = client.get(f"/api/v1/chrome/sites/{api_id}/routes?project_id=default").json()["routes"]
+    by_key = {(r["method"], r["path_template"]): r for r in routes}
+
+    assert ("POST", "/v1/front/auth/login") in by_key
+    assert set(by_key[("POST", "/v1/front/auth/login")]["params"].get("js", [])) >= {"email", "password"}
+    assert ("GET", "/v1/front/notices") in by_key
+    assert ("GET", "/v1/front/notices/{r}") in by_key or ("GET", "/v1/front/notices/{id}") in by_key
+    assert ("PUT", "/v1/front/notices/{r}") in by_key
+    assert set(by_key[("PUT", "/v1/front/notices/{r}")]["params"].get("js", [])) >= {"title", "visible"}
+    assert ("POST", "/v1/front/file/create") in by_key
+    assert set(by_key[("POST", "/v1/front/file/create")]["params"].get("js", [])) >= {"fileUploadType", "file"}
+
+
+def test_traffic_guided_http_prefix_discovery_and_unresolved_sinks(client: TestClient) -> None:
+    sess = create_session(client, scope_origin="https://www.example.com", include_subdomains=True)
+
+    # 1. Capture real HTTP traffic on api.example.com so prefix `v1/front/` is observed
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://api.example.com/v1/front/uris/menu",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "response_body": '{"ok":true}',
+        },
+    )
+
+    # 2. Capture JS bundle using Proxy/opaque calls + bare prefix string `"v1/front/admin/export"`
+    proxy_bundle = r"""
+    const hiddenPath = "v1/front/admin/export";
+    function opaqueDispatch(dynamicUrl) {
+      return fetch(dynamicUrl, { method: "POST" });
+    }
+    """
+    rec = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://www.example.com/assets/proxy.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": proxy_bundle,
+        },
+    )
+    app_site_id = rec.json()["site_id"]
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = {s["origin"]: s for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    api_id = sites["https://api.example.com"]["id"]
+    api_routes = client.get(f"/api/v1/chrome/sites/{api_id}/routes?project_id=default").json()["routes"]
+    by_key = {(r["method"], r["path_template"]): r for r in api_routes}
+    assert ("GET", "/v1/front/admin/export") in by_key
+    assert by_key[("GET", "/v1/front/admin/export")]["has_string"] is True
+
+    # 3. Verify unresolved_sinks is persisted in script analysis metadata
+    scripts = client.get(f"/api/v1/chrome/sites/{app_site_id}/scripts?project_id=default").json()["scripts"]
+    proxy_sc = next(s for s in scripts if "proxy.js" in s["url"])
+    sc_detail = client.get(f"/api/v1/chrome/scripts/{proxy_sc['id']}?project_id=default").json()["script"]
+    unresolved = sc_detail["analysis"].get("unresolved_sinks", [])
+    assert len(unresolved) >= 1
+    assert any(u["callee"] == "fetch" and u["method"] == "POST" for u in unresolved)
+
+
+
 

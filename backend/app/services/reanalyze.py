@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from ..analyzers.html_analyzer import analyze_html_document
 from ..analyzers.js_parser import analyze_js_code
+from ..analyzers.resources import is_static_asset_path
 from ..analyzers.route_catalog import is_noise_target, normalize_path_template, resolve_target_url
 from ..launcher_config import AnalysisConfig
 from ..settings import host_of, in_capture_scope, origin_of, site_domain
@@ -23,6 +24,69 @@ from ..store.script_store import (
 from ..store.sqlite_base import db_session
 
 SAST_SCHEMA_VERSION = 3
+
+_NON_API_ROOT_SEGMENTS = frozenset(
+    {"assets", "static", "public", "dist", "build", "img", "images", "fonts", "css", "js", "vendor", "_next"}
+)
+_ROOT_API_HINTS = frozenset({"api", "v1", "v2", "v3", "v4", "rest"})
+
+
+def collect_known_http_prefixes(
+    conn,
+    target_domain: str,
+    *,
+    max_prefixes: int = 30,
+) -> list[dict[str, str]]:
+    """Derive observed API path prefixes from real HTTP routes on the same site domain."""
+    if not target_domain:
+        return []
+    rows = conn.execute(
+        """
+        SELECT DISTINCT s.origin, r.path_template
+        FROM chrome_routes r
+        JOIN chrome_sites s ON s.id = r.site_id
+        WHERE s.site_domain = ? AND r.has_http = 1
+        """,
+        (target_domain,),
+    ).fetchall()
+
+    candidates: list[tuple[int, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        origin = str(row["origin"] or "").strip()
+        path_tpl = str(row["path_template"] or "").strip()
+        if not origin or not path_tpl or path_tpl == "/":
+            continue
+        raw_segs = [seg for seg in path_tpl.split("/") if seg]
+        if len(raw_segs) < 2:
+            continue
+        static_segs: list[str] = []
+        for seg in raw_segs:
+            low = seg.lower()
+            if seg.startswith("{") or is_static_asset_path("/" + seg):
+                break
+            if low.endswith((".js", ".mjs", ".cjs", ".html", ".htm", ".jsp", ".do", ".php", ".aspx", ".asp", ".xml", ".json", ".txt")):
+                break
+            static_segs.append(seg)
+        if not static_segs or static_segs[0].lower() in _NON_API_ROOT_SEGMENTS:
+            continue
+
+        if len(static_segs) >= 2:
+            p2 = f"{static_segs[0]}/{static_segs[1]}/"
+            key = (origin, p2.lower())
+            if key not in seen:
+                seen.add(key)
+                candidates.append((2, p2, origin))
+
+        if static_segs[0].lower() in _ROOT_API_HINTS:
+            p1 = f"{static_segs[0]}/"
+            key1 = (origin, p1.lower())
+            if key1 not in seen:
+                seen.add(key1)
+                candidates.append((1, p1, origin))
+
+    candidates.sort(key=lambda item: (-item[0], -len(item[1]), item[1], item[2]))
+    return [{"prefix": p, "origin": orig} for _, p, orig in candidates[:max_prefixes]]
 
 
 def persist_analysis_output(
@@ -48,7 +112,7 @@ def persist_analysis_output(
         raw_target = (item.get("raw_target") or "").strip()
         base_url = (item.get("base_url") or "").strip()
         ref_kind = (item.get("ref_kind") or "STRING").upper()
-        if is_noise_target(raw_target, has_base_url=bool(base_url)):
+        if is_noise_target(raw_target, has_base_url=bool(base_url), ref_kind=ref_kind):
             continue
 
         resolved_url = resolve_target_url(raw_target, base_url=base_url, page_url=page_url)
@@ -160,10 +224,11 @@ def analyze_single_script_sync(
     db_path = project_store.db_path(project_id)
     with db_session(db_path) as conn:
         script = get_script_in_project(conn, script_id)
-    if not script:
-        return {"status": "missing", "refs_added": 0, "strings_added": 0}
+        if not script:
+            return {"status": "missing", "refs_added": 0, "strings_added": 0}
+        eff_scope = scope_origin or script["origin"]
+        known_prefixes = collect_known_http_prefixes(conn, site_domain(host_of(eff_scope)))
 
-    eff_scope = scope_origin or script["origin"]
     try:
         if script["source_kind"] == "html":
             res = analyze_html_document(
@@ -180,6 +245,7 @@ def analyze_single_script_sync(
                 node_bin=analysis_cfg.node_bin,
                 timeout_sec=analysis_cfg.timeout_sec,
                 max_string_refs=analysis_cfg.max_js_url_strings,
+                known_prefixes=known_prefixes,
             )
     except Exception as exc:
         with db_session(db_path) as conn:
@@ -207,7 +273,11 @@ def analyze_single_script_sync(
             script_id,
             status="done",
             limited=limited,
-            analysis_data={**(res.get("stats") or {}), "sast_version": SAST_SCHEMA_VERSION},
+            analysis_data={
+                **(res.get("stats") or {}),
+                "sast_version": SAST_SCHEMA_VERSION,
+                "unresolved_sinks": list(res.get("unresolved_sinks") or [])[:30],
+            },
             error_text="",
         )
     return {"status": "done", "limited": limited, **counts}

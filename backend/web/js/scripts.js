@@ -272,6 +272,47 @@ export function initScripts({
         viewerBox.appendChild(warn);
       }
 
+      const unresolved = Array.isArray(sc.analysis?.unresolved_sinks) ? sc.analysis.unresolved_sinks : [];
+      if (unresolved.length > 0) {
+        const det = document.createElement("details");
+        det.className = "unresolved-sinks-box";
+        const sum = document.createElement("summary");
+        sum.textContent = `미해결 동적 HTTP 싱크/래퍼 ${unresolved.length}건 (클릭 시 원문 점프)`;
+        det.appendChild(sum);
+
+        const list = document.createElement("div");
+        list.className = "unresolved-sinks-list";
+        for (const item of unresolved) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "unresolved-sink-item";
+          const m = document.createElement("span");
+          m.className = `badge m-${item.method || "GET"}`;
+          m.textContent = item.method || "GET";
+          const calleeEl = document.createElement("span");
+          calleeEl.className = "unresolved-sink-callee";
+          calleeEl.textContent = `${item.callee || "http"} @ L${item.line}:${item.col ?? 0}`;
+          const snipEl = document.createElement("span");
+          snipEl.className = "unresolved-sink-snippet";
+          snipEl.textContent = item.snippet || "";
+          btn.append(m, calleeEl, snipEl);
+          btn.addEventListener("click", () => {
+            state.showFullScript = false;
+            state.jumpTarget = {
+              scriptId: sc.id,
+              line: item.line,
+              col: item.col ?? 0,
+              startOffset: item.start_offset,
+              endOffset: item.end_offset,
+            };
+            render();
+          });
+          list.appendChild(btn);
+        }
+        det.appendChild(list);
+        viewerBox.appendChild(det);
+      }
+
       const rawText = sc.content || "";
       const jump = state.jumpTarget && state.jumpTarget.scriptId === sc.id ? state.jumpTarget : null;
       const lang = sc.source_kind === "html" ? "markup" : "javascript";
