@@ -257,3 +257,30 @@ test("Graph: buildCytoscapeElements maps classes, cross-origin, and search highl
   assert.ok(routeNode.classes.includes("search-hit"));
   assert.ok(originNode.classes.includes("search-dim"));
 });
+
+test("URL helpers: isSafeHttpUrl and buildRouteUrl handle paths, GraphQL, preferredUrl, and unsafe schemes", async () => {
+  const { buildRouteUrl, isSafeHttpUrl } = await loadFormatModule();
+
+  assert.equal(isSafeHttpUrl("https://api.example.com/v1/users"), true);
+  assert.equal(isSafeHttpUrl("http://localhost:8080/login"), true);
+  assert.equal(isSafeHttpUrl("javascript:alert(1)"), false);
+  assert.equal(isSafeHttpUrl("data:text/html,hi"), false);
+  assert.equal(isSafeHttpUrl(""), false);
+
+  assert.equal(
+    buildRouteUrl("https://api.example.com/", "/v1/users"),
+    "https://api.example.com/v1/users"
+  );
+  assert.equal(
+    buildRouteUrl("https://api.example.com", "/graphql#GetUser"),
+    "https://api.example.com/graphql"
+  );
+  assert.equal(
+    buildRouteUrl("https://api.example.com", "/v1/terms", "https://api.example.com/v1/terms?termType=privacy"),
+    "https://api.example.com/v1/terms?termType=privacy"
+  );
+  assert.equal(
+    buildRouteUrl("https://api.example.com", "/v1/safe", "javascript:alert(1)"),
+    "https://api.example.com/v1/safe"
+  );
+});

@@ -1,5 +1,5 @@
 import { apiJson } from "./api.js";
-import { TRIAGE_TAG_LABELS, filterRoutes } from "./format.js";
+import { TRIAGE_TAG_LABELS, buildRouteUrl, filterRoutes, isSafeHttpUrl } from "./format.js";
 import { state, emit } from "./state.js";
 
 function makeBadge(text, className) {
@@ -28,6 +28,30 @@ export function initTree({ onSelectRoute, onToast }) {
   const includeHiddenEl = document.getElementById("chkIncludeHidden");
   const reviewStatusEl = document.getElementById("reviewStatusFilter");
   const sortSelectEl = document.getElementById("routeSortSelect");
+
+  function currentSiteOrigin() {
+    const site = state.sites.find((s) => s.id === state.siteId);
+    return site ? site.origin || "" : "";
+  }
+
+  function copyRouteUrl(url) {
+    if (!navigator.clipboard) {
+      onToast("클립보드 API를 사용할 수 없습니다.", true);
+      return;
+    }
+    navigator.clipboard.writeText(url).then(
+      () => onToast("URL 복사 완료"),
+      () => onToast("URL 복사 실패", true)
+    );
+  }
+
+  function openRouteUrl(url) {
+    if (!isSafeHttpUrl(url)) {
+      onToast("열 수 있는 HTTP/HTTPS URL이 아닙니다.", true);
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
 
   function render() {
     container.textContent = "";
@@ -88,6 +112,7 @@ export function initTree({ onSelectRoute, onToast }) {
       return;
     }
 
+    const siteOrigin = currentSiteOrigin();
     const frag = document.createDocumentFragment();
     for (const r of filtered) {
       const row = document.createElement("div");
@@ -106,8 +131,34 @@ export function initTree({ onSelectRoute, onToast }) {
       pathSpan.title = r.path_template;
       top.appendChild(pathSpan);
 
+      const fullUrl = buildRouteUrl(siteOrigin, r.path_template);
+      const actionsWrap = document.createElement("div");
+      actionsWrap.className = "route-actions";
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-ghost btn-xs";
+      copyBtn.textContent = "복사";
+      copyBtn.title = `전체 URL 복사: ${fullUrl}`;
+      copyBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        copyRouteUrl(fullUrl);
+      });
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn btn-ghost btn-xs";
+      openBtn.textContent = "열기";
+      openBtn.title = `새 탭에서 열기: ${fullUrl}`;
+      openBtn.disabled = !isSafeHttpUrl(fullUrl);
+      openBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openRouteUrl(fullUrl);
+      });
+
       const hideBtn = document.createElement("button");
-      hideBtn.className = "btn btn-ghost btn-sm";
+      hideBtn.type = "button";
+      hideBtn.className = "btn btn-ghost btn-xs";
       hideBtn.textContent = r.hidden ? "복원" : "숨김";
       hideBtn.title = r.hidden ? "숨김 해제 (DB 저장)" : "경로 숨김 (DB 저장)";
       hideBtn.addEventListener("click", async (ev) => {
@@ -128,7 +179,8 @@ export function initTree({ onSelectRoute, onToast }) {
           onToast(`숨김 상태 저장 실패: ${err.message}`, true);
         }
       });
-      top.appendChild(hideBtn);
+      actionsWrap.append(copyBtn, openBtn, hideBtn);
+      top.appendChild(actionsWrap);
 
       const meta = document.createElement("div");
       meta.className = "route-meta";

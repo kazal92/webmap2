@@ -129,6 +129,7 @@ body {
 .btn-ghost { background: transparent; border-color: var(--border); color: var(--text-muted); }
 .btn-ghost:hover { color: var(--text); border-color: #3a4c6a; }
 .btn-sm { padding: 3px 8px; font-size: 11px; }
+.btn-xs { padding: 2px 5px; font-size: 10px; line-height: 1.3; }
 
 .subnav {
   display: flex;
@@ -287,6 +288,12 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+}
+.route-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
 }
 .route-meta {
   display: flex;

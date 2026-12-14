@@ -1,5 +1,12 @@
 import { apiJson } from "./api.js";
-import { TRIAGE_TAG_LABELS, buildCurlCommand, formatBody, formatGraphqlBody } from "./format.js";
+import {
+  TRIAGE_TAG_LABELS,
+  buildCurlCommand,
+  buildRouteUrl,
+  formatBody,
+  formatGraphqlBody,
+  isSafeHttpUrl,
+} from "./format.js";
 import { renderCodeHighlighted } from "./highlight.js";
 import { state } from "./state.js";
 
@@ -55,6 +62,34 @@ export function initInspector({ onJumpToScript, onToast, onReviewSaved }) {
     actions.style.gap = "6px";
 
     const latest = records[0] || null;
+    const siteOrigin = (state.sites.find((s) => s.id === state.siteId) || {}).origin || "";
+    const preferredUrl =
+      latest?.url || locations.find((loc) => isSafeHttpUrl(loc.resolved_url))?.resolved_url || "";
+    const routeUrl = buildRouteUrl(siteOrigin, route.path_template, preferredUrl);
+
+    const copyUrlBtn = document.createElement("button");
+    copyUrlBtn.type = "button";
+    copyUrlBtn.className = "btn btn-ghost btn-sm";
+    copyUrlBtn.textContent = "URL 복사";
+    copyUrlBtn.title = routeUrl;
+    copyUrlBtn.addEventListener("click", () => copyText(routeUrl, onToast, "URL"));
+    actions.appendChild(copyUrlBtn);
+
+    const openPageBtn = document.createElement("button");
+    openPageBtn.type = "button";
+    openPageBtn.className = "btn btn-ghost btn-sm";
+    openPageBtn.textContent = "페이지 열기";
+    openPageBtn.title = `새 탭에서 열기: ${routeUrl}`;
+    openPageBtn.disabled = !isSafeHttpUrl(routeUrl);
+    openPageBtn.addEventListener("click", () => {
+      if (!isSafeHttpUrl(routeUrl)) {
+        onToast("열 수 있는 HTTP/HTTPS URL이 아닙니다.", true);
+        return;
+      }
+      window.open(routeUrl, "_blank", "noopener,noreferrer");
+    });
+    actions.appendChild(openPageBtn);
+
     const toggleBtn = document.createElement("button");
     toggleBtn.className = "btn btn-ghost btn-sm";
     toggleBtn.textContent = rawMode ? "포맷 보기" : "원본 보기";

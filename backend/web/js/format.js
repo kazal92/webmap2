@@ -504,3 +504,31 @@ export function buildCytoscapeElements(graphData, searchQuery = "") {
 
   return { elements, matchCount: matchedIds.size };
 }
+
+export function isSafeHttpUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return false;
+  try {
+    const parsed = new URL(s);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function buildRouteUrl(origin, pathTemplate, preferredUrl = "") {
+  const pref = String(preferredUrl || "").trim();
+  if (pref && isSafeHttpUrl(pref)) {
+    return pref;
+  }
+  const cleanOrigin = String(origin || "").trim().replace(/\/+$/, "");
+  const cleanPath = String(pathTemplate || "/").split("#", 1)[0].trim() || "/";
+  if (isSafeHttpUrl(cleanPath)) {
+    return cleanPath;
+  }
+  const normPath = cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`;
+  if (cleanOrigin && isSafeHttpUrl(cleanOrigin)) {
+    return `${cleanOrigin}${normPath}`;
+  }
+  return normPath;
+}
