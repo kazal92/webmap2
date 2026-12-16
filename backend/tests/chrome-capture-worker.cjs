@@ -6,6 +6,9 @@ const assert = require("node:assert/strict");
 const {
   UPLOAD_CONCURRENCY,
   RECORD_TIMEOUT_MS,
+  validateProjectId,
+  formatProjectOptionLabel,
+  pickSelectedProjectId,
   siteDomain,
   inCaptureScope,
   createUploadQueue,
@@ -179,4 +182,30 @@ test("ws:// and wss:// scope and WebSocketTracker CDP frame correlation", () => 
   );
   assert.equal(sse.protocol, "sse");
   assert.equal(sse.event_type, "update");
+});
+
+test("project dropdown helpers: validateProjectId, formatProjectOptionLabel, pickSelectedProjectId", () => {
+  assert.deepEqual(validateProjectId(" target-app_1 "), {
+    ok: true,
+    id: "target-app_1",
+    error: "",
+  });
+  assert.equal(validateProjectId("").ok, false);
+  assert.equal(validateProjectId("../escape").ok, false);
+  assert.equal(validateProjectId("한글").ok, false);
+
+  assert.equal(
+    formatProjectOptionLabel({ id: "cuberefund", name: "CubeRefund 운영", counts: { routes: 97 } }),
+    "CubeRefund 운영 (cuberefund) · 경로 97"
+  );
+  assert.equal(
+    formatProjectOptionLabel({ id: "default", name: "default", counts: { routes: 0 } }),
+    "default · 경로 0"
+  );
+  assert.equal(formatProjectOptionLabel({ id: "p1" }), "p1 · 경로 0");
+
+  const projects = [{ id: "default" }, { id: "cuberefund" }];
+  assert.equal(pickSelectedProjectId(projects, "cuberefund"), "cuberefund");
+  assert.equal(pickSelectedProjectId(projects, "deleted-id"), "default");
+  assert.equal(pickSelectedProjectId([], "default"), "");
 });

@@ -532,3 +532,106 @@ export function buildRouteUrl(origin, pathTemplate, preferredUrl = "") {
   }
   return normPath;
 }
+
+export function buildSessionPollSignature(projectId, session) {
+  const pid = String(projectId || "");
+  if (!session || typeof session !== "object") {
+    return `${pid}|none`;
+  }
+  const c = session.counters || {};
+  return [
+    pid,
+    session.id || "",
+    session.status || "",
+    Number(c.captured || 0),
+    Number(c.deduped || 0),
+    Number(c.skipped_scope || 0),
+    Number(c.skipped_static || 0),
+    Number(c.queued_scripts || 0),
+    Number(c.pending_analysis || 0),
+    Number(c.analyzed_scripts || 0),
+    Number(c.analysis_errors || 0),
+    Number(c.sourcemaps_captured || 0),
+    Number(c.ws_frames || 0),
+  ].join("|");
+}
+
+export function buildCollectionSignature(items, keyFn) {
+  const list = Array.isArray(items) ? items : [];
+  const mapper = typeof keyFn === "function" ? keyFn : (item) => String(item?.id ?? "");
+  return `${list.length}|${list.map((item, idx) => mapper(item, idx)).join("\n")}`;
+}
+
+export function buildSitesSignature(sites) {
+  return buildCollectionSignature(sites, (s) => `${s?.id || ""}:${s?.origin || ""}:${s?.route_count ?? 0}`);
+}
+
+export function buildRoutesSignature(routes) {
+  return buildCollectionSignature(routes, (r) => {
+    const flags = `${r?.has_http ? 1 : 0}${r?.has_call ? 1 : 0}${r?.has_template ? 1 : 0}${r?.has_form ? 1 : 0}${r?.has_string ? 1 : 0}`;
+    const autoTags = Array.isArray(r?.auto_tags) ? r.auto_tags.join(",") : "";
+    const manualTags = Array.isArray(r?.manual_tags) ? r.manual_tags.join(",") : "";
+    return [
+      r?.id || "",
+      r?.method || "",
+      r?.path_template || "",
+      r?.last_status ?? "",
+      r?.hit_count ?? 0,
+      flags,
+      r?.vendor_only ? 1 : 0,
+      r?.hidden ? 1 : 0,
+      r?.param_count ?? 0,
+      r?.triage_score ?? 0,
+      r?.review_status || "",
+      r?.review_priority || "",
+      r?.review_note || "",
+      autoTags,
+      manualTags,
+    ].join(":");
+  });
+}
+
+export function buildScriptsSignature(scripts) {
+  return buildCollectionSignature(
+    scripts,
+    (s) =>
+      `${s?.id || ""}:${s?.analysis_status || ""}:${s?.analysis_limited ? 1 : 0}:${s?.location_count ?? 0}:${s?.size_bytes ?? 0}:${s?.updated_at || ""}`
+  );
+}
+
+export function buildSourcemapsSignature(sourcemaps, sources = []) {
+  const smSig = buildCollectionSignature(
+    sourcemaps,
+    (sm) => `${sm?.id || ""}:${sm?.app_source_count ?? 0}:${sm?.source_count ?? 0}`
+  );
+  const srcSig = buildCollectionSignature(
+    sources,
+    (src) => `${src?.id || ""}:${src?.source_path || ""}:${src?.size_bytes ?? 0}`
+  );
+  return `${smSig}||${srcSig}`;
+}
+
+export function buildRecordsSignature(records) {
+  return buildCollectionSignature(records, (r) => `${r?.id || ""}:${r?.seq ?? 0}:${r?.status ?? ""}`);
+}
+
+export function buildWsSignature(connections, frames) {
+  const connSig = buildCollectionSignature(
+    connections,
+    (c) => `${c?.connection_id || ""}:${c?.sent_count ?? 0}:${c?.received_count ?? 0}`
+  );
+  const frameSig = buildCollectionSignature(frames, (f) => `${f?.id || ""}:${f?.payload_size ?? 0}`);
+  return `${connSig}||${frameSig}`;
+}
+
+export function buildAuditSignature(findings, summary) {
+  const bySev = summary?.by_severity || {};
+  const sevPart = ["critical", "high", "medium", "low", "info"]
+    .map((k) => `${k}=${Number(bySev[k] || 0)}`)
+    .join(",");
+  const listSig = buildCollectionSignature(
+    findings,
+    (f) => `${f?.id || ""}:${f?.severity || ""}:${f?.category || ""}:${f?.line ?? 0}`
+  );
+  return `${Number(summary?.total || 0)}|${sevPart}||${listSig}`;
+}

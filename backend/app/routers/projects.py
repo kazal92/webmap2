@@ -18,6 +18,11 @@ class CreateProjectBody(BaseModel):
     name: str | None = None
 
 
+class UpdateProjectBody(BaseModel):
+    new_id: str | None = None
+    name: str | None = None
+
+
 @router.get("")
 def list_projects(request: Request) -> dict:
     store = request.app.state.project_store
@@ -34,15 +39,56 @@ def create_project(request: Request, body: CreateProjectBody) -> dict:
     return {"project": project}
 
 
+@router.patch("/{project_id}")
+def update_project(request: Request, project_id: str, body: UpdateProjectBody) -> dict:
+    store = request.app.state.project_store
+    mgr = request.app.state.session_manager
+    clean_new_id = body.new_id.strip() if body.new_id is not None else ""
+    wants_rename = bool(clean_new_id and clean_new_id != project_id)
+    if wants_rename and mgr.has_busy_session(project_id):
+        raise HTTPException(
+            status_code=409,
+            detail="캡처 또는 분석이 진행 중인 프로젝트의 ID는 변경할 수 없습니다. 먼저 캡처를 중지하세요.",
+        )
+    try:
+        project = store.update_project(project_id, new_id=body.new_id, name=body.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (PermissionError, OSError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"프로젝트 파일을 변경할 수 없습니다 (다른 프로세스가 사용 중인지 확인하세요): {exc}",
+        ) from exc
+    if project["id"] != project_id:
+        mgr.rename_project_sessions(project_id, project["id"])
+    return {"project": project, "previous_id": project_id}
+
+
 @router.delete("/{project_id}")
 def delete_project(request: Request, project_id: str) -> dict:
     store = request.app.state.project_store
+    mgr = request.app.state.session_manager
+    if mgr.has_busy_session(project_id):
+        raise HTTPException(
+            status_code=409,
+            detail="캡처 또는 분석이 진행 중인 프로젝트는 삭제할 수 없습니다. 먼저 캡처를 중지하세요.",
+        )
     try:
         deleted = store.delete_project(project_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (PermissionError, OSError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"프로젝트 파일을 삭제할 수 없습니다 (다른 프로세스가 사용 중인지 확인하세요): {exc}",
+        ) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail="Project not found")
+    mgr.remove_project_sessions(project_id)
     return {"deleted": True, "project_id": project_id}
 
 

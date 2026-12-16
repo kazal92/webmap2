@@ -101,11 +101,93 @@ class ProjectStore:
                 continue
         return results
 
+    def update_project(
+        self,
+        project_id: str,
+        *,
+        new_id: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        old_id = validate_project_id(project_id)
+        old_path = self.db_path(old_id)
+        if not old_path.is_file():
+            raise FileNotFoundError(f"Project '{old_id}' not found")
+
+        target_id = (
+            validate_project_id(new_id)
+            if (new_id is not None and str(new_id).strip())
+            else old_id
+        )
+        rename_needed = target_id != old_id
+        target_path = self.db_path(target_id)
+
+        if rename_needed:
+            same_ci = old_id.lower() == target_id.lower()
+            if not same_ci and target_path.exists():
+                raise FileExistsError(f"Project '{target_id}' already exists")
+
+            conn = open_db(old_path)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.commit()
+            finally:
+                conn.close()
+
+            if same_ci:
+                tmp_path = old_path.with_name(f".{old_id}.renaming.sqlite3")
+                if tmp_path.exists():
+                    tmp_path.unlink()
+                old_path.rename(tmp_path)
+                for suffix in ("-wal", "-shm"):
+                    old_side = Path(f"{old_path}{suffix}")
+                    tmp_side = Path(f"{tmp_path}{suffix}")
+                    if tmp_side.exists():
+                        tmp_side.unlink()
+                    if old_side.exists():
+                        old_side.rename(tmp_side)
+                tmp_path.rename(target_path)
+                for suffix in ("-wal", "-shm"):
+                    tmp_side = Path(f"{tmp_path}{suffix}")
+                    tgt_side = Path(f"{target_path}{suffix}")
+                    if tmp_side.exists():
+                        tmp_side.rename(tgt_side)
+            else:
+                old_path.rename(target_path)
+                for suffix in ("-wal", "-shm"):
+                    old_side = Path(f"{old_path}{suffix}")
+                    if old_side.exists():
+                        old_side.rename(Path(f"{target_path}{suffix}"))
+
+            with db_session(target_path) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('project_id', ?)",
+                    (target_id,),
+                )
+
+        if name is not None:
+            eff_name = name.strip() or target_id
+            with db_session(target_path) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('project_name', ?)",
+                    (eff_name,),
+                )
+
+        return self.get_project(target_id)
+
     def delete_project(self, project_id: str) -> bool:
         pid = validate_project_id(project_id)
         path = self.db_path(pid)
         if not path.is_file():
             return False
+        try:
+            conn = open_db(path)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.DatabaseError:
+            pass
         for suffix in ("", "-wal", "-shm"):
             target = Path(f"{path}{suffix}")
             if target.exists():

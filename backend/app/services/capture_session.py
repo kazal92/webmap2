@@ -132,6 +132,31 @@ class CaptureSessionManager:
         items.sort(key=lambda s: s.created_at, reverse=True)
         return [s.to_dict(include_token=False) for s in items]
 
+    def has_busy_session(self, project_id: str) -> bool:
+        """Return True if project has active/paused sessions or pending background tasks."""
+        for sess in self._sessions.values():
+            if sess.project_id != project_id:
+                continue
+            if sess.status in {"active", "paused"}:
+                return True
+            if any(not t.done() for t in sess.tasks):
+                return True
+        return False
+
+    def rename_project_sessions(self, old_id: str, new_id: str) -> None:
+        """Update session project_id references after a project ID rename."""
+        for sess in self._sessions.values():
+            if sess.project_id == old_id:
+                sess.project_id = new_id
+
+    def remove_project_sessions(self, project_id: str) -> None:
+        """Discard stopped/idle session records belonging to a deleted project."""
+        to_remove = [
+            sid for sid, sess in self._sessions.items() if sess.project_id == project_id
+        ]
+        for sid in to_remove:
+            self._sessions.pop(sid, None)
+
     def pause_session(self, session_id: str) -> CaptureSession:
         sess = self.get_session(session_id)
         if sess.status == "stopped":

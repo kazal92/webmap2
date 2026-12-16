@@ -105,13 +105,50 @@ def test_security_middlewares_and_499_disconnect(client: TestClient) -> None:
     )
     assert evil_sess_resp.status_code == 403
 
-    # Extension origin stays blocked on non-extension UI APIs (least privilege)
-    ext_proj_resp = client.post(
+    # Chrome extension Origin allowed on project listing & creation (least privilege)
+    ext_proj_opt = client.options(
+        "/api/v1/projects",
+        headers={"Origin": VALID_EXT_ORIGIN},
+    )
+    assert ext_proj_opt.status_code == 204
+    assert ext_proj_opt.headers.get("access-control-allow-origin") == VALID_EXT_ORIGIN
+
+    ext_proj_list = client.get(
+        "/api/v1/projects",
+        headers={"Origin": VALID_EXT_ORIGIN},
+    )
+    assert ext_proj_list.status_code == 200
+    assert ext_proj_list.headers.get("access-control-allow-origin") == VALID_EXT_ORIGIN
+
+    ext_proj_create = client.post(
         "/api/v1/projects",
         headers={"Origin": VALID_EXT_ORIGIN, **UI_SYNC_HEADERS},
-        json={"id": "ext-should-fail", "name": "Fail"},
+        json={"id": "ext-created", "name": "Ext Created"},
     )
-    assert ext_proj_resp.status_code == 403
+    assert ext_proj_create.status_code == 200
+    assert ext_proj_create.headers.get("access-control-allow-origin") == VALID_EXT_ORIGIN
+
+    # Arbitrary web origin blocked on project creation
+    evil_proj_create = client.post(
+        "/api/v1/projects",
+        headers={"Origin": "https://evil.example", **UI_SYNC_HEADERS},
+        json={"id": "evil-proj", "name": "Evil"},
+    )
+    assert evil_proj_create.status_code == 403
+
+    # Extension origin stays blocked on project edit/delete (least privilege)
+    ext_proj_patch = client.patch(
+        "/api/v1/projects/ext-created",
+        headers={"Origin": VALID_EXT_ORIGIN, **UI_SYNC_HEADERS},
+        json={"name": "Blocked"},
+    )
+    assert ext_proj_patch.status_code == 403
+
+    ext_proj_del = client.delete(
+        "/api/v1/projects/ext-created",
+        headers={"Origin": VALID_EXT_ORIGIN, **UI_SYNC_HEADERS},
+    )
+    assert ext_proj_del.status_code == 403
 
 
 def test_capture_dedupe_pause_resume_and_subdomain_distribution(client: TestClient) -> None:
@@ -295,3 +332,97 @@ def test_client_disconnect_returns_499(client: TestClient) -> None:
         assert resp.status_code == 499
     finally:
         capture_router.Request.body = orig_body
+
+
+def test_project_update_rename_and_delete_lifecycle(client: TestClient, isolated_projects_dir) -> None:
+    # Create two projects
+    r_a = client.post(
+        "/api/v1/projects",
+        headers=UI_SYNC_HEADERS,
+        json={"id": "proj-a", "name": "Project A"},
+    )
+    assert r_a.status_code == 200
+    r_other = client.post(
+        "/api/v1/projects",
+        headers=UI_SYNC_HEADERS,
+        json={"id": "proj-existing", "name": "Existing"},
+    )
+    assert r_other.status_code == 200
+
+    # Capture a route in proj-a
+    sess = create_session(client, project_id="proj-a", scope_origin="https://app.example.co.kr")
+    rec = post_capture_record(
+        client,
+        sess,
+        {"url": "https://app.example.co.kr/api/v1/profile", "method": "GET", "status": 200},
+    )
+    assert rec.status_code == 200
+
+    # Display name edit works even while capture session is active
+    rename_name_resp = client.patch(
+        "/api/v1/projects/proj-a",
+        headers=UI_SYNC_HEADERS,
+        json={"name": "Project A Renamed"},
+    )
+    assert rename_name_resp.status_code == 200
+    assert rename_name_resp.json()["project"]["name"] == "Project A Renamed"
+    assert rename_name_resp.json()["project"]["id"] == "proj-a"
+
+    # ID rename & delete blocked (409) while capture session is active
+    busy_rename = client.patch(
+        "/api/v1/projects/proj-a",
+        headers=UI_SYNC_HEADERS,
+        json={"new_id": "proj-b", "name": "Project B"},
+    )
+    assert busy_rename.status_code == 409
+    busy_delete = client.delete("/api/v1/projects/proj-a", headers=UI_SYNC_HEADERS)
+    assert busy_delete.status_code == 409
+
+    # Stop session, then rename ID + name
+    stop_resp = client.post(f"/api/v1/chrome/sessions/{sess['id']}/stop", headers=UI_SYNC_HEADERS)
+    assert stop_resp.status_code == 200
+
+    # Duplicate ID conflict returns 409
+    dup_resp = client.patch(
+        "/api/v1/projects/proj-a",
+        headers=UI_SYNC_HEADERS,
+        json={"new_id": "proj-existing"},
+    )
+    assert dup_resp.status_code == 409
+
+    rename_resp = client.patch(
+        "/api/v1/projects/proj-a",
+        headers=UI_SYNC_HEADERS,
+        json={"new_id": "proj-b", "name": "Project B"},
+    )
+    assert rename_resp.status_code == 200
+    proj_b = rename_resp.json()["project"]
+    assert proj_b["id"] == "proj-b"
+    assert proj_b["name"] == "Project B"
+    assert proj_b["counts"]["routes"] == 1
+    assert not (isolated_projects_dir / "proj-a.sqlite3").exists()
+    assert (isolated_projects_dir / "proj-b.sqlite3").is_file()
+
+    # Case-only rename on Windows/Linux works cleanly
+    case_resp = client.patch(
+        "/api/v1/projects/proj-b",
+        headers=UI_SYNC_HEADERS,
+        json={"new_id": "Proj-B", "name": "Project B Upper"},
+    )
+    assert case_resp.status_code == 200
+    assert case_resp.json()["project"]["id"] == "Proj-B"
+
+    # Data remains intact under new project ID
+    sites_b = client.get("/api/v1/chrome/sites?project_id=Proj-B").json()["sites"]
+    assert len(sites_b) == 1
+    routes_b = client.get(f"/api/v1/chrome/sites/{sites_b[0]['id']}/routes?project_id=Proj-B").json()["routes"]
+    assert any(r["path_template"] == "/api/v1/profile" for r in routes_b)
+
+    # Delete all projects including default -> list becomes empty cleanly
+    for pid in ("Proj-B", "proj-existing", "default"):
+        del_resp = client.delete(f"/api/v1/projects/{pid}", headers=UI_SYNC_HEADERS)
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+
+    assert not (isolated_projects_dir / "default.sqlite3").exists()
+    assert client.get("/api/v1/projects").json()["projects"] == []

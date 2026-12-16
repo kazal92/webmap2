@@ -1,6 +1,16 @@
 import { apiJson } from "./api.js";
 import { initAudit } from "./audit.js";
 import { initCaptureList } from "./capture_list.js";
+import {
+  buildAuditSignature,
+  buildRecordsSignature,
+  buildRoutesSignature,
+  buildScriptsSignature,
+  buildSessionPollSignature,
+  buildSitesSignature,
+  buildSourcemapsSignature,
+  buildWsSignature,
+} from "./format.js";
 import { initGraph } from "./graph.js";
 import { initInspector } from "./inspector.js";
 import { initReport } from "./report.js";
@@ -10,11 +20,45 @@ import { initTree } from "./tree.js";
 import { initWsFrames } from "./ws_frames.js";
 
 const projectSelect = document.getElementById("projectSelect");
+const btnEditProject = document.getElementById("btnEditProject");
+const btnDeleteProject = document.getElementById("btnDeleteProject");
+const btnReanalyze = document.getElementById("btnReanalyze");
+const projectModalBackdrop = document.getElementById("projectModalBackdrop");
+const projectModalTitle = document.getElementById("projectModalTitle");
+const projectModalForm = document.getElementById("projectModalForm");
+const projectModalId = document.getElementById("projectModalId");
+const projectModalName = document.getElementById("projectModalName");
+const projectModalError = document.getElementById("projectModalError");
+const btnProjectModalCancel = document.getElementById("btnProjectModalCancel");
+const btnProjectModalSubmit = document.getElementById("btnProjectModalSubmit");
 const siteSelect = document.getElementById("siteSelect");
 const sessionPill = document.getElementById("sessionStatusPill");
 const toastEl = document.getElementById("toastBanner");
 const leftPane = document.getElementById("leftPane");
 const splitter = document.getElementById("paneSplitter");
+
+let pollInFlight = false;
+let lastActiveSessionPending = false;
+const lastSignatures = {
+  session: null,
+  sites: null,
+  routes: null,
+  scripts: null,
+  sourcemaps: null,
+  records: null,
+  ws: null,
+  audit: null,
+};
+
+function resetViewSignatures() {
+  lastSignatures.sites = null;
+  lastSignatures.routes = null;
+  lastSignatures.scripts = null;
+  lastSignatures.sourcemaps = null;
+  lastSignatures.records = null;
+  lastSignatures.ws = null;
+  lastSignatures.audit = null;
+}
 
 let toastTimer = null;
 function showToast(msg, isError = false) {
@@ -219,12 +263,20 @@ const reportView = initReport({
     await loadReportPreview();
   },
   onDownloadMd: () => {
+    if (!state.projectId) {
+      showToast("먼저 프로젝트를 생성하세요.", true);
+      return;
+    }
     window.open(
       `/api/v1/projects/${encodeURIComponent(state.projectId)}/export?${buildReportQueryString({ format: "md" })}`,
       "_blank"
     );
   },
   onDownloadCsv: () => {
+    if (!state.projectId) {
+      showToast("먼저 프로젝트를 생성하세요.", true);
+      return;
+    }
     const extra = state.siteId ? `&site_id=${encodeURIComponent(state.siteId)}` : "";
     window.open(
       `/api/v1/projects/${encodeURIComponent(state.projectId)}/export?format=csv${extra}`,
@@ -242,6 +294,7 @@ const graphView = initGraph({
     if (nodeData.site_id && nodeData.site_id !== state.siteId) {
       state.siteId = nodeData.site_id;
       siteSelect.value = nodeData.site_id;
+      resetViewSignatures();
       await Promise.all([loadRoutes(), loadScripts(), loadSourcemaps(), loadRecords(), loadWsFrames(), loadAuditFindings()]);
     }
     state.selectedRouteId = nodeData.route_id;
@@ -260,6 +313,7 @@ const graphView = initGraph({
     if (!targetSiteId || targetSiteId === state.siteId) return;
     state.siteId = targetSiteId;
     siteSelect.value = targetSiteId;
+    resetViewSignatures();
     await Promise.all([loadRoutes(), loadScripts(), loadSourcemaps(), loadRecords(), loadWsFrames(), loadAuditFindings()]);
     inspector.render();
     showToast("선택한 Origin으로 전환했습니다.");
@@ -270,23 +324,82 @@ subscribe(() => {
   tree.render();
 });
 
+function resetProjectDependentState() {
+  state.siteId = "";
+  state.sites = [];
+  state.routes = [];
+  state.selectedRouteId = "";
+  state.routeDetail = null;
+  state.scripts = [];
+  state.selectedScriptId = "";
+  state.selectedScript = null;
+  state.selectedSourcemapId = "";
+  state.sourcemapSources = [];
+  state.selectedSourceId = "";
+  state.selectedSource = null;
+  state.sourcemapSearchResults = null;
+  state.records = [];
+  state.wsConnections = [];
+  state.wsFrames = [];
+  state.auditFindings = [];
+  state.auditSummary = { total: 0, by_severity: {}, by_category: {} };
+  state.graphData = null;
+  state.graphSelectedNode = null;
+  state.reportPreview = null;
+}
+
+function clearProjectWorkspace() {
+  state.projectId = "";
+  state.sessions = [];
+  resetProjectDependentState();
+  projectSelect.textContent = "";
+  const opt = document.createElement("option");
+  opt.value = "";
+  opt.textContent = "(프로젝트 없음)";
+  opt.selected = true;
+  projectSelect.appendChild(opt);
+  projectSelect.disabled = true;
+  siteSelect.textContent = "";
+  btnEditProject.disabled = true;
+  btnDeleteProject.disabled = true;
+  btnReanalyze.disabled = true;
+  sessionPill.className = "session-pill";
+  sessionPill.textContent = "세션 없음";
+  lastSignatures.session = null;
+  resetViewSignatures();
+  renderAll();
+}
+
 async function loadProjects() {
   const data = await apiJson("/api/v1/projects");
   state.projects = data.projects || [];
   projectSelect.textContent = "";
+  if (state.projects.length === 0) {
+    clearProjectWorkspace();
+    return;
+  }
+  projectSelect.disabled = false;
+  btnEditProject.disabled = false;
+  btnDeleteProject.disabled = false;
+  btnReanalyze.disabled = false;
+
+  if (!state.projects.some((p) => p.id === state.projectId)) {
+    state.projectId = state.projects[0].id;
+  }
   for (const p of state.projects) {
     const opt = document.createElement("option");
     opt.value = p.id;
-    opt.textContent = `${p.name} (${p.id})`;
+    opt.textContent = p.name && p.name !== p.id ? `${p.name} (${p.id})` : p.id;
     if (p.id === state.projectId) opt.selected = true;
     projectSelect.appendChild(opt);
   }
 }
 
 async function loadSites({ fromPolling = false } = {}) {
+  if (!state.projectId) return;
   const data = await apiJson(`/api/v1/chrome/sites?project_id=${encodeURIComponent(state.projectId)}`);
   state.sites = data.sites || [];
-  siteSelect.textContent = "";
+  const nextSitesSig = buildSitesSignature(state.sites);
   if (state.sites.length === 0) {
     state.siteId = "";
     state.routes = [];
@@ -303,35 +416,54 @@ async function loadSites({ fromPolling = false } = {}) {
     state.wsFrames = [];
     state.auditFindings = [];
     state.auditSummary = { total: 0, by_severity: {}, by_category: {} };
-    renderAll();
+    const shouldRender = !fromPolling || lastSignatures.sites !== nextSitesSig;
+    siteSelect.textContent = "";
+    resetViewSignatures();
+    lastSignatures.sites = nextSitesSig;
+    if (shouldRender) renderAll();
     return;
   }
+  const prevSiteId = state.siteId;
   if (!state.sites.some((s) => s.id === state.siteId)) {
     state.siteId = state.sites[0].id;
   }
-  for (const s of state.sites) {
-    const opt = document.createElement("option");
-    opt.value = s.id;
-    opt.textContent = `${s.origin} (경로 ${s.route_count})`;
-    if (s.id === state.siteId) opt.selected = true;
-    siteSelect.appendChild(opt);
+  const siteChanged = state.siteId !== prevSiteId;
+  if (siteChanged) {
+    resetViewSignatures();
+  }
+  const shouldRebuildSelect =
+    (!fromPolling || nextSitesSig !== lastSignatures.sites || siteChanged) &&
+    document.activeElement !== siteSelect;
+  if (shouldRebuildSelect) {
+    siteSelect.textContent = "";
+    for (const s of state.sites) {
+      const opt = document.createElement("option");
+      opt.value = s.id;
+      opt.textContent = `${s.origin} (경로 ${s.route_count})`;
+      if (s.id === state.siteId) opt.selected = true;
+      siteSelect.appendChild(opt);
+    }
+    lastSignatures.sites = nextSitesSig;
   }
   await Promise.all([
-    loadRoutes(),
-    loadScripts(),
-    loadSourcemaps(),
-    loadRecords(),
-    loadWsFrames({ skipRenderIfTyping: fromPolling }),
-    loadAuditFindings(),
+    loadRoutes({ fromPolling }),
+    loadScripts({ fromPolling }),
+    loadSourcemaps({ fromPolling }),
+    loadRecords({ fromPolling }),
+    loadWsFrames({ fromPolling, skipRenderIfTyping: fromPolling }),
+    loadAuditFindings({ fromPolling }),
   ]);
 }
 
-async function loadRoutes() {
+async function loadRoutes({ fromPolling = false } = {}) {
   if (!state.siteId) return;
   const data = await apiJson(
     `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/routes?project_id=${encodeURIComponent(state.projectId)}&include_hidden=true`
   );
   state.routes = data.routes || [];
+  const sig = `${state.siteId}|${buildRoutesSignature(state.routes)}`;
+  if (fromPolling && sig === lastSignatures.routes) return;
+  lastSignatures.routes = sig;
   tree.render();
 }
 
@@ -344,13 +476,16 @@ async function loadRouteDetail(routeId) {
   inspector.render();
 }
 
-async function loadScripts() {
+async function loadScripts({ fromPolling = false } = {}) {
   if (!state.siteId) return;
   const data = await apiJson(
     `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/scripts?project_id=${encodeURIComponent(state.projectId)}`
   );
   state.scripts = data.scripts || [];
-  scriptsView.render();
+  const sig = `${state.siteId}|${buildScriptsSignature(state.scripts)}`;
+  if (fromPolling && sig === lastSignatures.scripts) return;
+  lastSignatures.scripts = sig;
+  scriptsView.render({ preserveScroll: fromPolling });
 }
 
 async function loadScriptDetail(scriptId) {
@@ -363,16 +498,19 @@ async function loadScriptDetail(scriptId) {
   scriptsView.render();
 }
 
-async function loadRecords() {
+async function loadRecords({ fromPolling = false } = {}) {
   if (!state.siteId) return;
   const data = await apiJson(
     `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/records?project_id=${encodeURIComponent(state.projectId)}`
   );
   state.records = data.records || [];
+  const sig = `${state.siteId}|${buildRecordsSignature(state.records)}`;
+  if (fromPolling && sig === lastSignatures.records) return;
+  lastSignatures.records = sig;
   captureList.render();
 }
 
-async function loadSourcemaps() {
+async function loadSourcemaps({ fromPolling = false } = {}) {
   if (!state.siteId) return;
   const data = await apiJson(
     `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/sourcemaps?project_id=${encodeURIComponent(state.projectId)}`
@@ -382,26 +520,38 @@ async function loadSourcemaps() {
     state.selectedSourcemapId = "";
     state.sourcemapSources = [];
     state.selectedSource = null;
-    scriptsView.render();
+    const sig = `${state.siteId}|empty|${buildSourcemapsSignature([], [])}`;
+    if (fromPolling && sig === lastSignatures.sourcemaps) return;
+    lastSignatures.sourcemaps = sig;
+    if (fromPolling && state.scriptsSubTab !== "sourcemaps") return;
+    scriptsView.render({ preserveScroll: fromPolling });
     return;
   }
   if (!state.sourcemaps.some((sm) => sm.id === state.selectedSourcemapId)) {
     state.selectedSourcemapId = state.sourcemaps[0].id;
   }
-  await loadSourcemapSources();
+  await loadSourcemapSources({ fromPolling });
 }
 
-async function loadSourcemapSources() {
+async function loadSourcemapSources({ fromPolling = false } = {}) {
   if (!state.selectedSourcemapId) {
     state.sourcemapSources = [];
-    scriptsView.render();
+    const sig = `${state.siteId}|none|${buildSourcemapsSignature(state.sourcemaps, [])}`;
+    if (fromPolling && sig === lastSignatures.sourcemaps) return;
+    lastSignatures.sourcemaps = sig;
+    if (fromPolling && state.scriptsSubTab !== "sourcemaps") return;
+    scriptsView.render({ preserveScroll: fromPolling });
     return;
   }
   const data = await apiJson(
     `/api/v1/chrome/sourcemaps/${encodeURIComponent(state.selectedSourcemapId)}/sources?project_id=${encodeURIComponent(state.projectId)}&include_node_modules=${state.includeNodeModules ? "true" : "false"}`
   );
   state.sourcemapSources = data.sources || [];
-  scriptsView.render();
+  const sig = `${state.siteId}|${state.selectedSourcemapId}|${state.includeNodeModules}|${buildSourcemapsSignature(state.sourcemaps, state.sourcemapSources)}`;
+  if (fromPolling && sig === lastSignatures.sourcemaps) return;
+  lastSignatures.sourcemaps = sig;
+  if (fromPolling && state.scriptsSubTab !== "sourcemaps") return;
+  scriptsView.render({ preserveScroll: fromPolling });
 }
 
 async function loadSourcemapSourceDetail(sourceId) {
@@ -429,7 +579,7 @@ async function searchSourcemapSources(query) {
   scriptsView.render();
 }
 
-async function loadWsFrames({ skipRenderIfTyping = false } = {}) {
+async function loadWsFrames({ fromPolling = false, skipRenderIfTyping = false } = {}) {
   if (!state.siteId) return;
   const f = state.wsFilters;
   const qs = new URLSearchParams({
@@ -445,13 +595,16 @@ async function loadWsFrames({ skipRenderIfTyping = false } = {}) {
   const prevLen = state.wsFrames.length;
   state.wsConnections = data.connections || [];
   state.wsFrames = data.frames || [];
+  const sig = `${state.siteId}|${buildWsSignature(state.wsConnections, state.wsFrames)}`;
+  if (fromPolling && sig === lastSignatures.ws) return;
   const activeEl = document.activeElement;
-  const typingInWs = skipRenderIfTyping && activeEl && activeEl.closest("#tabWs");
+  const typingInWs = (fromPolling || skipRenderIfTyping) && activeEl && activeEl.closest("#tabWs");
   if (typingInWs && prevLen === state.wsFrames.length) return;
+  lastSignatures.ws = sig;
   wsView.render();
 }
 
-async function loadAuditFindings() {
+async function loadAuditFindings({ fromPolling = false } = {}) {
   if (!state.siteId) return;
   const qs = new URLSearchParams({
     project_id: state.projectId,
@@ -463,11 +616,18 @@ async function loadAuditFindings() {
   state.auditFindings = data.findings || [];
   state.auditSummary = data.summary || { total: 0, by_severity: {}, by_category: {} };
   if (data.engines) state.auditEngines = data.engines;
+  const sig = `${state.siteId}|${state.auditFilters.includeVendor}|${buildAuditSignature(state.auditFindings, state.auditSummary)}`;
+  if (fromPolling && sig === lastSignatures.audit) return;
+  const activeEl = document.activeElement;
+  if (fromPolling && activeEl && activeEl.closest("#tabAudit") && activeEl.matches("input, select, textarea")) {
+    return;
+  }
+  lastSignatures.audit = sig;
   auditView.render();
 }
 
 async function loadReportPreview() {
-  if (state.reportLoading) return;
+  if (!state.projectId || state.reportLoading) return;
   state.reportLoading = true;
   reportView.render();
   try {
@@ -511,7 +671,10 @@ async function loadGraphData() {
   }
 }
 
-async function pollSessions() {
+async function pollSessions({ skipRefresh = false } = {}) {
+  if (!state.projectId) return;
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
     const data = await apiJson(
       `/api/v1/chrome/sessions?project_id=${encodeURIComponent(state.projectId)}`
@@ -522,6 +685,8 @@ async function pollSessions() {
     sessionPill.className = "session-pill";
     if (!active) {
       sessionPill.textContent = "세션 없음";
+      lastSignatures.session = buildSessionPollSignature(state.projectId, null);
+      lastActiveSessionPending = false;
       return;
     }
     if (active.status === "active") sessionPill.classList.add("active");
@@ -532,11 +697,25 @@ async function pollSessions() {
     if (c.ws_frames > 0) extras.push(`WS ${c.ws_frames}`);
     sessionPill.textContent =
       `캡처 ${active.status.toUpperCase()} · 요청 ${c.captured} · 분석 ${c.analyzed_scripts}/${c.queued_scripts}${extras.length ? ` · ${extras.join(" · ")}` : ""}`;
-    if (active.status === "active") {
+
+    const nextSessionSig = buildSessionPollSignature(state.projectId, active);
+    const prevSessionSig = lastSignatures.session;
+    const isActiveOrPending = Boolean(
+      active.status === "active" || Number(c?.pending_analysis || 0) > 0
+    );
+    const shouldRefresh =
+      !skipRefresh &&
+      nextSessionSig !== prevSessionSig &&
+      (isActiveOrPending || lastActiveSessionPending);
+    lastSignatures.session = nextSessionSig;
+    lastActiveSessionPending = isActiveOrPending;
+    if (shouldRefresh) {
       await loadSites({ fromPolling: true });
     }
   } catch {
     // ignore background polling errors
+  } finally {
+    pollInFlight = false;
   }
 }
 
@@ -566,7 +745,10 @@ projectSelect.addEventListener("change", async () => {
   state.graphData = null;
   state.graphSelectedNode = null;
   state.reportPreview = null;
+  lastSignatures.session = null;
+  resetViewSignatures();
   await loadSites();
+  await pollSessions({ skipRefresh: true });
   if (state.activeTab === "graph") await loadGraphData();
   if (state.activeTab === "report") await loadReportPreview();
 });
@@ -584,6 +766,7 @@ siteSelect.addEventListener("change", async () => {
   state.graphData = null;
   state.graphSelectedNode = null;
   state.reportPreview = null;
+  resetViewSignatures();
   await Promise.all([
     loadRoutes(),
     loadScripts(),
@@ -599,21 +782,136 @@ siteSelect.addEventListener("change", async () => {
   if (state.activeTab === "report") await loadReportPreview();
 });
 
-document.getElementById("btnNewProject").addEventListener("click", async () => {
-  const id = prompt("새 프로젝트 ID (영문/숫자/-/_):", "target-app");
-  if (!id) return;
+// Project create / edit modal
+let projectModalMode = "create";
+let projectModalTargetId = "";
+
+function openProjectModal(mode, project = null) {
+  projectModalMode = mode;
+  projectModalTargetId = project ? project.id : "";
+  projectModalTitle.textContent = mode === "edit" ? "프로젝트 수정" : "새 프로젝트 생성";
+  btnProjectModalSubmit.textContent = mode === "edit" ? "변경 저장" : "생성";
+  projectModalId.value = project ? project.id : "target-app";
+  projectModalName.value = project ? project.name || project.id : "";
+  projectModalError.textContent = "";
+  projectModalError.classList.add("hidden");
+  projectModalBackdrop.classList.remove("hidden");
+  requestAnimationFrame(() => {
+    projectModalId.focus();
+    projectModalId.select();
+  });
+}
+
+function closeProjectModal() {
+  projectModalBackdrop.classList.add("hidden");
+  projectModalError.textContent = "";
+  projectModalError.classList.add("hidden");
+}
+
+btnProjectModalCancel.addEventListener("click", closeProjectModal);
+projectModalBackdrop.addEventListener("click", (ev) => {
+  if (ev.target === projectModalBackdrop) closeProjectModal();
+});
+
+projectModalForm.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const idVal = projectModalId.value.trim();
+  const nameVal = projectModalName.value.trim();
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(idVal)) {
+    projectModalError.textContent = "프로젝트 ID는 영문, 숫자, '-', '_'만 사용할 수 있습니다 (1~64자).";
+    projectModalError.classList.remove("hidden");
+    return;
+  }
+  btnProjectModalSubmit.disabled = true;
+  projectModalError.classList.add("hidden");
   try {
-    await apiJson("/api/v1/projects", {
-      method: "POST",
-      action: "sync",
-      body: JSON.stringify({ id: id.trim(), name: id.trim() }),
-    });
-    state.projectId = id.trim();
-    await loadProjects();
-    await loadSites();
-    showToast(`프로젝트 '${id.trim()}' 생성 완료`);
+    if (projectModalMode === "create") {
+      const res = await apiJson("/api/v1/projects", {
+        method: "POST",
+        action: "sync",
+        body: JSON.stringify({ id: idVal, name: nameVal || idVal }),
+      });
+      state.projectId = res.project.id;
+      resetProjectDependentState();
+      lastSignatures.session = null;
+      resetViewSignatures();
+      await loadProjects();
+      await loadSites();
+      await pollSessions({ skipRefresh: true });
+      if (state.activeTab === "graph") await loadGraphData();
+      if (state.activeTab === "report") await loadReportPreview();
+      closeProjectModal();
+      showToast(`프로젝트 '${res.project.name} (${res.project.id})' 생성 완료`);
+    } else {
+      const res = await apiJson(
+        `/api/v1/projects/${encodeURIComponent(projectModalTargetId)}`,
+        {
+          method: "PATCH",
+          action: "sync",
+          body: JSON.stringify({ new_id: idVal, name: nameVal || idVal }),
+        }
+      );
+      state.projectId = res.project.id;
+      lastSignatures.session = null;
+      resetViewSignatures();
+      await loadProjects();
+      await loadSites();
+      await pollSessions({ skipRefresh: true });
+      if (state.activeTab === "graph") await loadGraphData();
+      if (state.activeTab === "report") await loadReportPreview();
+      closeProjectModal();
+      showToast(`프로젝트 '${res.project.name} (${res.project.id})' 수정 완료`);
+    }
   } catch (err) {
-    showToast(`프로젝트 생성 실패: ${err.message}`, true);
+    projectModalError.textContent = err.message || "요청 처리 실패";
+    projectModalError.classList.remove("hidden");
+  } finally {
+    btnProjectModalSubmit.disabled = false;
+  }
+});
+
+document.getElementById("btnNewProject").addEventListener("click", () => {
+  openProjectModal("create");
+});
+
+btnEditProject.addEventListener("click", () => {
+  const cur = state.projects.find((p) => p.id === state.projectId);
+  if (!cur) return;
+  openProjectModal("edit", cur);
+});
+
+btnDeleteProject.addEventListener("click", async () => {
+  const cur = state.projects.find((p) => p.id === state.projectId);
+  if (!cur) return;
+  const c = cur.counts || {};
+  const msg =
+    `프로젝트 '${cur.name} (${cur.id})'을(를) 영구 삭제할까요?\n` +
+    `- 사이트 ${c.sites ?? 0}개 · 경로 ${c.routes ?? 0}건 · 요청 ${c.records ?? 0}건\n` +
+    `SQLite DB 파일(${cur.id}.sqlite3)이 삭제되며 복구할 수 없습니다.`;
+  if (!confirm(msg)) return;
+
+  btnDeleteProject.disabled = true;
+  try {
+    await apiJson(`/api/v1/projects/${encodeURIComponent(cur.id)}`, {
+      method: "DELETE",
+      action: "sync",
+    });
+    const deletedId = cur.id;
+    resetProjectDependentState();
+    lastSignatures.session = null;
+    resetViewSignatures();
+    await loadProjects();
+    if (state.projectId) {
+      await loadSites();
+      await pollSessions({ skipRefresh: true });
+      if (state.activeTab === "graph") await loadGraphData();
+      if (state.activeTab === "report") await loadReportPreview();
+    }
+    showToast(`프로젝트 '${deletedId}' 삭제 완료`);
+  } catch (err) {
+    showToast(`프로젝트 삭제 실패: ${err.message}`, true);
+  } finally {
+    if (state.projects.length > 0) btnDeleteProject.disabled = false;
   }
 });
 
@@ -632,6 +930,7 @@ document.getElementById("btnReanalyze").addEventListener("click", async () => {
     );
     state.graphData = null;
     state.reportPreview = null;
+    resetViewSignatures();
     await loadSites();
     if (state.selectedRouteId) await loadRouteDetail(state.selectedRouteId);
     showToast(
@@ -646,11 +945,19 @@ document.getElementById("btnReanalyze").addEventListener("click", async () => {
 });
 
 document.getElementById("btnExportMd").addEventListener("click", () => {
+  if (!state.projectId) {
+    showToast("먼저 프로젝트를 생성하세요.", true);
+    return;
+  }
   switchTab("report");
   loadReportPreview();
 });
 
 document.getElementById("btnExportCsv").addEventListener("click", () => {
+  if (!state.projectId) {
+    showToast("먼저 프로젝트를 생성하세요.", true);
+    return;
+  }
   window.open(
     `/api/v1/projects/${encodeURIComponent(state.projectId)}/export?format=csv`,
     "_blank"
@@ -658,6 +965,10 @@ document.getElementById("btnExportCsv").addEventListener("click", () => {
 });
 
 document.getElementById("btnExportJson").addEventListener("click", () => {
+  if (!state.projectId) {
+    showToast("먼저 프로젝트를 생성하세요.", true);
+    return;
+  }
   window.open(
     `/api/v1/projects/${encodeURIComponent(state.projectId)}/export?format=json`,
     "_blank"
@@ -701,6 +1012,13 @@ splitter.addEventListener("keydown", (ev) => {
 
 // Global keyboard shortcuts
 window.addEventListener("keydown", (ev) => {
+  if (!projectModalBackdrop.classList.contains("hidden")) {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeProjectModal();
+    }
+    return;
+  }
   const tag = (document.activeElement?.tagName || "").toLowerCase();
   if (tag === "input" || tag === "textarea" || tag === "select") {
     if (ev.key === "Escape") document.activeElement.blur();
@@ -752,8 +1070,8 @@ if (themeBtn) {
 async function bootstrap() {
   await loadProjects();
   await loadSites();
-  await pollSessions();
-  setInterval(pollSessions, 3000);
+  await pollSessions({ skipRefresh: true });
+  setInterval(() => pollSessions(), 3000);
 }
 
 bootstrap();

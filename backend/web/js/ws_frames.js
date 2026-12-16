@@ -6,6 +6,11 @@ export function initWsFrames({ onReloadWs, onToast }) {
   const panel = document.getElementById("tabWs");
 
   function render() {
+    const prevListScrollTop = panel.querySelector(".ws-frame-list")?.scrollTop ?? 0;
+    const prevDetailScrollTop = panel.querySelector(".ws-payload-code")?.scrollTop ?? 0;
+    const prevFrameId = panel.dataset.renderedFrameId || "";
+    const rightPane = document.getElementById("rightPane");
+    const prevRightScrollTop = rightPane?.scrollTop ?? 0;
     panel.textContent = "";
     if (!state.siteId) {
       const empty = document.createElement("div");
@@ -110,7 +115,7 @@ export function initWsFrames({ onReloadWs, onToast }) {
 
     // Frame table
     const listCard = document.createElement("div");
-    listCard.className = "card";
+    listCard.className = "card ws-frame-list";
     listCard.style.maxHeight = "70vh";
     listCard.style.overflow = "auto";
     const table = document.createElement("table");
@@ -193,7 +198,7 @@ export function initWsFrames({ onReloadWs, onToast }) {
 
       const fmt = formatWsPayload(activeFrame.payload || "");
       const pre = document.createElement("pre");
-      pre.className = "code-box";
+      pre.className = "code-box ws-payload-code";
       pre.style.maxHeight = "60vh";
       if (fmt.kind === "json") {
         renderCodeHighlighted(pre, fmt.formatted, "json");
@@ -205,6 +210,15 @@ export function initWsFrames({ onReloadWs, onToast }) {
 
     split.append(listCard, detailCard);
     panel.appendChild(split);
+    listCard.scrollTop = prevListScrollTop;
+    const detailPre = detailCard.querySelector(".ws-payload-code");
+    if (detailPre && activeFrame && String(activeFrame.id) === prevFrameId) {
+      detailPre.scrollTop = prevDetailScrollTop;
+    }
+    panel.dataset.renderedFrameId = activeFrame ? String(activeFrame.id) : "";
+    if (rightPane && state.activeTab === "ws") {
+      rightPane.scrollTop = prevRightScrollTop;
+    }
   }
 
   return { render };

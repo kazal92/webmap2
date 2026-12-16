@@ -19,7 +19,8 @@ _ALLOWED_ACTIONS = frozenset({"sync", "review"})
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or load_config()
     project_store = ProjectStore(cfg.storage.projects_dir)
-    project_store.ensure_project("default", "Default Project")
+    if not project_store.list_projects():
+        project_store.ensure_project("default", "Default Project")
     session_manager = CaptureSessionManager(project_store, cfg.analysis)
 
     app = FastAPI(title="WebMap2 Recon Workbench", version="0.1.0")
@@ -40,8 +41,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         is_chrome_session_api = (
             path == "/api/v1/chrome/sessions" or path.startswith("/api/v1/chrome/sessions/")
         )
+        is_ext_projects_api = (
+            path == "/api/v1/projects"
+            and request.method.upper() in {"GET", "POST", "OPTIONS"}
+        )
         is_ext_allowed = (
-            (is_capture_api or is_chrome_session_api)
+            (is_capture_api or is_chrome_session_api or is_ext_projects_api)
             and bool(origin)
             and is_valid_extension_origin(origin)
             and is_loopback_client(client_host)

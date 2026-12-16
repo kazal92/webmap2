@@ -49,8 +49,34 @@ export function initScripts({
   onToast,
 }) {
   const panel = document.getElementById("tabScripts");
+  let lastRenderedDocKey = "";
 
-  function render() {
+  function currentDocKey() {
+    if (state.scriptsSubTab === "sourcemaps") {
+      const srcId = state.selectedSource?.id || "";
+      const j = state.sourceJumpTarget;
+      const jumpKey = j && j.sourceId === srcId ? `${j.line}:${j.startOffset}:${j.endOffset}` : "";
+      return `sm:${srcId}:${state.showFullScript ? 1 : 0}:${jumpKey}`;
+    }
+    const scId = state.selectedScript?.id || "";
+    const j = state.jumpTarget;
+    const jumpKey = j && j.scriptId === scId ? `${j.line}:${j.startOffset}:${j.endOffset}` : "";
+    return `doc:${scId}:${state.showFullScript ? 1 : 0}:${jumpKey}`;
+  }
+
+  function render({ preserveScroll = false } = {}) {
+    const prevSubTab = panel.dataset.renderedSubTab || "";
+    const prevListScrollTop = panel.querySelector(".script-list")?.scrollTop ?? 0;
+    const prevCodeBox = panel.querySelector(".code-box");
+    const prevCodeScrollTop = prevCodeBox?.scrollTop ?? 0;
+    const prevCodeScrollLeft = prevCodeBox?.scrollLeft ?? 0;
+    const prevUnresolvedDetails = panel.querySelector(".unresolved-sinks-box");
+    const prevUnresolvedOpen = Boolean(prevUnresolvedDetails?.open);
+    const prevUnresolvedListScrollTop = panel.querySelector(".unresolved-sinks-list")?.scrollTop ?? 0;
+    const rightPane = document.getElementById("rightPane");
+    const prevRightScrollTop = rightPane?.scrollTop ?? 0;
+    const nextDocKey = currentDocKey();
+
     panel.textContent = "";
     if (!state.siteId) {
       const empty = document.createElement("div");
@@ -59,6 +85,8 @@ export function initScripts({
       h.textContent = "대상 Origin을 선택하세요";
       empty.appendChild(h);
       panel.appendChild(empty);
+      panel.dataset.renderedSubTab = "";
+      lastRenderedDocKey = "";
       return;
     }
 
@@ -87,9 +115,35 @@ export function initScripts({
 
     if (state.scriptsSubTab === "sourcemaps") {
       renderSourcemapMode(panel);
-      return;
+    } else {
+      renderDocsMode(panel);
     }
-    renderDocsMode(panel);
+
+    const sameSubTab = prevSubTab === state.scriptsSubTab;
+    if (sameSubTab) {
+      const listBox = panel.querySelector(".script-list");
+      if (listBox) listBox.scrollTop = prevListScrollTop;
+    }
+
+    const sameDoc = sameSubTab && nextDocKey === lastRenderedDocKey;
+    if (preserveScroll || sameDoc) {
+      const unresolvedDetails = panel.querySelector(".unresolved-sinks-box");
+      if (unresolvedDetails) unresolvedDetails.open = prevUnresolvedOpen;
+      const unresolvedList = panel.querySelector(".unresolved-sinks-list");
+      if (unresolvedList) unresolvedList.scrollTop = prevUnresolvedListScrollTop;
+
+      const codeBox = panel.querySelector(".code-box");
+      if (codeBox && sameDoc) {
+        codeBox.scrollTop = prevCodeScrollTop;
+        codeBox.scrollLeft = prevCodeScrollLeft;
+      }
+      if (rightPane && state.activeTab === "scripts") {
+        rightPane.scrollTop = prevRightScrollTop;
+      }
+    }
+
+    panel.dataset.renderedSubTab = state.scriptsSubTab;
+    lastRenderedDocKey = nextDocKey;
   }
 
   function renderWindowedCodeBox(viewerBox, { rawText, lang, jump, allowPretty }) {

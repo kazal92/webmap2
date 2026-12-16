@@ -284,3 +284,139 @@ test("URL helpers: isSafeHttpUrl and buildRouteUrl handle paths, GraphQL, prefer
     "https://api.example.com/v1/safe"
   );
 });
+
+test("Polling signatures: detect changes without false positives on identical snapshots", async () => {
+  const {
+    buildSessionPollSignature,
+    buildSitesSignature,
+    buildRoutesSignature,
+    buildScriptsSignature,
+    buildSourcemapsSignature,
+    buildRecordsSignature,
+    buildWsSignature,
+    buildAuditSignature,
+  } = await loadFormatModule();
+
+  assert.equal(buildSessionPollSignature("default", null), "default|none");
+  assert.notEqual(
+    buildSessionPollSignature("p1", null),
+    buildSessionPollSignature("p2", null)
+  );
+
+  const sessBase = {
+    id: "s1",
+    status: "active",
+    counters: {
+      captured: 5,
+      deduped: 2,
+      skipped_scope: 1,
+      skipped_static: 3,
+      queued_scripts: 2,
+      pending_analysis: 1,
+      analyzed_scripts: 1,
+      analysis_errors: 0,
+      sourcemaps_captured: 0,
+      ws_frames: 0,
+    },
+  };
+  const sessClone = JSON.parse(JSON.stringify(sessBase));
+  assert.equal(
+    buildSessionPollSignature("default", sessBase),
+    buildSessionPollSignature("default", sessClone)
+  );
+  assert.notEqual(
+    buildSessionPollSignature("default", sessBase),
+    buildSessionPollSignature("default", {
+      ...sessBase,
+      counters: { ...sessBase.counters, analyzed_scripts: 2, pending_analysis: 0 },
+    })
+  );
+  assert.notEqual(
+    buildSessionPollSignature("default", sessBase),
+    buildSessionPollSignature("default", { ...sessBase, status: "paused" })
+  );
+
+  const sites = [{ id: "site1", origin: "https://example.com", route_count: 10 }];
+  assert.equal(buildSitesSignature(sites), buildSitesSignature([{ ...sites[0] }]));
+  assert.notEqual(
+    buildSitesSignature(sites),
+    buildSitesSignature([{ ...sites[0], route_count: 11 }])
+  );
+
+  const routes = [
+    {
+      id: "r1",
+      method: "POST",
+      path_template: "/v1/login",
+      last_status: 200,
+      hit_count: 1,
+      has_http: true,
+      has_call: true,
+      has_template: false,
+      has_form: false,
+      has_string: false,
+      vendor_only: false,
+      hidden: false,
+      param_count: 2,
+      triage_score: 40,
+      review_status: "todo",
+      review_priority: "normal",
+      review_note: "",
+      auto_tags: ["AUTH"],
+      manual_tags: [],
+    },
+  ];
+  assert.equal(buildRoutesSignature(routes), buildRoutesSignature(JSON.parse(JSON.stringify(routes))));
+  assert.notEqual(
+    buildRoutesSignature(routes),
+    buildRoutesSignature([{ ...routes[0], hidden: true }])
+  );
+  assert.notEqual(
+    buildRoutesSignature(routes),
+    buildRoutesSignature([{ ...routes[0], review_note: "checked" }])
+  );
+
+  const scripts = [{ id: "sc1", analysis_status: "pending", analysis_limited: false, location_count: 0, size_bytes: 1024, updated_at: "t1" }];
+  assert.equal(buildScriptsSignature(scripts), buildScriptsSignature([{ ...scripts[0] }]));
+  assert.notEqual(
+    buildScriptsSignature(scripts),
+    buildScriptsSignature([{ ...scripts[0], analysis_status: "done", location_count: 12 }])
+  );
+
+  const sms = [{ id: "sm1", app_source_count: 3, source_count: 10 }];
+  const srcs = [{ id: "src1", source_path: "src/app.ts", size_bytes: 500 }];
+  assert.equal(buildSourcemapsSignature(sms, srcs), buildSourcemapsSignature([...sms], [...srcs]));
+  assert.notEqual(
+    buildSourcemapsSignature(sms, srcs),
+    buildSourcemapsSignature(sms, [...srcs, { id: "src2", source_path: "src/api.ts", size_bytes: 300 }])
+  );
+
+  const recs = [{ id: "rec1", seq: 1, status: 200 }];
+  assert.equal(buildRecordsSignature(recs), buildRecordsSignature([{ ...recs[0] }]));
+  assert.notEqual(
+    buildRecordsSignature(recs),
+    buildRecordsSignature([...recs, { id: "rec2", seq: 2, status: 201 }])
+  );
+
+  const conns = [{ connection_id: "c1", sent_count: 1, received_count: 2 }];
+  const frames = [{ id: "f1", payload_size: 20 }];
+  assert.equal(buildWsSignature(conns, frames), buildWsSignature([...conns], [...frames]));
+  assert.notEqual(
+    buildWsSignature(conns, frames),
+    buildWsSignature(
+      [{ connection_id: "c1", sent_count: 1, received_count: 3 }],
+      [...frames, { id: "f2", payload_size: 40 }]
+    )
+  );
+
+  const findings = [{ id: "a1", severity: "high", category: "sast", line: 12 }];
+  const summary = { total: 1, by_severity: { high: 1 } };
+  assert.equal(buildAuditSignature(findings, summary), buildAuditSignature([...findings], { ...summary }));
+  assert.notEqual(
+    buildAuditSignature(findings, summary),
+    buildAuditSignature(
+      [...findings, { id: "a2", severity: "medium", category: "pii", line: 30 }],
+      { total: 2, by_severity: { high: 1, medium: 1 } }
+    )
+  );
+});

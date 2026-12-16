@@ -5,7 +5,7 @@
   <title>WebMap2 Capture</title>
   <style>
     body {
-      width: 320px;
+      width: 340px;
       margin: 0;
       padding: 12px;
       background: #0f141c;
@@ -15,7 +15,7 @@
     }
     h1 { font-size: 14px; margin: 0 0 10px; color: #38bdf8; }
     label { display: block; margin: 8px 0 4px; color: #94a3b8; font-size: 11px; }
-    input[type="text"] {
+    input[type="text"], select {
       width: 100%;
       box-sizing: border-box;
       padding: 6px 8px;
@@ -23,6 +23,49 @@
       color: #f8fafc;
       border: 1px solid #334155;
       border-radius: 4px;
+      font-size: 12px;
+    }
+    select:disabled, input:disabled { opacity: 0.55; cursor: not-allowed; }
+    .project-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .project-row select {
+      flex: 1;
+      min-width: 0;
+    }
+    .icon-btn {
+      flex: 0 0 auto;
+      width: 30px;
+      height: 29px;
+      padding: 0;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      border-radius: 4px;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .icon-btn:hover:not(:disabled) {
+      border-color: #38bdf8;
+      color: #fff;
+    }
+    .new-project-box {
+      margin-top: 8px;
+      padding: 8px;
+      background: #161f2c;
+      border: 1px solid #2b3a52;
+      border-radius: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .new-project-box.hidden { display: none; }
+    .new-project-actions {
+      display: flex;
+      gap: 6px;
     }
     .check { display: flex; align-items: center; gap: 6px; margin: 10px 0; font-size: 12px; }
     .row { display: flex; gap: 6px; margin-top: 10px; }
@@ -36,6 +79,7 @@
       background: #0284c7;
       color: #fff;
     }
+    button.secondary { background: #334155; color: #e2e8f0; }
     button.warn { background: #d97706; }
     button.danger { background: #dc2626; }
     button:disabled { opacity: 0.4; cursor: not-allowed; }
@@ -48,16 +92,31 @@
       font-size: 12px;
       line-height: 1.5;
     }
-    .err { color: #fca5a5; margin-top: 6px; font-size: 11px; }
+    .err { color: #fca5a5; margin-top: 6px; font-size: 11px; min-height: 14px; }
   </style>
 </head>
 <body>
   <h1>WebMap2 CDP Capture</h1>
-  <label>서버 주소</label>
+  <label for="serverUrl">서버 주소</label>
   <input id="serverUrl" type="text" value="http://127.0.0.1:8765" />
-  <label>프로젝트 ID</label>
-  <input id="projectId" type="text" value="default" />
-  <label>캡처 스코프 Origin</label>
+
+  <label for="projectSelect">프로젝트</label>
+  <div class="project-row">
+    <select id="projectSelect"></select>
+    <button id="btnRefreshProjects" type="button" class="icon-btn" title="프로젝트 목록 새로고침">↻</button>
+    <button id="btnToggleNewProject" type="button" class="icon-btn" title="새 프로젝트 생성">+</button>
+  </div>
+
+  <div id="newProjectBox" class="new-project-box hidden">
+    <input id="newProjectId" type="text" maxlength="64" placeholder="새 프로젝트 ID (영문/숫자/-/_)" />
+    <input id="newProjectName" type="text" maxlength="120" placeholder="표시 이름 (선택)" />
+    <div class="new-project-actions">
+      <button id="btnCreateProject" type="button">생성</button>
+      <button id="btnCancelNewProject" type="button" class="secondary">취소</button>
+    </div>
+  </div>
+
+  <label for="scopeOrigin">캡처 스코프 Origin</label>
   <input id="scopeOrigin" type="text" placeholder="https://app.example.co.kr" />
   <div class="check">
     <input id="includeSubdomains" type="checkbox" checked />

@@ -2,6 +2,36 @@
 
 const UPLOAD_CONCURRENCY = 4;
 const RECORD_TIMEOUT_MS = 30000;
+const PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function validateProjectId(raw) {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (!PROJECT_ID_RE.test(clean)) {
+    return {
+      ok: false,
+      id: clean,
+      error: "프로젝트 ID는 영문, 숫자, '-', '_'만 사용할 수 있습니다 (1~64자).",
+    };
+  }
+  return { ok: true, id: clean, error: "" };
+}
+
+function formatProjectOptionLabel(project) {
+  const id = String(project && project.id ? project.id : "").trim();
+  const name = String(project && project.name ? project.name : "").trim();
+  const routes = Number(project && project.counts && project.counts.routes != null ? project.counts.routes : 0);
+  const base = name && name !== id ? `${name} (${id})` : id;
+  return `${base} · 경로 ${routes}`;
+}
+
+function pickSelectedProjectId(projects, preferredId) {
+  const list = Array.isArray(projects) ? projects : [];
+  const pref = typeof preferredId === "string" ? preferredId.trim() : "";
+  if (pref && list.some((p) => p && p.id === pref)) {
+    return pref;
+  }
+  return list.length > 0 && list[0] && list[0].id ? String(list[0].id) : "";
+}
 
 const TWO_LEVEL_SUFFIXES = new Set([
   "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr", "re.kr", "pe.kr", "mil.kr",
@@ -446,15 +476,17 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     }
   });
 
-  async function apiPost(path, body) {
-    const base = runtimeState.serverUrl.replace(/\/+$/, "");
+  async function apiRequest(method, path, body, serverUrlOverride) {
+    const base = String(serverUrlOverride || runtimeState.serverUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
+    const headers = {};
+    if (method !== "GET") {
+      headers["Content-Type"] = "application/json";
+      headers["x-webmap-action"] = "sync";
+    }
     const resp = await fetch(`${base}${path}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-webmap-action": "sync",
-      },
-      body: body ? JSON.stringify(body) : "{}",
+      method,
+      headers,
+      body: method === "GET" ? undefined : body ? JSON.stringify(body) : "{}",
     });
     if (!resp.ok) {
       let detail = "";
@@ -476,15 +508,50 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     return resp.json();
   }
 
+  function apiGet(path, serverUrlOverride) {
+    return apiRequest("GET", path, null, serverUrlOverride);
+  }
+
+  function apiPost(path, body, serverUrlOverride) {
+    return apiRequest("POST", path, body, serverUrlOverride);
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     (async () => {
       if (msg.type === "GET_STATE") {
         sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
         return;
       }
+      if (msg.type === "LIST_PROJECTS") {
+        if (msg.serverUrl) {
+          runtimeState.serverUrl = String(msg.serverUrl).trim() || runtimeState.serverUrl;
+        }
+        const data = await apiGet("/api/v1/projects", msg.serverUrl);
+        sendResponse({ ok: true, projects: Array.isArray(data.projects) ? data.projects : [] });
+        return;
+      }
+      if (msg.type === "CREATE_PROJECT") {
+        const check = validateProjectId(msg.id);
+        if (!check.ok) throw new Error(check.error);
+        if (msg.serverUrl) {
+          runtimeState.serverUrl = String(msg.serverUrl).trim() || runtimeState.serverUrl;
+        }
+        const cleanName = typeof msg.name === "string" && msg.name.trim() ? msg.name.trim() : check.id;
+        const data = await apiPost(
+          "/api/v1/projects",
+          { id: check.id, name: cleanName },
+          msg.serverUrl
+        );
+        runtimeState.projectId = data.project.id;
+        await saveState();
+        sendResponse({ ok: true, project: data.project, state: runtimeState });
+        return;
+      }
       if (msg.type === "START") {
+        const check = validateProjectId(msg.projectId);
+        if (!check.ok) throw new Error("유효한 프로젝트를 선택하세요.");
         runtimeState.serverUrl = msg.serverUrl || "http://127.0.0.1:8765";
-        runtimeState.projectId = msg.projectId || "default";
+        runtimeState.projectId = check.id;
         runtimeState.scopeOrigin = msg.scopeOrigin;
         runtimeState.includeSubdomains = Boolean(msg.includeSubdomains);
         runtimeState.captured = 0;
@@ -554,7 +621,11 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     UPLOAD_CONCURRENCY,
     RECORD_TIMEOUT_MS,
+    PROJECT_ID_RE,
     TWO_LEVEL_SUFFIXES,
+    validateProjectId,
+    formatProjectOptionLabel,
+    pickSelectedProjectId,
     originOf,
     httpOriginOf,
     siteDomain,

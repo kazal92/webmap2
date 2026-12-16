@@ -4,6 +4,8 @@ export function initCaptureList({ onSelectRoute }) {
   const panel = document.getElementById("tabCaptures");
 
   function render() {
+    const rightPane = document.getElementById("rightPane");
+    const prevScrollTop = rightPane ? rightPane.scrollTop : 0;
     panel.textContent = "";
     if (!state.siteId || state.records.length === 0) {
       const empty = document.createElement("div");
@@ -57,6 +59,9 @@ export function initCaptureList({ onSelectRoute }) {
     table.append(thead, tbody);
     card.appendChild(table);
     panel.appendChild(card);
+    if (rightPane && state.activeTab === "captures") {
+      rightPane.scrollTop = prevScrollTop;
+    }
   }
 
   return { render };

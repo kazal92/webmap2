@@ -17,6 +17,10 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
   const panel = document.getElementById("tabAudit");
 
   function render() {
+    const prevListScrollTop = panel.querySelector(".audit-list-card")?.scrollTop ?? 0;
+    const prevDetailCodeScrollTop = panel.querySelector(".audit-detail-snippet")?.scrollTop ?? 0;
+    const rightPane = document.getElementById("rightPane");
+    const prevRightScrollTop = rightPane?.scrollTop ?? 0;
     panel.textContent = "";
     if (!state.siteId) {
       const empty = document.createElement("div");
@@ -127,10 +131,19 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
     split.append(listHost, detailHost);
     panel.appendChild(split);
 
-    renderListAndDetail(listHost, detailHost);
+    renderListAndDetail(listHost, detailHost, {
+      prevListScrollTop,
+      prevDetailCodeScrollTop,
+    });
+    if (rightPane && state.activeTab === "audit") {
+      rightPane.scrollTop = prevRightScrollTop;
+    }
   }
 
-  function renderListAndDetail(listHost, detailHost) {
+  function renderListAndDetail(listHost, detailHost, opts = {}) {
+    const prevListScroll =
+      opts.prevListScrollTop ?? listHost.querySelector(".audit-list-card")?.scrollTop ?? 0;
+    const prevDetailCodeScroll = opts.prevDetailCodeScrollTop ?? 0;
     listHost.textContent = "";
     detailHost.textContent = "";
 
@@ -154,7 +167,7 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
     }
 
     const listCard = document.createElement("div");
-    listCard.className = "card";
+    listCard.className = "card audit-list-card";
     listCard.style.maxHeight = "68vh";
     listCard.style.overflow = "auto";
 
@@ -214,6 +227,7 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
       listCard.appendChild(row);
     }
     listHost.appendChild(listCard);
+    listCard.scrollTop = prevListScroll;
 
     const active = filtered.find((f) => f.id === state.selectedAuditId) || filtered[0];
     if (active) {
@@ -273,10 +287,13 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
 
       if (active.snippet) {
         const snip = document.createElement("pre");
-        snip.className = "code-box";
+        snip.className = "code-box audit-detail-snippet";
         snip.style.maxHeight = "200px";
         snip.textContent = active.snippet;
         card.appendChild(snip);
+        if (prevDetailCodeScroll > 0) {
+          snip.scrollTop = prevDetailCodeScroll;
+        }
       }
 
       if (active.category === "jwt" && active.metadata && active.metadata.payload) {

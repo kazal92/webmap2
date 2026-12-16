@@ -18,6 +18,8 @@
       <label class="field-label" for="projectSelect">프로젝트</label>
       <select id="projectSelect" class="select"></select>
       <button id="btnNewProject" class="btn btn-ghost" title="새 프로젝트 생성">+ 새 프로젝트</button>
+      <button id="btnEditProject" class="btn btn-ghost" title="현재 프로젝트 ID 및 이름 수정">수정</button>
+      <button id="btnDeleteProject" class="btn btn-ghost btn-danger-ghost" title="현재 프로젝트 삭제">삭제</button>
     </div>
 
     <div class="control-group">
@@ -48,6 +50,48 @@
   </nav>
 
   <div id="toastBanner" class="toast hidden" role="status"></div>
+
+  <div
+    id="projectModalBackdrop"
+    class="modal-backdrop hidden"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="projectModalTitle"
+  >
+    <div class="modal-card">
+      <h2 id="projectModalTitle" class="modal-title">프로젝트</h2>
+      <form id="projectModalForm">
+        <div class="modal-field">
+          <label class="field-label" for="projectModalId">프로젝트 ID</label>
+          <input
+            id="projectModalId"
+            class="search-input"
+            type="text"
+            maxlength="64"
+            pattern="[a-zA-Z0-9_-]{1,64}"
+            placeholder="예: target-app"
+            required
+          />
+          <div class="modal-hint">영문, 숫자, <code>-</code>, <code>_</code>만 사용 가능 (1~64자, DB 파일명으로 사용)</div>
+        </div>
+        <div class="modal-field">
+          <label class="field-label" for="projectModalName">표시 이름</label>
+          <input
+            id="projectModalName"
+            class="search-input"
+            type="text"
+            maxlength="120"
+            placeholder="예: CubeRefund 운영"
+          />
+        </div>
+        <div id="projectModalError" class="modal-error hidden"></div>
+        <div class="modal-actions">
+          <button id="btnProjectModalCancel" type="button" class="btn btn-ghost">취소</button>
+          <button id="btnProjectModalSubmit" type="submit" class="btn btn-primary">저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <div class="workspace" id="workspace">
     <aside class="left-pane" id="leftPane">

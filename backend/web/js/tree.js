@@ -54,6 +54,7 @@ export function initTree({ onSelectRoute, onToast }) {
   }
 
   function render() {
+    const prevScrollTop = container.scrollTop;
     container.textContent = "";
     const filtered = filterRoutes(state.routes, state.filters);
     countBadge.textContent = `${filtered.length}건`;
@@ -216,6 +217,7 @@ export function initTree({ onSelectRoute, onToast }) {
       frag.appendChild(row);
     }
     container.appendChild(frag);
+    container.scrollTop = prevScrollTop;
   }
 
   searchEl.addEventListener("input", () => {
