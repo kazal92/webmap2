@@ -487,6 +487,54 @@ class CaptureSessionManager:
             "script_queued": script_id_to_analyze is not None,
         }
 
+    async def ingest_page_meta(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        sess = self.get_session(session_id)
+        if sess.status == "stopped":
+            raise SessionStoppedError("Session is stopped")
+        if sess.status == "paused":
+            return {"accepted": False, "reason": "paused"}
+
+        raw_page_url = str(payload.get("page_url") or "").strip()
+        if not raw_page_url:
+            raise ValueError("Missing page_url")
+        if not in_capture_scope(raw_page_url, sess.scope_origin, sess.include_subdomains):
+            sess.skipped_scope += 1
+            return {"accepted": False, "reason": "out_of_scope"}
+
+        page_origin = origin_of(raw_page_url)
+        if not page_origin:
+            raise ValueError("Invalid page_url")
+
+        page_path = normalize_page_path(raw_page_url)
+        menu_name = str(payload.get("menu_name") or "").strip()
+        page_title = str(payload.get("page_title") or "").strip()
+        heading = str(payload.get("heading") or "").strip()
+        raw_bc = payload.get("breadcrumb")
+        breadcrumb = [str(x).strip() for x in raw_bc if str(x).strip()] if isinstance(raw_bc, list) else []
+        is_navigation = bool(payload.get("is_navigation"))
+
+        db_path = self.project_store.db_path(sess.project_id)
+        with db_session(db_path) as conn:
+            page_site = ensure_site(conn, page_origin)
+            page_id = upsert_page(
+                conn,
+                site_id=page_site["id"],
+                page_path=page_path,
+                sample_url=raw_page_url,
+                menu_name=menu_name,
+                page_title=page_title,
+                heading=heading,
+                breadcrumb=breadcrumb,
+                increment_visit=is_navigation,
+            )
+
+        return {
+            "accepted": True,
+            "page_id": page_id,
+            "site_id": page_site["id"],
+            "page_path": page_path,
+        }
+
     async def ingest_ws_frame(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         sess = self.get_session(session_id)
         if sess.status == "stopped":

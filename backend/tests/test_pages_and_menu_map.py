@@ -296,3 +296,229 @@ def test_legacy_ssr_html_form_populates_static_page_menu_map(client: TestClient)
     assert pg["routes"][0]["path_template"] == "/order/save.do"
     assert pg["routes"][0]["trigger_label"] == "주문 저장"
     assert pg["routes"][0]["source_kind"] == "STATIC"
+
+
+def test_page_meta_endpoint_updates_spa_menu_after_initial_api_and_enforces_security(
+    client: TestClient,
+) -> None:
+    from backend.app.analyzers.html_analyzer import analyze_html_document
+
+    # Static HTML heading should ignore hidden header Logo and pick visible main heading
+    analyzed = analyze_html_document(
+        """
+        <html>
+          <head><title>CubeRefund</title></head>
+          <body>
+            <header><h1><a class="logo"><span class="hide-txt">Logo</span></a></h1></header>
+            <main><h1>환급 창구 안내</h1></main>
+          </body>
+        </html>
+        """,
+        page_url="https://www.example.co.kr/ko/traveler/announcement",
+    )
+    assert analyzed["page_meta"]["heading"] == "환급 창구 안내"
+
+    sess = create_session(
+        client,
+        scope_origin="https://www.example.co.kr",
+        include_subdomains=True,
+    )
+
+    # 1. Initial SPA route load fires API BEFORE settled DOM breadcrumb is extracted (menu_name is empty)
+    r_api = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://api.example.co.kr/v1/front/commonCode/city",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "XHR",
+            "response_body": "[]",
+            "page_context": {
+                "page_url": "https://www.example.co.kr/ko/traveler/announcement",
+                "page_title": "",
+                "menu_name": "",
+                "trigger_label": "페이지 로드",
+                "trigger_kind": "load",
+            },
+        },
+    )
+    assert r_api.status_code == 200
+    api_site_id = r_api.json()["site_id"]
+
+    # 2. Extension posts settled DOM metadata via page-meta endpoint (even with no subsequent API calls)
+    pm_headers = {
+        "X-WebMap-Browser-Token": sess["browser_token"],
+        "Origin": "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+    }
+    pm_resp = client.post(
+        f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+        headers=pm_headers,
+        json={
+            "page_url": "https://www.example.co.kr/ko/traveler/announcement",
+            "page_title": "CubeRefund",
+            "menu_name": "Tourist > 환급 창구 안내",
+            "heading": "환급 창구 안내",
+            "breadcrumb": ["Tourist", "환급 창구 안내"],
+            "is_navigation": True,
+        },
+    )
+    assert pm_resp.status_code == 200
+    assert pm_resp.json()["accepted"] is True
+    assert pm_resp.json()["page_path"] == "/ko/traveler/announcement"
+
+    # Security & scope checks on page-meta
+    assert (
+        client.post(
+            f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+            headers={"X-WebMap-Browser-Token": "wrong-token"},
+            json={"page_url": "https://www.example.co.kr/ko/traveler/announcement"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+            headers={
+                "X-WebMap-Browser-Token": sess["browser_token"],
+                "Origin": "https://evil.example.net",
+            },
+            json={"page_url": "https://www.example.co.kr/ko/traveler/announcement"},
+        ).status_code
+        == 403
+    )
+    oos = client.post(
+        f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+        headers=pm_headers,
+        json={"page_url": "https://other-domain.com/secret"},
+    )
+    assert oos.status_code == 200
+    assert oos.json() == {"accepted": False, "reason": "out_of_scope"}
+
+    pages = client.get(
+        f"/api/v1/chrome/sites/{api_site_id}/pages?project_id=default&all_sites=true"
+    ).json()["pages"]
+    assert len(pages) == 1
+    pg = pages[0]
+    assert pg["page_path"] == "/ko/traveler/announcement"
+    assert pg["display_name"] == "Tourist > 환급 창구 안내"
+    assert pg["visit_count"] == 2
+    assert pg["routes"][0]["trigger_label"] == "페이지 로드"
+
+
+def test_pages_per_origin_isolation_and_api_caller_fallback(client: TestClient) -> None:
+    sess = create_session(
+        client,
+        scope_origin="https://www.example.co.kr",
+        include_subdomains=True,
+    )
+
+    # 1. www frontend page calls api subdomain
+    r_www_doc = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://www.example.co.kr/ko/home",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "resource_type": "Document",
+            "response_body": "<html><head><title>홈</title></head><body><h1>메인</h1></body></html>",
+            "page_context": {"page_url": "https://www.example.co.kr/ko/home", "menu_name": "홈"},
+        },
+    )
+    assert r_www_doc.status_code == 200
+    www_site_id = r_www_doc.json()["site_id"]
+
+    r_api = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://api.example.co.kr/v1/public/info",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "XHR",
+            "page_context": {
+                "page_url": "https://www.example.co.kr/ko/home",
+                "menu_name": "홈",
+                "trigger_label": "페이지 로드",
+            },
+        },
+    )
+    assert r_api.status_code == 200
+    api_site_id = r_api.json()["site_id"]
+
+    # 2. Separate admin subdomain page calls admin API
+    r_admin_doc = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://admin.example.co.kr/dashboard",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "resource_type": "Document",
+            "response_body": "<html><head><title>관리자</title></head><body><h1>대시보드</h1></body></html>",
+            "page_context": {"page_url": "https://admin.example.co.kr/dashboard", "menu_name": "대시보드"},
+        },
+    )
+    assert r_admin_doc.status_code == 200
+    admin_site_id = r_admin_doc.json()["site_id"]
+
+    assert (
+        post_capture_record(
+            client,
+            sess,
+            {
+                "url": "https://admin.example.co.kr/admin/stats",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/json",
+                "resource_type": "XHR",
+                "page_context": {
+                    "page_url": "https://admin.example.co.kr/dashboard",
+                    "menu_name": "대시보드",
+                    "trigger_label": "통계 조회",
+                },
+            },
+        ).status_code
+        == 200
+    )
+
+    assert client.post(f"/api/v1/chrome/sessions/{sess['id']}/stop", headers=UI_REVIEW_HEADERS).status_code == 200
+
+    # Selecting www returns ONLY www pages (with api calls attached), NOT admin pages
+    www_pages = client.get(
+        f"/api/v1/chrome/sites/{www_site_id}/pages?project_id=default&all_sites=false"
+    ).json()["pages"]
+    assert [p["origin"] for p in www_pages] == ["https://www.example.co.kr"]
+    assert www_pages[0]["scope_mode"] == "site_pages"
+    assert [r["path_template"] for r in www_pages[0]["routes"]] == ["/v1/public/info"]
+
+    # Selecting admin returns ONLY admin pages
+    admin_pages = client.get(
+        f"/api/v1/chrome/sites/{admin_site_id}/pages?project_id=default&all_sites=false"
+    ).json()["pages"]
+    assert [p["origin"] for p in admin_pages] == ["https://admin.example.co.kr"]
+    assert admin_pages[0]["scope_mode"] == "site_pages"
+    assert [r["path_template"] for r in admin_pages[0]["routes"]] == ["/admin/stats"]
+
+    # Selecting API-only origin falls back to callers targeting THAT API origin only
+    api_pages = client.get(
+        f"/api/v1/chrome/sites/{api_site_id}/pages?project_id=default&all_sites=false"
+    ).json()["pages"]
+    assert len(api_pages) == 1
+    assert api_pages[0]["origin"] == "https://www.example.co.kr"
+    assert api_pages[0]["scope_mode"] == "api_callers"
+    assert [r["route_origin"] for r in api_pages[0]["routes"]] == ["https://api.example.co.kr"]
+
+    # all_sites=true merges both origins
+    all_pages = client.get(
+        f"/api/v1/chrome/sites/{www_site_id}/pages?project_id=default&all_sites=true"
+    ).json()["pages"]
+    assert {p["origin"] for p in all_pages} == {
+        "https://www.example.co.kr",
+        "https://admin.example.co.kr",
+    }

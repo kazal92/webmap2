@@ -430,3 +430,54 @@ test("Polling signatures: detect changes without false positives on identical sn
     buildPagesSignature([{ ...pages[0], display_name: "세금 환급 신청" }])
   );
 });
+
+test("buildRouteTree compacts single-child folders, handles root, GraphQL, and rollup stats", async () => {
+  const { buildRouteTree } = await loadFormatModule();
+  const routes = [
+    { id: "r0", method: "GET", path_template: "/", triage_score: 0, auto_tags: [] },
+    { id: "r1", method: "POST", path_template: "/v1/front/auth/login", triage_score: 50, auto_tags: ["AUTH", "UNINVOKED"] },
+    { id: "r2", method: "POST", path_template: "/v1/front/auth/logout", triage_score: 40, auto_tags: ["AUTH", "UNINVOKED"] },
+    { id: "r3", method: "GET", path_template: "/v1/front/company/notices", triage_score: 10, auto_tags: [] },
+    { id: "r4", method: "GET", path_template: "/v1/front/company/notices/{n}", triage_score: 30, auto_tags: ["IDOR", "UNINVOKED"] },
+    { id: "r5", method: "POST", path_template: "/v1/front/file/create", triage_score: 45, auto_tags: ["FILE"] },
+    { id: "r6", method: "POST", path_template: "/graphql#GetUser", triage_score: 20, auto_tags: [] },
+    { id: "r7", method: "POST", path_template: "/graphql#UpdateUser", triage_score: 60, auto_tags: ["ADMIN"] },
+    { id: "r8", method: "POST", path_template: "/order/save.do", triage_score: 15, auto_tags: [] },
+  ];
+
+  const treePath = buildRouteTree(routes, { sortBy: "path" });
+  assert.equal(treePath.totalRoutes, 9);
+  assert.equal(treePath.leafRoutes.length, 1);
+  assert.equal(treePath.leafRoutes[0].leafLabel, "/");
+
+  const v1Front = treePath.children.find((d) => d.name === "v1/front");
+  assert.ok(v1Front);
+  assert.equal(v1Front.totalRoutes, 5);
+  assert.equal(v1Front.highRiskCount, 4);
+  assert.equal(v1Front.uninvokedCount, 3);
+
+  const authDir = v1Front.children.find((d) => d.name === "auth");
+  assert.ok(authDir);
+  assert.deepEqual(authDir.leafRoutes.map((l) => l.leafLabel), ["login", "logout"]);
+
+  const noticesDir = v1Front.children.find((d) => d.name === "company/notices");
+  assert.ok(noticesDir);
+  assert.deepEqual(noticesDir.leafRoutes.map((l) => l.leafLabel), ["/", "{n}"]);
+
+  const fileDir = v1Front.children.find((d) => d.name === "file");
+  assert.ok(fileDir);
+  assert.deepEqual(fileDir.leafRoutes.map((l) => l.leafLabel), ["create"]);
+
+  const gqlDir = treePath.children.find((d) => d.name === "graphql");
+  assert.ok(gqlDir);
+  assert.deepEqual(gqlDir.leafRoutes.map((l) => l.leafLabel), ["#GetUser", "#UpdateUser"]);
+
+  const orderDir = treePath.children.find((d) => d.name === "order");
+  assert.ok(orderDir);
+  assert.deepEqual(orderDir.leafRoutes.map((l) => l.leafLabel), ["save.do"]);
+
+  const treeTriage = buildRouteTree(routes, { sortBy: "triage" });
+  const gqlTriage = treeTriage.children.find((d) => d.name === "graphql");
+  assert.deepEqual(gqlTriage.leafRoutes.map((l) => l.route.id), ["r7", "r6"]);
+  assert.equal(treeTriage.children[0].name, "graphql");
+});

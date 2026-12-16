@@ -20,6 +20,10 @@ _JS_SCRIPT_TYPES = frozenset(
         "module",
     }
 )
+_VOID_HTML_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+_HIDDEN_HEADING_CLASSES = frozenset({"logo", "hide-txt", "sr-only", "visually-hidden", "blind", "a11y-hidden", "offscreen"})
 
 
 def _line_starts(text: str) -> list[int]:
@@ -54,10 +58,16 @@ class _WebMapHtmlParser(HTMLParser):
         self.external_inputs: list[tuple[str, str]] = []  # (form_id, field_name)
         self.page_title: str = ""
         self.page_heading: str = ""
+        self._best_heading_rank: int = 99
+        self._main_depth: int = 0
+        self._landmark_depth: int = 0
         self._form_stack: list[dict[str, Any]] = []
         self._in_title = False
         self._title_buf: list[str] = []
         self._in_heading = False
+        self._heading_tag: str = ""
+        self._heading_rank: int = 99
+        self._heading_tag_stack: list[tuple[str, bool]] = []
         self._heading_buf: list[str] = []
         self._in_button = False
         self._button_buf: list[str] = []
@@ -99,14 +109,45 @@ class _WebMapHtmlParser(HTMLParser):
                 }
             )
 
+        if self._in_heading and t not in _VOID_HTML_TAGS:
+            classes = {c.lower() for c in attr_map.get("class", "").split() if c}
+            is_hidden_child = (
+                attr_map.get("aria-hidden", "").strip().lower() == "true"
+                or bool(classes & _HIDDEN_HEADING_CLASSES)
+            )
+            self._heading_tag_stack.append((t, is_hidden_child))
+
+        if t == "main":
+            self._main_depth += 1
+            return
+
+        if t in {"header", "nav", "footer", "aside"}:
+            self._landmark_depth += 1
+            return
+
         if t == "title" and not self.page_title:
             self._in_title = True
             self._title_buf = []
             return
 
-        if t in {"h1", "h2"} and not self.page_heading:
-            self._in_heading = True
-            self._heading_buf = []
+        if t in {"h1", "h2"}:
+            classes = {c.lower() for c in attr_map.get("class", "").split() if c}
+            is_hidden_or_logo = (
+                attr_map.get("aria-hidden", "").strip().lower() == "true"
+                or bool(classes & _HIDDEN_HEADING_CLASSES)
+            )
+            if self._main_depth > 0 and self._landmark_depth == 0:
+                rank = 0 if t == "h1" else 1
+            elif self._landmark_depth == 0:
+                rank = 2 if t == "h1" else 3
+            else:
+                rank = 4 if t == "h1" else 5
+            if not is_hidden_or_logo and rank < self._best_heading_rank:
+                self._in_heading = True
+                self._heading_tag = t
+                self._heading_rank = rank
+                self._heading_tag_stack = []
+                self._heading_buf = []
             return
 
         if t == "form":
@@ -239,6 +280,12 @@ class _WebMapHtmlParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if t == "main" and self._main_depth > 0:
+            self._main_depth -= 1
+            return
+        if t in {"header", "nav", "footer", "aside"} and self._landmark_depth > 0:
+            self._landmark_depth -= 1
+            return
         if t == "title" and self._in_title:
             txt = " ".join("".join(self._title_buf).split())
             if txt and not self.page_title:
@@ -246,13 +293,22 @@ class _WebMapHtmlParser(HTMLParser):
             self._in_title = False
             self._title_buf = []
             return
-        if t in {"h1", "h2"} and self._in_heading:
-            txt = " ".join("".join(self._heading_buf).split())
-            if txt and not self.page_heading:
-                self.page_heading = txt[:160]
-            self._in_heading = False
-            self._heading_buf = []
-            return
+        if self._in_heading:
+            if t == self._heading_tag:
+                txt = " ".join("".join(self._heading_buf).split())
+                if txt and txt.lower() != "logo" and self._heading_rank < self._best_heading_rank:
+                    self.page_heading = txt[:160]
+                    self._best_heading_rank = self._heading_rank
+                self._in_heading = False
+                self._heading_tag = ""
+                self._heading_rank = 99
+                self._heading_tag_stack = []
+                self._heading_buf = []
+                return
+            for idx in range(len(self._heading_tag_stack) - 1, -1, -1):
+                if self._heading_tag_stack[idx][0] == t:
+                    del self._heading_tag_stack[idx:]
+                    break
         if t == "button" and self._in_button:
             txt = " ".join("".join(self._button_buf).split())
             if txt and self._button_form_entry is not None and not self._button_form_entry.get("submit_label"):
@@ -289,7 +345,7 @@ class _WebMapHtmlParser(HTMLParser):
             self._script_buf.append(data)
         if self._in_title:
             self._title_buf.append(data)
-        if self._in_heading:
+        if self._in_heading and not any(hidden for _, hidden in self._heading_tag_stack):
             self._heading_buf.append(data)
         if self._in_button:
             self._button_buf.append(data)

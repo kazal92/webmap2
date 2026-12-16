@@ -643,3 +643,150 @@ export function buildPagesSignature(pages) {
       `${p?.id || ""}:${p?.display_name || ""}:${p?.visit_count ?? 0}:${p?.route_count ?? 0}:${p?.high_risk_count ?? 0}:${p?.last_seen_at || ""}`
   );
 }
+
+export function buildRouteTree(routes, { sortBy = "path" } = {}) {
+  function makeTrieNode(segment, key) {
+    return {
+      segment,
+      key,
+      children: new Map(),
+      ownRoutes: [],
+    };
+  }
+
+  const trieRoot = makeTrieNode("", "/");
+  for (const r of routes || []) {
+    const rawTpl = String(r?.path_template || "/");
+    const hashIdx = rawTpl.indexOf("#");
+    const basePart = hashIdx === -1 ? rawTpl : rawTpl.slice(0, hashIdx);
+    const fragPart = hashIdx === -1 ? "" : rawTpl.slice(hashIdx + 1).trim();
+
+    const segs = basePart.split("/").filter(Boolean);
+    if (fragPart) {
+      segs.push(`#${fragPart}`);
+    }
+    if (segs.length === 0) {
+      trieRoot.ownRoutes.push(r);
+      continue;
+    }
+
+    let cur = trieRoot;
+    let accKey = "";
+    for (const seg of segs) {
+      accKey = `${accKey}/${seg}`;
+      if (!cur.children.has(seg)) {
+        cur.children.set(seg, makeTrieNode(seg, accKey));
+      }
+      cur = cur.children.get(seg);
+    }
+    cur.ownRoutes.push(r);
+  }
+
+  function toDirNode(trieNode, isRoot = false) {
+    const dir = {
+      type: "dir",
+      key: trieNode.key,
+      name: trieNode.segment,
+      fullPath: trieNode.key,
+      children: [],
+      leafRoutes: [],
+      totalRoutes: 0,
+      highRiskCount: 0,
+      uninvokedCount: 0,
+      maxScore: 0,
+    };
+
+    for (const r of trieNode.ownRoutes) {
+      dir.leafRoutes.push({
+        type: "leaf",
+        leafLabel: "/",
+        route: r,
+      });
+    }
+
+    for (const child of trieNode.children.values()) {
+      if (child.children.size === 0) {
+        for (const r of child.ownRoutes) {
+          dir.leafRoutes.push({
+            type: "leaf",
+            leafLabel: child.segment,
+            route: r,
+          });
+        }
+      } else {
+        dir.children.push(toDirNode(child, false));
+      }
+    }
+
+    if (!isRoot) {
+      while (dir.leafRoutes.length === 0 && dir.children.length === 1) {
+        const only = dir.children[0];
+        dir.name = dir.name ? `${dir.name}/${only.name}` : only.name;
+        dir.fullPath = only.fullPath;
+        dir.key = only.key;
+        dir.children = only.children;
+        dir.leafRoutes = only.leafRoutes;
+      }
+    }
+
+    return dir;
+  }
+
+  function finalizeAndSort(dir) {
+    let total = 0;
+    let high = 0;
+    let uninv = 0;
+    let maxScore = 0;
+
+    for (const leaf of dir.leafRoutes) {
+      const r = leaf.route;
+      total += 1;
+      const sc = Number(r?.triage_score || 0);
+      if (sc > maxScore) maxScore = sc;
+      const prio = String(r?.review_priority || "normal").toLowerCase();
+      if (sc >= 25 || prio === "high" || prio === "critical") {
+        high += 1;
+      }
+      if (Array.isArray(r?.auto_tags) && r.auto_tags.includes("UNINVOKED")) {
+        uninv += 1;
+      }
+    }
+
+    for (const sub of dir.children) {
+      finalizeAndSort(sub);
+      total += sub.totalRoutes;
+      high += sub.highRiskCount;
+      uninv += sub.uninvokedCount;
+      if (sub.maxScore > maxScore) maxScore = sub.maxScore;
+    }
+
+    dir.totalRoutes = total;
+    dir.highRiskCount = high;
+    dir.uninvokedCount = uninv;
+    dir.maxScore = maxScore;
+
+    if (sortBy === "triage") {
+      dir.leafRoutes.sort(
+        (a, b) =>
+          Number(b.route?.triage_score || 0) - Number(a.route?.triage_score || 0) ||
+          a.leafLabel.localeCompare(b.leafLabel) ||
+          String(a.route?.method || "").localeCompare(String(b.route?.method || ""))
+      );
+      dir.children.sort(
+        (a, b) => b.maxScore - a.maxScore || a.name.localeCompare(b.name)
+      );
+    } else {
+      dir.leafRoutes.sort(
+        (a, b) =>
+          (a.leafLabel === "/" ? -1 : b.leafLabel === "/" ? 1 : 0) ||
+          a.leafLabel.localeCompare(b.leafLabel) ||
+          String(a.route?.method || "").localeCompare(String(b.route?.method || ""))
+      );
+      dir.children.sort((a, b) => a.name.localeCompare(b.name));
+    }
+  }
+
+  const rootDir = toDirNode(trieRoot, true);
+  finalizeAndSort(rootDir);
+  return rootDir;
+}

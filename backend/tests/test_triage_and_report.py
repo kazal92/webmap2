@@ -99,8 +99,10 @@ def test_auto_triage_rules_spa_and_legacy_and_noise_guards() -> None:
     )
     assert set(tags_legacy) >= {"UNINVOKED", "FILE", "IDOR"}
 
-    # 4. False-positive guards: STRING-only does NOT get UNINVOKED; root "/" doesn't get IDOR; "administrator-guide" doesn't get ADMIN
-    tags_fp, _ = compute_route_triage(
+    # 4. False-positive guards & STRING-only UNINVOKED weight differentiation:
+    #    STRING-only non-asset gets UNINVOKED with lighter score (10 < CALL 25); static asset GET gets [];
+    #    "administrator-guide" doesn't get ADMIN; root "/" doesn't get IDOR
+    tags_fp, score_fp = compute_route_triage(
         path_template="/docs/administrator-guide.html",
         method="GET",
         has_http=False,
@@ -110,7 +112,33 @@ def test_auto_triage_rules_spa_and_legacy_and_noise_guards() -> None:
         has_string=True,
         params={},
     )
-    assert tags_fp == []
+    assert tags_fp == ["UNINVOKED"]
+    assert score_fp == 10
+
+    tags_call, score_call = compute_route_triage(
+        path_template="/docs/guide",
+        method="GET",
+        has_http=False,
+        has_call=True,
+        has_template=False,
+        has_form=False,
+        params={},
+    )
+    assert tags_call == ["UNINVOKED"]
+    assert score_call == 25 and score_fp < score_call
+
+    tags_asset, score_asset = compute_route_triage(
+        path_template="/assets/app.js",
+        method="GET",
+        has_http=False,
+        has_call=False,
+        has_template=False,
+        has_form=False,
+        has_string=True,
+        params={},
+    )
+    assert tags_asset == []
+    assert score_asset == 0
 
     # Sanitize manual tags
     assert sanitize_manual_tags([" IDOR확정 ", "idor확정", "", "A\x07B  C"]) == ["IDOR확정", "AB C"]

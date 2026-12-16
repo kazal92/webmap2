@@ -97,3 +97,32 @@ async def record_ws_frame(request: Request, session_id: str) -> Any:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return result
+
+
+@router.post("/{session_id}/page-meta")
+async def record_page_meta(request: Request, session_id: str) -> Any:
+    mgr, _ = _verify_extension_request(request, session_id)
+    try:
+        raw_body = await request.body()
+    except ClientDisconnect:
+        return Response(status_code=499, content="Client Disconnected")
+
+    if not raw_body:
+        raise HTTPException(status_code=400, detail="Empty page-meta payload")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload must be a JSON object")
+
+    try:
+        result = await mgr.ingest_page_meta(session_id, payload)
+    except SessionStoppedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return result

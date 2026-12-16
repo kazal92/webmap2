@@ -38,8 +38,31 @@ const btnProjectModalSubmit = document.getElementById("btnProjectModalSubmit");
 const siteSelect = document.getElementById("siteSelect");
 const sessionPill = document.getElementById("sessionStatusPill");
 const toastEl = document.getElementById("toastBanner");
+const workspaceEl = document.getElementById("workspace");
+const btnToggleLeftPane = document.getElementById("btnToggleLeftPane");
 const leftPane = document.getElementById("leftPane");
 const splitter = document.getElementById("paneSplitter");
+
+let leftPaneOpen = true;
+function setLeftPaneOpen(open) {
+  leftPaneOpen = Boolean(open);
+  if (workspaceEl) {
+    workspaceEl.classList.toggle("left-collapsed", !leftPaneOpen);
+  }
+  if (btnToggleLeftPane) {
+    btnToggleLeftPane.classList.toggle("active", leftPaneOpen);
+    btnToggleLeftPane.setAttribute("aria-pressed", leftPaneOpen ? "true" : "false");
+  }
+  if (state.activeTab === "graph") {
+    requestAnimationFrame(() => graphView.resize());
+  }
+}
+
+if (btnToggleLeftPane) {
+  btnToggleLeftPane.addEventListener("click", () => {
+    setLeftPaneOpen(!leftPaneOpen);
+  });
+}
 
 let pollInFlight = false;
 let lastActiveSessionPending = false;
@@ -90,6 +113,7 @@ function switchTab(tabName) {
   document.getElementById("tabAudit").classList.toggle("active", tabName === "audit");
   document.getElementById("tabGraph").classList.toggle("active", tabName === "graph");
   document.getElementById("tabReport").classList.toggle("active", tabName === "report");
+  setLeftPaneOpen(tabName === "inspector");
 }
 
 const tree = initTree({
@@ -141,8 +165,15 @@ const inspector = initInspector({
   onSelectRelatedRoute: async (rel) => {
     await openRouteInInspector(rel);
   },
-  onOpenPage: (pageId) => {
-    if (pageId) state.selectedPageId = pageId;
+  onOpenPage: async (pageId) => {
+    if (pageId) {
+      state.selectedPageId = pageId;
+      if (!state.pagesAllSites && !state.pages.some((p) => p.id === pageId)) {
+        state.pagesAllSites = true;
+        lastSignatures.pages = null;
+        await loadPages();
+      }
+    }
     switchTab("pages");
     pagesView.render();
   },
@@ -174,13 +205,19 @@ const pagesView = initPages({
       showToast(`메뉴명 저장 실패: ${err.message}`, true);
     }
   },
+  onToggleAllSites: async (checked) => {
+    state.pagesAllSites = Boolean(checked);
+    lastSignatures.pages = null;
+    await loadPages();
+  },
   onExportMenuCsv: () => {
     if (!state.projectId) {
       showToast("먼저 프로젝트를 생성하세요.", true);
       return;
     }
+    const extra = !state.pagesAllSites && state.siteId ? `&site_id=${encodeURIComponent(state.siteId)}` : "";
     window.open(
-      `/api/v1/projects/${encodeURIComponent(state.projectId)}/export?format=menu_csv`,
+      `/api/v1/projects/${encodeURIComponent(state.projectId)}/export?format=menu_csv${extra}`,
       "_blank"
     );
   },
@@ -361,16 +398,7 @@ const graphView = initGraph({
     await loadGraphData();
   },
   onOpenRoute: async (nodeData) => {
-    if (nodeData.site_id && nodeData.site_id !== state.siteId) {
-      state.siteId = nodeData.site_id;
-      siteSelect.value = nodeData.site_id;
-      resetViewSignatures();
-      await Promise.all([loadRoutes(), loadScripts(), loadSourcemaps(), loadRecords(), loadWsFrames(), loadAuditFindings()]);
-    }
-    state.selectedRouteId = nodeData.route_id;
-    tree.render();
-    await loadRouteDetail(nodeData.route_id);
-    switchTab("inspector");
+    await openRouteInInspector(nodeData);
   },
   onOpenScript: async (nodeData) => {
     state.scriptsSubTab = "docs";
@@ -384,7 +412,7 @@ const graphView = initGraph({
     state.siteId = targetSiteId;
     siteSelect.value = targetSiteId;
     resetViewSignatures();
-    await Promise.all([loadRoutes(), loadScripts(), loadSourcemaps(), loadRecords(), loadWsFrames(), loadAuditFindings()]);
+    await Promise.all([loadRoutes(), loadPages(), loadScripts(), loadSourcemaps(), loadRecords(), loadWsFrames(), loadAuditFindings()]);
     inspector.render();
     showToast("선택한 Origin으로 전환했습니다.");
   },
@@ -544,11 +572,12 @@ async function loadRoutes({ fromPolling = false } = {}) {
 
 async function loadPages({ fromPolling = false } = {}) {
   if (!state.siteId) return;
+  const allFlag = state.pagesAllSites ? "true" : "false";
   const data = await apiJson(
-    `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/pages?project_id=${encodeURIComponent(state.projectId)}&all_sites=true`
+    `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/pages?project_id=${encodeURIComponent(state.projectId)}&all_sites=${allFlag}`
   );
   state.pages = data.pages || [];
-  const sig = `${state.siteId}|${buildPagesSignature(state.pages)}`;
+  const sig = `${state.siteId}|${allFlag}|${buildPagesSignature(state.pages)}`;
   if (fromPolling && sig === lastSignatures.pages) return;
   const activeEl = document.activeElement;
   if (fromPolling && activeEl && activeEl.closest("#tabPages") && activeEl.matches("input, select, textarea")) {
@@ -1153,7 +1182,10 @@ window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") document.activeElement.blur();
     return;
   }
-  if (ev.key === "/") {
+  if (ev.key === "[") {
+    ev.preventDefault();
+    setLeftPaneOpen(!leftPaneOpen);
+  } else if (ev.key === "/") {
     ev.preventDefault();
     document.getElementById("routeSearch").focus();
   } else if (ev.key === "j" || ev.key === "ArrowDown") {

@@ -259,8 +259,8 @@ def compute_route_triage(
 
     tags: list[str] = []
 
-    # 1. UNINVOKED: executable JS/HTML call/form reference without any observed HTTP traffic
-    if not has_http and (has_call or has_template or has_form):
+    # 1. UNINVOKED: static JS/HTML route reference (call, template, form, or non-asset string) without observed HTTP traffic
+    if not is_static_asset_get and not has_http and (has_call or has_template or has_form or has_string):
         tags.append("UNINVOKED")
 
     if not is_static_asset_get:
@@ -294,6 +294,9 @@ def compute_route_triage(
         tags.append("AUTHZ_DENIED")
 
     score = sum(TRIAGE_TAG_WEIGHTS.get(t, 0) for t in tags)
+    if "UNINVOKED" in tags and not (has_call or has_template or has_form):
+        # String-only candidates are still uninvoked clues, weighted lighter than executable call/form refs
+        score -= 15
     if norm_method in _MUTATING_METHODS:
         score += 10
     if len(set(param_keys)) >= 3:

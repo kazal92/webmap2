@@ -45,6 +45,7 @@
   </header>
 
   <nav class="subnav" role="tablist">
+    <button id="btnToggleLeftPane" type="button" class="pane-toggle-btn active" title="좌측 경로 패널 열기/닫기 ([)" aria-pressed="true">◧ 경로</button>
     <button class="tab-btn active" data-tab="inspector" role="tab" aria-selected="true">인스펙터</button>
     <button class="tab-btn" data-tab="pages" role="tab" aria-selected="false">메뉴 · 화면맵</button>
     <button class="tab-btn" data-tab="scripts" role="tab" aria-selected="false">JS · HTML 원문</button>
@@ -53,7 +54,7 @@
     <button class="tab-btn" data-tab="audit" role="tab" aria-selected="false">패시브 감사</button>
     <button class="tab-btn" data-tab="graph" role="tab" aria-selected="false">그래프</button>
     <button class="tab-btn" data-tab="report" role="tab" aria-selected="false">리포트</button>
-    <span class="shortcut-hint">단축키: <code>/</code> 검색 · <code>j</code>/<code>k</code> 경로 이동 · 구분선 드래그/화살표 너비 조절</span>
+    <span class="shortcut-hint">단축키: <code>[</code> 패널 · <code>/</code> 검색 · <code>j</code>/<code>k</code> 이동</span>
   </nav>
 
   <div id="toastBanner" class="toast hidden" role="status"></div>
@@ -112,6 +113,17 @@
         <button class="chip" data-source="http_only">HTTP</button>
         <button class="chip" data-source="js_call_only">JS 호출식</button>
         <button class="chip" data-quick-tag="UNINVOKED">미호출</button>
+      </div>
+
+      <div class="route-view-bar">
+        <div class="view-seg-group" role="group" aria-label="경로 보기 방식">
+          <button id="btnViewTree" type="button" class="view-seg active">트리</button>
+          <button id="btnViewList" type="button" class="view-seg">목록</button>
+        </div>
+        <div id="treeQuickActions" class="tree-quick-actions">
+          <button id="btnTreeExpandAll" type="button" class="btn btn-ghost btn-xs" title="모든 폴더 펼치기">펼침</button>
+          <button id="btnTreeCollapseAll" type="button" class="btn btn-ghost btn-xs" title="모든 폴더 접기">접음</button>
+        </div>
         <span id="routeCountBadge" class="count-badge">0건</span>
       </div>
 

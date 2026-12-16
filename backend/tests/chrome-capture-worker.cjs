@@ -10,6 +10,9 @@ const {
   formatProjectOptionLabel,
   pickSelectedProjectId,
   sanitizeTriggerLabel,
+  normalizePageKey,
+  isNavigationTargetUrl,
+  transitionPageContext,
   deriveMenuName,
   resolvePageContextForRequest,
   siteDomain,
@@ -257,4 +260,112 @@ test("page context helpers: deriveMenuName and 3s trigger attribution window", (
   // Document navigation resets trigger to 페이지 로드
   const docRes = resolvePageContextForRequest(pageCtx, freshTrig, 10500, { resourceType: "Document" });
   assert.equal(docRes.trigger_label, "페이지 로드");
+});
+
+test("SPA navigation boundary resets previous menu and blocks nav trigger leakage", () => {
+  // normalizePageKey strips query/trailing slash, ignores #section, keeps hash SPA #/routes
+  assert.equal(
+    normalizePageKey("https://www.example.co.kr/ko/traveler/refund-methods/?tab=step1#top"),
+    "https://www.example.co.kr/ko/traveler/refund-methods"
+  );
+  assert.equal(
+    normalizePageKey("https://spa.example.co.kr/app/#/orders/list?page=2"),
+    "https://spa.example.co.kr/app#/orders/list"
+  );
+
+  // isNavigationTargetUrl distinguishes cross-page navigation from same-page triggers
+  assert.equal(
+    isNavigationTargetUrl(
+      "https://www.example.co.kr/ko/traveler/announcement",
+      "https://www.example.co.kr/ko/traveler/refund-methods"
+    ),
+    true
+  );
+  assert.equal(
+    isNavigationTargetUrl("#", "https://www.example.co.kr/ko/traveler/announcement"),
+    false
+  );
+  assert.equal(
+    isNavigationTargetUrl(
+      "/ko/traveler/announcement?city=seoul",
+      "https://www.example.co.kr/ko/traveler/announcement"
+    ),
+    false
+  );
+  assert.equal(
+    isNavigationTargetUrl("javascript:void(0)", "https://www.example.co.kr/ko/traveler/announcement"),
+    false
+  );
+
+  // Transitioning between SPA screens clears previous menu_name/breadcrumb AND previous trigger
+  const prevPage = {
+    page_url: "https://www.example.co.kr/ko/traveler/refund-methods",
+    page_path: "/ko/traveler/refund-methods",
+    page_key: "https://www.example.co.kr/ko/traveler/refund-methods",
+    page_title: "CubeRefund",
+    heading: "환급 절차 안내",
+    active_nav: "환급 절차 안내",
+    breadcrumb: ["Tourist", "환급 절차 안내"],
+    menu_name: "Tourist > 환급 절차 안내",
+  };
+  const prevTrig = {
+    label: "환급 창구 안내",
+    kind: "nav",
+    ts: 20000,
+    page_key: "https://www.example.co.kr/ko/traveler/refund-methods",
+  };
+
+  const trans = transitionPageContext(
+    prevPage,
+    prevTrig,
+    "https://www.example.co.kr/ko/traveler/announcement"
+  );
+  assert.equal(trans.changed, true);
+  assert.equal(trans.triggerCtx, null);
+  assert.equal(trans.pageCtx.menu_name, "");
+  assert.deepEqual(trans.pageCtx.breadcrumb, []);
+  assert.equal(trans.pageCtx.page_path, "/ko/traveler/announcement");
+
+  // Even if an old trigger still exists in memory, resolvePageContextForRequest blocks cross-page leakage
+  const crossPageReq = resolvePageContextForRequest(
+    trans.pageCtx,
+    prevTrig,
+    20100,
+    { resourceType: "XHR" }
+  );
+  assert.equal(crossPageReq.menu_name, "");
+  assert.equal(crossPageReq.trigger_label, "페이지 로드");
+  assert.equal(crossPageReq.trigger_kind, "load");
+
+  // Same-page button click after DOM settles attributes trigger properly
+  const settledPage = {
+    page_url: "https://www.example.co.kr/ko/traveler/announcement",
+    page_path: "/ko/traveler/announcement",
+    page_key: "https://www.example.co.kr/ko/traveler/announcement",
+    page_title: "CubeRefund",
+    heading: "환급 창구 안내",
+    breadcrumb: ["Tourist", "환급 창구 안내"],
+    menu_name: "Tourist > 환급 창구 안내",
+  };
+  const cityBtnTrig = {
+    label: "서울",
+    kind: "click",
+    ts: 22000,
+    page_key: "https://www.example.co.kr/ko/traveler/announcement",
+  };
+  const samePageReq = resolvePageContextForRequest(settledPage, cityBtnTrig, 22120, {
+    resourceType: "XHR",
+    documentUrl: "https://www.example.co.kr/ko/traveler/announcement",
+  });
+  assert.equal(samePageReq.menu_name, "Tourist > 환급 창구 안내");
+  assert.equal(samePageReq.trigger_label, "서울");
+
+  // Stale pageCtx overridden by CDP params.documentURL pointing to a new SPA screen
+  const docUrlOverride = resolvePageContextForRequest(settledPage, cityBtnTrig, 22200, {
+    resourceType: "Fetch",
+    documentUrl: "https://www.example.co.kr/ko/company/history",
+  });
+  assert.equal(docUrlOverride.page_url, "https://www.example.co.kr/ko/company/history");
+  assert.equal(docUrlOverride.menu_name, "");
+  assert.equal(docUrlOverride.trigger_label, "페이지 로드");
 });

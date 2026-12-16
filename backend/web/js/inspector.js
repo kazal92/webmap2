@@ -118,6 +118,7 @@ export function initInspector({
 
     const titleWrap = document.createElement("div");
     titleWrap.className = "insp-head-title";
+    titleWrap.style.flexWrap = "wrap";
 
     const mBadge = document.createElement("span");
     mBadge.className = `badge m-${route.method}`;
@@ -132,8 +133,37 @@ export function initInspector({
     scoreBadge.className = "badge tag-score";
     scoreBadge.textContent = `점수 ${route.triage_score || 0}`;
 
-    titleWrap.append(mBadge, pathEl, scoreBadge);
-    for (const t of (route.auto_tags || []).slice(0, 3)) {
+    titleWrap.append(mBadge, pathEl);
+    if ((route.tags && route.tags.includes("GQL")) || (route.path_template || "").includes("#")) {
+      const b = document.createElement("span");
+      b.className = "badge src-GQL";
+      b.textContent = "GQL";
+      titleWrap.appendChild(b);
+    }
+    for (const [flag, label, cls] of [
+      [route.has_http, "HTTP", "src-HTTP"],
+      [route.has_call, "CALL", "src-CALL"],
+      [route.has_template, "TEMPLATE", "src-TEMPLATE"],
+      [route.has_form, "HTML 폼", "src-FORM"],
+      [route.has_string, "STRING", "src-STRING"],
+      [route.vendor_only, "VENDOR", "src-VENDOR"],
+    ]) {
+      if (!flag) continue;
+      const sb = document.createElement("span");
+      sb.className = `badge ${cls}`;
+      sb.textContent = label;
+      titleWrap.appendChild(sb);
+    }
+    titleWrap.appendChild(scoreBadge);
+
+    const autoTags = Array.isArray(route.auto_tags) ? route.auto_tags : [];
+    if (autoTags.includes("UNINVOKED")) {
+      const ub = document.createElement("span");
+      ub.className = "badge tag-UNINVOKED";
+      ub.textContent = TRIAGE_TAG_LABELS.UNINVOKED || "미호출 API";
+      titleWrap.appendChild(ub);
+    }
+    for (const t of autoTags.filter((x) => x !== "UNINVOKED").slice(0, 3)) {
       const tb = document.createElement("span");
       tb.className = `badge tag-${t}`;
       tb.textContent = TRIAGE_TAG_LABELS[t] || t;

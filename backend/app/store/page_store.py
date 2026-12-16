@@ -429,22 +429,46 @@ def list_pages_with_routes(
     all_sites: bool = True,
 ) -> list[dict[str, Any]]:
     """Return structured screen/menu tree with trigger-grouped API links and knowledge hints."""
-    where_sql = ""
-    args: tuple[Any, ...] = ()
-    if site_id and not all_sites:
-        where_sql = "WHERE p.site_id = ?"
-        args = (site_id,)
+    filter_routes_to_site_id: str | None = None
+    scope_mode = "all"
+    page_rows: list[sqlite3.Row]
 
-    page_rows = conn.execute(
-        f"""
-        SELECT p.*, s.origin
-        FROM chrome_pages p
-        JOIN chrome_sites s ON s.id = p.site_id
-        {where_sql}
-        ORDER BY p.visit_count DESC, p.page_path ASC
-        """,
-        args,
-    ).fetchall()
+    if site_id and not all_sites:
+        scope_mode = "site_pages"
+        page_rows = conn.execute(
+            """
+            SELECT p.*, s.origin
+            FROM chrome_pages p
+            JOIN chrome_sites s ON s.id = p.site_id
+            WHERE p.site_id = ?
+            ORDER BY p.visit_count DESC, p.page_path ASC
+            """,
+            (site_id,),
+        ).fetchall()
+        if not page_rows:
+            scope_mode = "api_callers"
+            filter_routes_to_site_id = site_id
+            page_rows = conn.execute(
+                """
+                SELECT DISTINCT p.*, s.origin
+                FROM chrome_pages p
+                JOIN chrome_sites s ON s.id = p.site_id
+                JOIN chrome_page_routes pr ON pr.page_id = p.id
+                JOIN chrome_routes r ON r.id = pr.route_id
+                WHERE pr.route_site_id = ? AND r.hidden = 0
+                ORDER BY p.visit_count DESC, p.page_path ASC
+                """,
+                (site_id,),
+            ).fetchall()
+    else:
+        page_rows = conn.execute(
+            """
+            SELECT p.*, s.origin
+            FROM chrome_pages p
+            JOIN chrome_sites s ON s.id = p.site_id
+            ORDER BY p.visit_count DESC, p.page_path ASC
+            """
+        ).fetchall()
 
     if not page_rows:
         return []
@@ -457,6 +481,11 @@ def list_pages_with_routes(
 
     page_ids = [str(p["id"]) for p in page_rows]
     placeholders = ",".join("?" for _ in page_ids)
+    route_filter_sql = " AND pr.route_site_id = ?" if filter_routes_to_site_id else ""
+    link_args: list[Any] = list(page_ids)
+    if filter_routes_to_site_id:
+        link_args.append(filter_routes_to_site_id)
+
     link_rows = conn.execute(
         f"""
         SELECT
@@ -470,10 +499,10 @@ def list_pages_with_routes(
         JOIN chrome_routes r ON r.id = pr.route_id
         JOIN chrome_sites rs ON rs.id = pr.route_site_id
         LEFT JOIN chrome_reviews rev ON rev.route_id = r.id
-        WHERE pr.page_id IN ({placeholders}) AND r.hidden = 0
+        WHERE pr.page_id IN ({placeholders}) AND r.hidden = 0{route_filter_sql}
         ORDER BY pr.hit_count DESC, pr.trigger_label ASC, r.path_template ASC
         """,
-        page_ids,
+        tuple(link_args),
     ).fetchall()
 
     links_by_page: dict[str, list[dict[str, Any]]] = {pid: [] for pid in page_ids}
@@ -545,6 +574,7 @@ def list_pages_with_routes(
                 "visit_count": int(p["visit_count"] or 1),
                 "route_count": len(page_links),
                 "high_risk_count": high_risk,
+                "scope_mode": scope_mode,
                 "last_seen_at": str(p["last_seen_at"]),
                 "routes": page_links,
             }

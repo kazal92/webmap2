@@ -14,6 +14,7 @@ export const state = {
   pages: [],
   selectedPageId: "",
   pageSearch: "",
+  pagesAllSites: false,
   scripts: [],
   selectedScriptId: "",
   selectedScript: null,
@@ -50,6 +51,7 @@ export const state = {
     includeVendor: false,
   },
   activeTab: "inspector",
+  routeViewMode: "tree", // "tree" | "list"
   filters: {
     source: "all",
     method: "ALL",

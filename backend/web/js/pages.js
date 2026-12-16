@@ -1,7 +1,7 @@
 import { TRIAGE_TAG_LABELS } from "./format.js";
 import { state } from "./state.js";
 
-export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv }) {
+export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggleAllSites }) {
   const panel = document.getElementById("tabPages");
 
   function render() {
@@ -45,7 +45,32 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv }) {
     statSpan.className = "badge src-STRING";
     statSpan.textContent = `화면 · 메뉴 ${state.pages.length}개`;
 
-    toolbar.append(searchInput, statSpan, csvBtn);
+    const allSitesLabel = document.createElement("label");
+    allSitesLabel.className = "toggle-label";
+    allSitesLabel.title = "체크 해제 시 상단 대상 Origin 기준으로만 화면을 표시합니다";
+    const allSitesChk = document.createElement("input");
+    allSitesChk.type = "checkbox";
+    allSitesChk.checked = Boolean(state.pagesAllSites);
+    allSitesChk.addEventListener("change", () => {
+      if (onToggleAllSites) onToggleAllSites(allSitesChk.checked);
+    });
+    allSitesLabel.append(allSitesChk, document.createTextNode(" 전체 Origin 통합"));
+
+    const scopeBadges = [];
+    if (!state.pagesAllSites) {
+      const curSite = (state.sites || []).find((s) => s.id === state.siteId);
+      const isApiCallers = state.pages.some((p) => p.scope_mode === "api_callers");
+      if (curSite && curSite.origin) {
+        const originBadge = document.createElement("span");
+        originBadge.className = `badge ${isApiCallers ? "src-CALL" : "src-HTTP"}`;
+        originBadge.textContent = isApiCallers
+          ? `${curSite.origin} 호출 화면만`
+          : curSite.origin;
+        scopeBadges.push(originBadge);
+      }
+    }
+
+    toolbar.append(searchInput, allSitesLabel, ...scopeBadges, statSpan, csvBtn);
     panel.appendChild(toolbar);
 
     const q = (state.pageSearch || "").trim().toLowerCase();
