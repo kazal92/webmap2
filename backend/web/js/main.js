@@ -400,12 +400,37 @@ const graphView = initGraph({
   onOpenRoute: async (nodeData) => {
     await openRouteInInspector(nodeData);
   },
+  onOpenPage: async (pageId) => {
+    if (pageId) {
+      state.selectedPageId = pageId;
+      if (!state.pagesAllSites && !state.pages.some((p) => p.id === pageId)) {
+        state.pagesAllSites = true;
+        lastSignatures.pages = null;
+        await loadPages();
+      }
+    }
+    switchTab("pages");
+    pagesView.render();
+  },
   onOpenScript: async (nodeData) => {
     state.scriptsSubTab = "docs";
     state.showFullScript = false;
     state.jumpTarget = null;
     switchTab("scripts");
     await loadScriptDetail(nodeData.script_id);
+  },
+  onOpenAudit: async (nodeData) => {
+    if (nodeData.site_id && nodeData.site_id !== state.siteId) {
+      state.siteId = nodeData.site_id;
+      siteSelect.value = nodeData.site_id;
+      resetViewSignatures();
+      await Promise.all([loadRoutes(), loadPages(), loadScripts(), loadSourcemaps(), loadRecords(), loadWsFrames(), loadAuditFindings()]);
+    }
+    if (nodeData.finding_id) {
+      state.selectedAuditId = nodeData.finding_id;
+    }
+    switchTab("audit");
+    auditView.render();
   },
   onSelectOrigin: async (targetSiteId) => {
     if (!targetSiteId || targetSiteId === state.siteId) return;
@@ -771,10 +796,13 @@ async function loadGraphData() {
     const o = state.graphOptions;
     const qs = new URLSearchParams({
       project_id: state.projectId,
+      mode: o.mode || "screen_flow",
       all_sites: o.allSites ? "true" : "false",
       include_string: o.includeString ? "true" : "false",
       include_vendor: o.includeVendor ? "true" : "false",
       high_risk_only: o.highRiskOnly ? "true" : "false",
+      include_param_links: o.includeParamLinks ? "true" : "false",
+      include_findings: o.includeFindings ? "true" : "false",
     });
     state.graphData = await apiJson(
       `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/graph?${qs.toString()}`

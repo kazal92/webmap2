@@ -481,3 +481,53 @@ test("buildRouteTree compacts single-child folders, handles root, GraphQL, and r
   assert.deepEqual(gqlTriage.leafRoutes.map((l) => l.route.id), ["r7", "r6"]);
   assert.equal(treeTriage.children[0].name, "graphql");
 });
+
+test("filterGraphByCollapseAndFocus and buildCytoscapeElements support collapse (+N) and 1-hop focus", async () => {
+  const { filterGraphByCollapseAndFocus, buildCytoscapeElements } = await loadFormatModule();
+
+  const graphData = {
+    nodes: [
+      { id: "origin:www", kind: "origin", label: "www.example.com" },
+      { id: "page:p1", kind: "page", label: "환급 신청", page_path: "/ko/apply" },
+      { id: "page:p2", kind: "page", label: "공지사항", page_path: "/ko/notice" },
+      { id: "route:r1", kind: "route", label: "POST /v1/apply", risk_level: "critical", auto_tags: ["AUTH"] },
+      { id: "route:r2", kind: "route", label: "GET /v1/shared", risk_level: "http", auto_tags: [] },
+      { id: "finding:f1", kind: "finding", label: "[HIGH] CORS", anchor_node_id: "route:r1", category: "http", severity: "high" },
+    ],
+    edges: [
+      { id: "e1", source: "origin:www", target: "page:p1", edge_kind: "has_page", label: "화면" },
+      { id: "e2", source: "origin:www", target: "page:p2", edge_kind: "has_page", label: "화면" },
+      { id: "e3", source: "page:p1", target: "route:r1", edge_kind: "triggers", label: "신청하기", cross_origin: true },
+      { id: "e4", source: "page:p1", target: "route:r2", edge_kind: "triggers", label: "페이지 로드", cross_origin: true },
+      { id: "e5", source: "page:p2", target: "route:r2", edge_kind: "triggers", label: "페이지 로드", cross_origin: true },
+      { id: "e6", source: "route:r1", target: "route:r2", edge_kind: "param_link", label: "param: fileId" },
+      { id: "e7", source: "route:r1", target: "finding:f1", edge_kind: "finding", label: "HTTP" },
+    ],
+  };
+
+  // Collapsing p1 hides exclusive r1 and its anchored f1, while shared r2 remains via expanded p2
+  const collapsed = filterGraphByCollapseAndFocus(graphData, { collapsedIds: ["page:p1"] });
+  const cIds = new Set(collapsed.nodes.map((n) => n.id));
+  assert.equal(cIds.has("page:p1"), true);
+  assert.equal(cIds.has("route:r1"), false);
+  assert.equal(cIds.has("finding:f1"), false);
+  assert.equal(cIds.has("route:r2"), true);
+  const p1Collapsed = collapsed.nodes.find((n) => n.id === "page:p1");
+  assert.equal(p1Collapsed.hidden_child_count, 1);
+
+  const builtCollapsed = buildCytoscapeElements(graphData, "", { collapsedIds: ["page:p1"] });
+  const cyP1 = builtCollapsed.elements.find((el) => el.group === "nodes" && el.data.id === "page:p1");
+  assert.equal(cyP1.data.label, "환급 신청 (+1)");
+  assert.ok(cyP1.classes.includes("node-collapsed"));
+
+  // 1-hop focus on route:r1 surfaces page:p1, param peer route:r2, and finding:f1 even if collapsed
+  const focused = filterGraphByCollapseAndFocus(graphData, {
+    collapsedIds: ["page:p1"],
+    focusNodeId: "route:r1",
+  });
+  assert.equal(focused.focused, true);
+  const fIds = new Set(focused.nodes.map((n) => n.id));
+  assert.deepEqual([...fIds].sort(), ["finding:f1", "page:p1", "route:r1", "route:r2"]);
+  assert.equal(fIds.has("origin:www"), false);
+  assert.equal(fIds.has("page:p2"), false);
+});

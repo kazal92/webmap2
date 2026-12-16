@@ -76,10 +76,13 @@ export const state = {
   graphLoading: false,
   graphSelectedNode: null,
   graphOptions: {
-    allSites: true,
+    mode: "screen_flow", // "screen_flow" | "js_surface"
+    allSites: false,
     includeString: false,
     includeVendor: false,
     highRiskOnly: false,
+    includeParamLinks: true,
+    includeFindings: true,
     layout: "breadthfirst",
     search: "",
   },

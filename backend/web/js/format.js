@@ -443,9 +443,140 @@ export function filterAuditFindings(findings, opts = {}) {
     .sort((a, b) => severityRank(a.severity) - severityRank(b.severity));
 }
 
-export function buildCytoscapeElements(graphData, searchQuery = "") {
+export function filterGraphByCollapseAndFocus(
+  graphData,
+  { collapsedIds = [], focusNodeId = "" } = {}
+) {
   const nodesRaw = Array.isArray(graphData?.nodes) ? graphData.nodes : [];
   const edgesRaw = Array.isArray(graphData?.edges) ? graphData.edges : [];
+  const nodeById = new Map(nodesRaw.map((n) => [n.id, n]));
+
+  const focusId = String(focusNodeId || "").trim();
+  if (focusId && nodeById.has(focusId)) {
+    const keepIds = new Set([focusId]);
+    for (const e of edgesRaw) {
+      if (e.source === focusId) keepIds.add(e.target);
+      else if (e.target === focusId) keepIds.add(e.source);
+    }
+    const visNodes = nodesRaw
+      .filter((n) => keepIds.has(n.id))
+      .map((n) => ({ ...n, collapsed: false, hidden_child_count: 0 }));
+    const visEdges = edgesRaw.filter((e) => keepIds.has(e.source) && keepIds.has(e.target));
+    return {
+      nodes: visNodes,
+      edges: visEdges,
+      focused: true,
+      hiddenCount: Math.max(0, nodesRaw.length - visNodes.length),
+    };
+  }
+
+  const collapsedSet = new Set(collapsedIds || []);
+  const pageOwnersByRoute = new Map();
+  const scriptOwnersByRoute = new Map();
+  const originOwnersByPage = new Map();
+  const originOwnersByScript = new Map();
+  const originOwnersByRoute = new Map();
+  const findingAnchor = new Map();
+  const childIdsByContainer = new Map();
+
+  const addOwner = (map, childId, parentId) => {
+    if (!map.has(childId)) map.set(childId, new Set());
+    map.get(childId).add(parentId);
+    if (!childIdsByContainer.has(parentId)) childIdsByContainer.set(parentId, new Set());
+    childIdsByContainer.get(parentId).add(childId);
+  };
+
+  for (const e of edgesRaw) {
+    const k = e.edge_kind || "";
+    if (k === "triggers") {
+      addOwner(pageOwnersByRoute, e.target, e.source);
+    } else if (k === "call" || k === "template" || k === "form" || k === "string") {
+      addOwner(scriptOwnersByRoute, e.target, e.source);
+    } else if (k === "has_page") {
+      addOwner(originOwnersByPage, e.target, e.source);
+    } else if (k === "serves") {
+      addOwner(originOwnersByScript, e.target, e.source);
+    } else if (k === "http" || k === "owns") {
+      addOwner(originOwnersByRoute, e.target, e.source);
+    } else if (k === "finding") {
+      findingAnchor.set(e.target, e.source);
+    }
+  }
+
+  const hasExpandedOwner = (ownersSet, parentVisibleSet) => {
+    if (!ownersSet || ownersSet.size === 0) return true;
+    for (const pid of ownersSet) {
+      if (parentVisibleSet.has(pid) && !collapsedSet.has(pid)) return true;
+    }
+    return false;
+  };
+
+  const visibleIds = new Set();
+  for (const n of nodesRaw) {
+    if (n.kind === "origin") visibleIds.add(n.id);
+  }
+  for (const n of nodesRaw) {
+    if (n.kind === "page") {
+      if (hasExpandedOwner(originOwnersByPage.get(n.id), visibleIds)) {
+        visibleIds.add(n.id);
+      }
+    } else if (n.kind === "script") {
+      if (hasExpandedOwner(originOwnersByScript.get(n.id), visibleIds)) {
+        visibleIds.add(n.id);
+      }
+    }
+  }
+  for (const n of nodesRaw) {
+    if (n.kind !== "route") continue;
+    const pOwners = pageOwnersByRoute.get(n.id);
+    if (pOwners && pOwners.size > 0) {
+      if (hasExpandedOwner(pOwners, visibleIds)) visibleIds.add(n.id);
+      continue;
+    }
+    const sOwners = scriptOwnersByRoute.get(n.id);
+    if (sOwners && sOwners.size > 0) {
+      if (hasExpandedOwner(sOwners, visibleIds)) visibleIds.add(n.id);
+      continue;
+    }
+    const oOwners = originOwnersByRoute.get(n.id);
+    if (hasExpandedOwner(oOwners, visibleIds)) {
+      visibleIds.add(n.id);
+    }
+  }
+  for (const n of nodesRaw) {
+    if (n.kind !== "finding") continue;
+    const anchor = findingAnchor.get(n.id) || n.anchor_node_id;
+    if (!anchor || visibleIds.has(anchor)) visibleIds.add(n.id);
+  }
+
+  const visNodes = [];
+  for (const n of nodesRaw) {
+    if (!visibleIds.has(n.id)) continue;
+    const children = childIdsByContainer.get(n.id);
+    let hiddenChildCount = 0;
+    if (children) {
+      for (const cid of children) {
+        if (!visibleIds.has(cid)) hiddenChildCount += 1;
+      }
+    }
+    visNodes.push({
+      ...n,
+      collapsed: collapsedSet.has(n.id),
+      hidden_child_count: hiddenChildCount,
+    });
+  }
+  const visEdges = edgesRaw.filter((e) => visibleIds.has(e.source) && visibleIds.has(e.target));
+  return {
+    nodes: visNodes,
+    edges: visEdges,
+    focused: false,
+    hiddenCount: Math.max(0, nodesRaw.length - visNodes.length),
+  };
+}
+
+export function buildCytoscapeElements(graphData, searchQuery = "", viewOpts = {}) {
+  const { nodes: nodesRaw, edges: edgesRaw, focused, hiddenCount } =
+    filterGraphByCollapseAndFocus(graphData, viewOpts);
   const q = String(searchQuery || "").trim().toLowerCase();
 
   const elements = [];
@@ -462,13 +593,28 @@ export function buildCytoscapeElements(graphData, searchQuery = "") {
     if (n.kind === "script" && n.is_vendor) {
       classes.push("node-vendor");
     }
+    if (n.kind === "finding" && n.severity) {
+      classes.push(`sev-${n.severity}`);
+    }
+    if (n.collapsed && n.hidden_child_count > 0) {
+      classes.push("node-collapsed");
+    }
+
+    const rawLabel = String(n.label || "");
+    const displayLabel =
+      n.collapsed && n.hidden_child_count > 0
+        ? `${rawLabel} (+${n.hidden_child_count})`
+        : rawLabel;
 
     if (q) {
       const hay = [
-        n.label || "",
+        rawLabel,
         n.path_template || "",
+        n.page_path || "",
         n.origin || "",
         n.url || "",
+        n.category || "",
+        n.severity || "",
         ...(Array.isArray(n.auto_tags) ? n.auto_tags : []),
         ...(Array.isArray(n.manual_tags) ? n.manual_tags : []),
       ]
@@ -484,7 +630,7 @@ export function buildCytoscapeElements(graphData, searchQuery = "") {
 
     elements.push({
       group: "nodes",
-      data: { ...n },
+      data: { ...n, raw_label: rawLabel, label: displayLabel },
       classes: classes.join(" "),
     });
   }
@@ -502,7 +648,7 @@ export function buildCytoscapeElements(graphData, searchQuery = "") {
     });
   }
 
-  return { elements, matchCount: matchedIds.size };
+  return { elements, matchCount: matchedIds.size, focused, hiddenCount };
 }
 
 export function isSafeHttpUrl(rawUrl) {

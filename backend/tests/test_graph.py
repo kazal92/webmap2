@@ -130,3 +130,111 @@ def test_attack_surface_graph_max_nodes_cap_and_missing_site(client: TestClient)
     assert capped["stats"]["route_count"] == 20
     assert capped["stats"]["truncated"] is True
     assert capped["stats"]["total_routes_before_cap"] >= 25
+
+
+def test_screen_flow_graph_with_param_chains_and_finding_anchors(client: TestClient) -> None:
+    sess = create_session(client, scope_origin="https://www.shop.co.kr", include_subdomains=True)
+
+    # 1. Screen /ko/apply invokes POST /v1/apply with high-signal `fileId` and generic `page`
+    r_apply = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://api.shop.co.kr/v1/apply?page=1",
+            "method": "POST",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "XHR",
+            "request_headers": {"Content-Type": "application/json"},
+            "request_body": '{"fileId": 9901}',
+            "response_body": '{"token": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc"}',
+            "response_headers": {"Access-Control-Allow-Origin": "*"},
+            "page_context": {
+                "page_url": "https://www.shop.co.kr/ko/apply",
+                "menu_name": "여행객 > 환급 신청",
+                "trigger_label": "신청하기",
+                "trigger_kind": "submit",
+            },
+        },
+    )
+    assert r_apply.status_code == 200
+    api_site_id = r_apply.json()["site_id"]
+    apply_rec_id = r_apply.json()["record_id"]
+
+    # 2. Screen /ko/notice triggers /v1/file/info sharing `fileId` (and CORS/JWT or explicit audit finding)
+    r_file = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://api.shop.co.kr/v1/file/info?fileId=9901&page=2",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "Fetch",
+            "response_body": '{"name": "doc.pdf"}',
+            "page_context": {
+                "page_url": "https://www.shop.co.kr/ko/notice",
+                "menu_name": "안내 > 공지사항",
+                "trigger_label": "첨부 보기",
+                "trigger_kind": "click",
+            },
+        },
+    )
+    assert r_file.status_code == 200
+    assert client.post(f"/api/v1/chrome/sessions/{sess['id']}/stop", headers=UI_SYNC_HEADERS).status_code == 200
+
+    # Insert an explicit high-severity audit finding anchored to apply_rec_id (and test grouping)
+    from backend.app.store.audit_store import upsert_finding
+    from backend.app.store.sqlite_base import db_session
+
+    db_path = client.app.state.project_store.db_path("default")
+    with db_session(db_path) as conn:
+        for idx in range(2):
+            upsert_finding(
+                conn,
+                site_id=api_site_id,
+                category="http",
+                rule_id="http_cors_wildcard",
+                severity="high",
+                title="와일드카드 CORS 허용",
+                target_kind="record",
+                target_id=apply_rec_id,
+                target_url="https://api.shop.co.kr/v1/apply",
+                fingerprint_hint=f"hint-{idx}",
+            )
+
+    graph = client.get(
+        f"/api/v1/chrome/sites/{api_site_id}/graph?project_id=default&mode=screen_flow&all_sites=false&include_param_links=true&include_findings=true"
+    ).json()
+
+    stats = graph["stats"]
+    assert stats["mode"] == "screen_flow"
+    assert stats["page_count"] == 2
+    assert stats["route_count"] == 2
+    assert stats["param_link_edges"] >= 1
+    assert stats["finding_count"] == 1  # grouped (anchor, category, rule_id)
+
+    page_labels = {n["label"] for n in graph["nodes"] if n["kind"] == "page"}
+    assert page_labels == {"여행객 > 환급 신청", "안내 > 공지사항"}
+
+    trig_edges = [e for e in graph["edges"] if e["edge_kind"] == "triggers"]
+    assert any(e["label"] == "신청하기" and e["cross_origin"] is True for e in trig_edges)
+    assert any(e["label"] == "첨부 보기" and e["cross_origin"] is True for e in trig_edges)
+
+    param_edges = [e for e in graph["edges"] if e["edge_kind"] == "param_link"]
+    assert len(param_edges) == 1
+    assert "fileId" in param_edges[0]["params"]
+    assert "page" not in param_edges[0]["params"]
+
+    finding_nodes = [n for n in graph["nodes"] if n["kind"] == "finding"]
+    assert len(finding_nodes) == 1
+    assert finding_nodes[0]["count"] == 2
+    assert "(2)" in finding_nodes[0]["label"]
+    assert any(e["edge_kind"] == "finding" and e["target"] == finding_nodes[0]["id"] for e in graph["edges"])
+
+    # Disable param links and findings toggles cleanly
+    graph_min = client.get(
+        f"/api/v1/chrome/sites/{api_site_id}/graph?project_id=default&mode=screen_flow&all_sites=false&include_param_links=false&include_findings=false"
+    ).json()
+    assert graph_min["stats"]["param_link_edges"] == 0
+    assert graph_min["stats"]["finding_count"] == 0

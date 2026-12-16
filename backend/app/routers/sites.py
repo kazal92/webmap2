@@ -339,10 +339,13 @@ def get_site_graph(
     request: Request,
     site_id: str,
     project_id: str = Query("default"),
+    mode: str = Query("js_surface", pattern="^(js_surface|screen_flow)$"),
     all_sites: bool = Query(True),
     include_string: bool = Query(False),
     include_vendor: bool = Query(False),
     high_risk_only: bool = Query(False),
+    include_param_links: bool = Query(True),
+    include_findings: bool = Query(True),
     max_nodes: int = Query(250, ge=20, le=400),
 ) -> dict:
     db_path = _resolve_db_path(request, project_id)
@@ -351,10 +354,13 @@ def get_site_graph(
             graph = build_attack_surface_graph(
                 conn,
                 site_id=site_id,
+                mode=mode,
                 all_sites=all_sites,
                 include_string=include_string,
                 include_vendor=include_vendor,
                 high_risk_only=high_risk_only,
+                include_param_links=include_param_links,
+                include_findings=include_findings,
                 max_nodes=max_nodes,
             )
         except FileNotFoundError as exc:
