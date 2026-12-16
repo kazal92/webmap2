@@ -6,6 +6,7 @@ import sqlite3
 
 from fastapi.testclient import TestClient
 
+from backend.app.launcher_config import load_config
 from backend.app.main import create_app
 from backend.app.settings import in_capture_scope, site_domain, valid_host_header
 from backend.app.store.sqlite_base import open_db
@@ -48,8 +49,21 @@ def test_cctld_scope_and_host_validation() -> None:
     assert valid_host_header("127.0.0.1:8765")
     assert valid_host_header("localhost:8765")
     assert valid_host_header("[::1]:8765")
+    assert valid_host_header("127.0.0.1:9000")
+    assert valid_host_header("localhost:9000")
+    assert valid_host_header("[::1]:9000")
     assert not valid_host_header("evil.com")
     assert not valid_host_header("127.0.0.1.evil.com:8765")
+
+
+def test_load_config_defaults_to_port_9000(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("WEBMAP_PORT", raising=False)
+    monkeypatch.delenv("WEBMAP_HOST", raising=False)
+    monkeypatch.delenv("WEBMAP_CONFIG", raising=False)
+    cfg = load_config(tmp_path / "missing.toml")
+    assert cfg.server.host == "127.0.0.1"
+    assert cfg.server.port == 9000
+    assert cfg.analysis.max_js_url_strings == 2000
 
 
 def test_security_middlewares_and_499_disconnect(client: TestClient) -> None:
@@ -520,3 +534,563 @@ def test_routes_include_menu_name_and_records_include_analysis_progress(client: 
     assert js_rec["script_location_count"] >= 2
     assert api_rec["analysis_status"] == ""
     assert api_rec["analysis_progress"] is None
+
+
+def test_site_hide_restore_delete_and_reanalyze_persistence(client: TestClient) -> None:
+    # Real HTTP site + static-only discovered subdomain inside JS bundle
+    sess = create_session(client, scope_origin="https://app.example.co.kr", include_subdomains=True)
+    r_js = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.co.kr/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "resource_type": "Script",
+            "response_body": 'const devUrl = "https://dev-api.example.co.kr/"; fetch("https://app.example.co.kr/api/ping");',
+        },
+    )
+    assert r_js.status_code == 200
+    assert client.post(f"/api/v1/chrome/sessions/{sess['id']}/stop", headers=UI_SYNC_HEADERS).status_code == 200
+
+    res = client.get("/api/v1/chrome/sites?project_id=default").json()
+    assert res["hidden_site_count"] == 0
+    by_origin = {s["origin"]: s for s in res["sites"]}
+    assert "https://app.example.co.kr" in by_origin
+    assert "https://dev-api.example.co.kr" in by_origin
+    assert by_origin["https://app.example.co.kr"]["has_traffic"] is True
+    assert by_origin["https://dev-api.example.co.kr"]["has_traffic"] is False
+
+    dev_id = by_origin["https://dev-api.example.co.kr"]["id"]
+
+    # Hide static-only site: disappears from default list, increments hidden_site_count
+    hide_resp = client.patch(
+        f"/api/v1/chrome/sites/{dev_id}/hidden?project_id=default",
+        json={"hidden": True},
+        headers=UI_REVIEW_HEADERS,
+    )
+    assert hide_resp.status_code == 200
+    assert hide_resp.json()["hidden"] is True
+
+    after_hide = client.get("/api/v1/chrome/sites?project_id=default").json()
+    assert after_hide["hidden_site_count"] == 1
+    assert all(s["id"] != dev_id for s in after_hide["sites"])
+
+    with_hidden = client.get("/api/v1/chrome/sites?project_id=default&include_hidden=true").json()
+    hidden_dev = next(s for s in with_hidden["sites"] if s["id"] == dev_id)
+    assert hidden_dev["hidden"] is True
+
+    # Reanalyzing app site must NOT clear chrome_sites.hidden
+    app_id = by_origin["https://app.example.co.kr"]["id"]
+    re_resp = client.post(
+        f"/api/v1/chrome/sites/{app_id}/reanalyze?project_id=default",
+        headers=UI_SYNC_HEADERS,
+    )
+    assert re_resp.status_code == 200
+    after_re = client.get("/api/v1/chrome/sites?project_id=default").json()
+    assert after_re["hidden_site_count"] == 1
+    assert all(s["id"] != dev_id for s in after_re["sites"])
+
+    # Restore hidden site
+    restore_resp = client.patch(
+        f"/api/v1/chrome/sites/{dev_id}/hidden?project_id=default",
+        json={"hidden": False},
+        headers=UI_REVIEW_HEADERS,
+    )
+    assert restore_resp.status_code == 200
+    after_restore = client.get("/api/v1/chrome/sites?project_id=default").json()
+    assert after_restore["hidden_site_count"] == 0
+    assert any(s["id"] == dev_id and s["hidden"] is False for s in after_restore["sites"])
+
+    # Permanently delete static-only site; repeat delete returns 404
+    del_resp = client.delete(
+        f"/api/v1/chrome/sites/{dev_id}?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+    )
+    assert del_resp.status_code == 200
+    assert del_resp.json()["deleted"] == dev_id
+    after_del = client.get("/api/v1/chrome/sites?project_id=default&include_hidden=true").json()
+    assert all(s["id"] != dev_id for s in after_del["sites"])
+    assert (
+        client.delete(
+            f"/api/v1/chrome/sites/{dev_id}?project_id=default",
+            headers=UI_REVIEW_HEADERS,
+        ).status_code
+        == 404
+    )
+
+
+def test_route_detail_includes_scoped_site_auth_headers(client: TestClient) -> None:
+    sess = create_session(client, scope_origin="https://app.example.co.kr")
+
+    # Record on site A (app.example.co.kr) with wire_request_headers + JS uninvoked route
+    r1 = post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 1,
+            "url": "https://app.example.co.kr/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "wire_request_headers": {
+                "Cookie": "sid=app-cookie-1",
+                "Authorization": "Bearer app-jwt-1",
+                "X-CSRF-Token": "csrf-app-1",
+            },
+            "response_body": 'fetch("/api/admin/audit-export", { method: "POST", body: JSON.stringify({ format: "csv" }) });',
+        },
+    )
+    assert r1.status_code == 200
+    site_app_id = r1.json()["site_id"]
+
+    # Newer record on a different origin (api.example.co.kr) must NOT leak into site A
+    r2 = post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 2,
+            "url": "https://api.example.co.kr/v1/health",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "wire_request_headers": {
+                "Cookie": "sid=other-origin-cookie",
+                "X-API-Key": "secret-other-origin",
+            },
+            "response_body": '{"ok":true}',
+        },
+    )
+    assert r2.status_code == 200
+
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    routes = client.get(f"/api/v1/chrome/sites/{site_app_id}/routes?project_id=default").json()["routes"]
+    uninvoked = next(r for r in routes if r["path_template"] == "/api/admin/audit-export")
+
+    detail = client.get(
+        f"/api/v1/chrome/sites/{site_app_id}/routes/{uninvoked['id']}?project_id=default"
+    )
+    assert detail.status_code == 200
+    payload = detail.json()
+    auth_hdrs = payload["site_auth_headers"]
+    assert auth_hdrs["Cookie"] == "sid=app-cookie-1"
+    assert auth_hdrs["Authorization"] == "Bearer app-jwt-1"
+    assert auth_hdrs["X-CSRF-Token"] == "csrf-app-1"
+    assert "X-API-Key" not in auth_hdrs
+
+
+def test_script_context_multiline_and_minified(client: TestClient) -> None:
+    sess = create_session(client, scope_origin="https://ctx.example.co.kr")
+    multi_lines = "\n".join(f"const line_{i} = {i};" for i in range(1, 50))
+    multi_lines = multi_lines.replace("const line_25 = 25;", 'const line_25 = fetch("/api/ctx/target");')
+    r1 = post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 1,
+            "url": "https://ctx.example.co.kr/assets/multi.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": multi_lines,
+        },
+    )
+    assert r1.status_code == 200
+    site_id = r1.json()["site_id"]
+
+    # Large single-line minified JS
+    mini_prefix = "var a=1;" * 350
+    mini_target = 'fetch("/api/ctx/minified",{method:"POST"});'
+    mini_suffix = "var b=2;" * 200
+    mini_js = mini_prefix + mini_target + mini_suffix
+    target_off = len(mini_prefix)
+    r2 = post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 2,
+            "url": "https://ctx.example.co.kr/assets/bundle.min.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": mini_js,
+        },
+    )
+    assert r2.status_code == 200
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    scripts = client.get(f"/api/v1/chrome/sites/{site_id}/scripts?project_id=default").json()["scripts"]
+    multi_sc = next(s for s in scripts if s["url"].endswith("/multi.js"))
+    mini_sc = next(s for s in scripts if s["url"].endswith("/bundle.min.js"))
+
+    ctx_multi = client.get(
+        f"/api/v1/chrome/scripts/{multi_sc['id']}/context?project_id=default&line=25&radius=15"
+    )
+    assert ctx_multi.status_code == 200
+    cm = ctx_multi.json()
+    assert cm["is_minified"] is False
+    assert cm["start_line"] == 10
+    assert cm["end_line"] == 40
+    assert any(l["line"] == 25 and l["is_target"] is True and "/api/ctx/target" in l["text"] for l in cm["lines"])
+
+    ctx_mini = client.get(
+        f"/api/v1/chrome/scripts/{mini_sc['id']}/context?project_id=default&line=1&start_offset={target_off}&end_offset={target_off + len(mini_target)}&radius=15"
+    )
+    assert ctx_mini.status_code == 200
+    cn = ctx_mini.json()
+    assert cn["is_minified"] is True
+    assert "/api/ctx/minified" in cn["snippet_window"]
+
+
+def test_session_role_diff_comparison(client: TestClient) -> None:
+    sess_admin = create_session(client, scope_origin="https://role.example.co.kr")
+    sess_user = create_session(client, scope_origin="https://role.example.co.kr")
+
+    # Admin session sees /api/admin/users (200), /api/profile (200), and /api/settings (200)
+    r_adm_1 = post_capture_record(
+        client,
+        sess_admin,
+        {
+            "seq": 1,
+            "url": "https://role.example.co.kr/api/admin/users",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "wire_request_headers": {"Authorization": "Bearer admin-tok"},
+            "response_body": '[{"id":1,"role":"admin"}]',
+        },
+    )
+    site_id = r_adm_1.json()["site_id"]
+    post_capture_record(
+        client,
+        sess_admin,
+        {
+            "seq": 2,
+            "url": "https://role.example.co.kr/api/settings",
+            "method": "POST",
+            "status": 200,
+            "mime_type": "application/json",
+            "wire_request_headers": {"Authorization": "Bearer admin-tok"},
+            "response_body": '{"saved":true}',
+        },
+    )
+    post_capture_record(
+        client,
+        sess_admin,
+        {
+            "seq": 3,
+            "url": "https://role.example.co.kr/api/public",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "wire_request_headers": {"Authorization": "Bearer admin-tok"},
+            "response_body": '{"ok":1}',
+        },
+    )
+
+    # Normal user session gets 403 on /api/settings, never hits /api/admin/users, and hits /api/public (200) + /api/help (200)
+    post_capture_record(
+        client,
+        sess_user,
+        {
+            "seq": 1,
+            "url": "https://role.example.co.kr/api/settings",
+            "method": "POST",
+            "status": 403,
+            "mime_type": "application/json",
+            "wire_request_headers": {"Cookie": "sid=user-sid"},
+            "response_body": '{"error":"forbidden"}',
+        },
+    )
+    post_capture_record(
+        client,
+        sess_user,
+        {
+            "seq": 2,
+            "url": "https://role.example.co.kr/api/public",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "wire_request_headers": {"Cookie": "sid=user-sid"},
+            "response_body": '{"ok":1}',
+        },
+    )
+    post_capture_record(
+        client,
+        sess_user,
+        {
+            "seq": 3,
+            "url": "https://role.example.co.kr/api/help",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "wire_request_headers": {"Cookie": "sid=user-sid"},
+            "response_body": '{"faq":[]}',
+        },
+    )
+
+    client.post(f"/api/v1/chrome/sessions/{sess_admin['id']}/flush", headers=UI_SYNC_HEADERS)
+    client.post(f"/api/v1/chrome/sessions/{sess_user['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sess_resp = client.get(f"/api/v1/chrome/sites/{site_id}/sessions?project_id=default")
+    assert sess_resp.status_code == 200
+    sessions = sess_resp.json()["sessions"]
+    assert len(sessions) == 2
+    by_sid = {s["session_id"]: s for s in sessions}
+    assert by_sid[sess_admin["id"]]["auth_hint"] == "Authorization"
+    assert by_sid[sess_user["id"]]["auth_hint"] == "Cookie"
+
+    diff_resp = client.get(
+        f"/api/v1/chrome/sites/{site_id}/sessions/diff?project_id=default&session_a={sess_admin['id']}&session_b={sess_user['id']}"
+    )
+    assert diff_resp.status_code == 200
+    diff = diff_resp.json()
+    assert diff["summary"]["only_a"] == 1
+    assert diff["summary"]["only_b"] == 1
+    assert diff["summary"]["status_diff"] == 1
+    assert diff["summary"]["same_access"] == 1
+    assert diff["summary"]["suspect_count"] >= 2
+
+    by_path = {it["path_template"]: it for it in diff["items"]}
+    assert by_path["/api/admin/users"]["diff_kind"] == "only_a"
+    assert by_path["/api/admin/users"]["suspect"] is True
+    assert by_path["/api/settings"]["diff_kind"] == "status_diff"
+    assert by_path["/api/settings"]["suspect"] is True
+    assert by_path["/api/settings"]["session_a_status"] == 200
+    assert by_path["/api/settings"]["session_b_status"] == 403
+    assert by_path["/api/help"]["diff_kind"] == "only_b"
+    assert by_path["/api/public"]["diff_kind"] == "same_access"
+
+
+def test_lan_bind_host_and_client_allowance(isolated_projects_dir) -> None:
+    from backend.app.launcher_config import AnalysisConfig, AppConfig, ServerConfig, StorageConfig
+    from backend.app.settings import is_allowed_client
+
+    # Default loopback bind blocks private LAN hosts and LAN clients
+    assert valid_host_header("192.168.0.50:9000", bind_host="127.0.0.1") is False
+    assert is_allowed_client("192.168.0.51", bind_host="127.0.0.1") is False
+
+    # Specific LAN bind allows matching LAN IP & LAN clients, rejects other hosts/external domains
+    assert valid_host_header("192.168.0.50:9000", bind_host="192.168.0.50") is True
+    assert valid_host_header("192.168.0.99:9000", bind_host="192.168.0.50") is False
+    assert valid_host_header("evil.example:9000", bind_host="192.168.0.50") is False
+    assert is_allowed_client("192.168.0.51", bind_host="192.168.0.50") is True
+    assert is_allowed_client("8.8.8.8", bind_host="192.168.0.50") is False
+
+    # Wildcard bind 0.0.0.0 allows RFC1918/link-local LAN hosts, rejects public IPs & external domains
+    assert valid_host_header("192.168.1.25:9000", bind_host="0.0.0.0") is True
+    assert valid_host_header("10.0.0.12:9000", bind_host="0.0.0.0") is True
+    assert valid_host_header("8.8.8.8:9000", bind_host="0.0.0.0") is False
+    assert valid_host_header("evil.example:9000", bind_host="0.0.0.0") is False
+    assert is_allowed_client("192.168.1.30", bind_host="0.0.0.0") is True
+    assert is_allowed_client("8.8.8.8", bind_host="0.0.0.0") is False
+
+    lan_app = create_app(
+        AppConfig(
+            server=ServerConfig(host="192.168.0.50", port=9000),
+            storage=StorageConfig(projects_dir=isolated_projects_dir),
+            analysis=AnalysisConfig(node_bin="node", timeout_sec=20),
+            allow_test_host=False,
+        )
+    )
+    with TestClient(lan_app) as lan_client:
+        ok = lan_client.get("/api/v1/health", headers={"Host": "192.168.0.50:9000"})
+        assert ok.status_code == 200
+
+        ok_write = lan_client.post(
+            "/api/v1/projects",
+            headers={
+                "Host": "192.168.0.50:9000",
+                "Origin": "http://192.168.0.50:9000",
+                "x-webmap-action": "sync",
+            },
+            json={"id": "lan-proj", "name": "LAN Project"},
+        )
+        assert ok_write.status_code == 200
+
+        blocked = lan_client.get("/api/v1/health", headers={"Host": "evil.example:9000"})
+        assert blocked.status_code == 403
+
+    loopback_app = create_app(
+        AppConfig(
+            server=ServerConfig(host="127.0.0.1", port=9000),
+            storage=StorageConfig(projects_dir=isolated_projects_dir),
+            analysis=AnalysisConfig(node_bin="node", timeout_sec=20),
+            allow_test_host=False,
+        )
+    )
+    with TestClient(loopback_app) as lb_client:
+        assert lb_client.get("/api/v1/health", headers={"Host": "192.168.0.50:9000"}).status_code == 403
+
+
+def test_visited_spa_pages_sync_to_routes_and_migrate_v7(client: TestClient, isolated_projects_dir) -> None:
+    from backend.app.store.sqlite_base import db_session
+
+    sess = create_session(client, scope_origin="https://app.example.co.kr", include_subdomains=True)
+
+    # 1. History API SPA navigation via page-meta + cross-origin API triggered from that screen
+    meta_resp = client.post(
+        f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+        headers={"X-WebMap-Browser-Token": sess["browser_token"]},
+        json={
+            "page_url": "https://app.example.co.kr/ko/company/notice",
+            "page_title": "App",
+            "menu_name": "Company > 공지사항",
+            "heading": "공지사항",
+            "breadcrumb": ["Company", "공지사항"],
+            "is_navigation": True,
+        },
+    )
+    assert meta_resp.status_code == 200
+    front_site_id = meta_resp.json()["site_id"]
+
+    api_resp = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://api.example.co.kr/v1/notices",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "XHR",
+            "response_body": "[]",
+            "page_context": {
+                "page_url": "https://app.example.co.kr/ko/company/notice",
+                "menu_name": "Company > 공지사항",
+                "trigger_label": "공지 목록",
+                "trigger_kind": "load",
+            },
+        },
+    )
+    assert api_resp.status_code == 200
+
+    # 2. HashRouter SPA screen (#/admin/users) should get has_page=True + ADMIN, not GQL
+    hash_meta = client.post(
+        f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+        headers={"X-WebMap-Browser-Token": sess["browser_token"]},
+        json={
+            "page_url": "https://app.example.co.kr/#/admin/users",
+            "menu_name": "Admin > Users",
+            "is_navigation": True,
+        },
+    )
+    assert hash_meta.status_code == 200
+
+    # 3. Legacy SSR document visit should keep a single row with both has_http=True and has_page=True
+    ssr_resp = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.co.kr/board/list.do",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "resource_type": "Document",
+            "response_body": "<html><body><h1>Board</h1></body></html>",
+            "page_context": {
+                "page_url": "https://app.example.co.kr/board/list.do",
+                "menu_name": "게시판",
+            },
+        },
+    )
+    assert ssr_resp.status_code == 200
+    assert client.post(f"/api/v1/chrome/sessions/{sess['id']}/stop", headers=UI_SYNC_HEADERS).status_code == 200
+
+    all_routes = client.get(
+        f"/api/v1/chrome/sites/{front_site_id}/routes?project_id=default&hide_vendor=true"
+    ).json()["routes"]
+    by_path = {r["path_template"]: r for r in all_routes}
+
+    notice_route = by_path["/ko/company/notice"]
+    assert notice_route["has_page"] is True
+    assert notice_route["has_http"] is False
+    assert "UNINVOKED" not in notice_route["auto_tags"]
+    assert notice_route["menu_name"] == "Company > 공지사항"
+
+    hash_route = by_path["/#/admin/users"]
+    assert hash_route["has_page"] is True
+    assert hash_route["has_http"] is False
+    assert "ADMIN" in hash_route["auto_tags"]
+
+    ssr_routes = [r for r in all_routes if r["path_template"] == "/board/list.do"]
+    assert len(ssr_routes) == 1
+    assert ssr_routes[0]["has_http"] is True
+    assert ssr_routes[0]["has_page"] is True
+
+    spa_only = client.get(
+        f"/api/v1/chrome/sites/{front_site_id}/routes?project_id=default&source=spa_only"
+    ).json()["routes"]
+    spa_paths = {r["path_template"] for r in spa_only}
+    assert "/ko/company/notice" in spa_paths
+    assert "/#/admin/users" in spa_paths
+    assert "/board/list.do" not in spa_paths
+
+    gql_only = client.get(
+        f"/api/v1/chrome/sites/{front_site_id}/routes?project_id=default&source=gql_only"
+    ).json()["routes"]
+    assert all(r["path_template"] != "/#/admin/users" for r in gql_only)
+
+    detail = client.get(
+        f"/api/v1/chrome/sites/{front_site_id}/routes/{notice_route['id']}?project_id=default"
+    ).json()
+    assert detail["spa_page"] is not None
+    assert detail["spa_page"]["display_name"] == "Company > 공지사항"
+    assert any(api["path_template"] == "/v1/notices" for api in detail["spa_page"]["routes"])
+
+    # 4. Schema v7 -> v8 backfill migration on an older DB missing has_page
+    old_db = isolated_projects_dir / "legacy_v7.sqlite3"
+    raw_conn = sqlite3.connect(str(old_db))
+    raw_conn.executescript(
+        """
+        CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO project_meta(key, value) VALUES ('schema_version', '7');
+        CREATE TABLE chrome_sites (
+            id TEXT PRIMARY KEY, origin TEXT UNIQUE NOT NULL, site_domain TEXT NOT NULL,
+            hidden INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE chrome_routes (
+            id TEXT PRIMARY KEY, site_id TEXT NOT NULL, path_template TEXT NOT NULL, method TEXT NOT NULL,
+            has_http INTEGER NOT NULL DEFAULT 0, has_call INTEGER NOT NULL DEFAULT 0,
+            has_template INTEGER NOT NULL DEFAULT 0, has_form INTEGER NOT NULL DEFAULT 0,
+            has_string INTEGER NOT NULL DEFAULT 0, last_status INTEGER, hit_count INTEGER NOT NULL DEFAULT 0,
+            params_json TEXT NOT NULL DEFAULT '{}', tags_json TEXT NOT NULL DEFAULT '[]',
+            manual_tags_json TEXT NOT NULL DEFAULT '[]', hidden INTEGER NOT NULL DEFAULT 0,
+            first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+            UNIQUE(site_id, path_template, method)
+        );
+        CREATE TABLE chrome_records (
+            id TEXT PRIMARY KEY, site_id TEXT NOT NULL, session_id TEXT, seq INTEGER NOT NULL DEFAULT 0,
+            method TEXT NOT NULL, url TEXT NOT NULL, path TEXT NOT NULL, path_template TEXT NOT NULL,
+            query_string TEXT NOT NULL DEFAULT '', status INTEGER, mime_type TEXT NOT NULL DEFAULT '',
+            resource_type TEXT NOT NULL DEFAULT '', request_headers_json TEXT NOT NULL DEFAULT '{}',
+            wire_request_headers_json TEXT NOT NULL DEFAULT '{}', request_body TEXT NOT NULL DEFAULT '',
+            response_headers_json TEXT NOT NULL DEFAULT '{}', response_body TEXT NOT NULL DEFAULT '',
+            body_truncated INTEGER NOT NULL DEFAULT 0, redirect_chain_json TEXT NOT NULL DEFAULT '[]',
+            initiator_url TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL,
+            duration_ms REAL NOT NULL DEFAULT 0, dedupe_key TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE chrome_pages (
+            id TEXT PRIMARY KEY, site_id TEXT NOT NULL, page_path TEXT NOT NULL, sample_url TEXT NOT NULL,
+            menu_name TEXT NOT NULL DEFAULT '', custom_menu_name TEXT NOT NULL DEFAULT '',
+            page_title TEXT NOT NULL DEFAULT '', heading TEXT NOT NULL DEFAULT '',
+            breadcrumb_json TEXT NOT NULL DEFAULT '[]', visit_count INTEGER NOT NULL DEFAULT 1,
+            first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, UNIQUE(site_id, page_path)
+        );
+        INSERT INTO chrome_sites VALUES ('s1', 'https://spa.test', 'spa.test', 0, 't1', 't1');
+        INSERT INTO chrome_pages VALUES ('p1', 's1', '/ko/company/notice', 'https://spa.test/ko/company/notice', 'Notice', '', '', '', '[]', 2, 't1', 't1');
+        INSERT INTO chrome_pages VALUES ('p2', 's1', '/ko/traveler/refund-methods', 'https://spa.test/ko/traveler/refund-methods', 'Refund', '', '', '', '[]', 1, 't1', 't1');
+        INSERT INTO chrome_routes VALUES ('r2', 's1', '/ko/traveler/refund-methods', 'GET', 0, 0, 0, 0, 1, NULL, 0, '{}', '["UNINVOKED"]', '[]', 0, 't1', 't1');
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    with db_session(old_db) as migrated:
+        rows = migrated.execute("SELECT path_template, has_page, has_string, tags_json FROM chrome_routes WHERE site_id='s1' ORDER BY path_template").fetchall()
+        row_map = {r["path_template"]: dict(r) for r in rows}
+        assert row_map["/ko/company/notice"]["has_page"] == 1
+        assert row_map["/ko/traveler/refund-methods"]["has_page"] == 1
+        assert row_map["/ko/traveler/refund-methods"]["has_string"] == 1
+        assert "UNINVOKED" not in row_map["/ko/traveler/refund-methods"]["tags_json"]

@@ -15,7 +15,7 @@ from .launcher_config import PRISM_ROOT, WEB_ROOT, load_config
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="WebMap2 local Recon workbench")
     parser.add_argument("--host", help="Bind host (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, help="Bind port (default: 8765)")
+    parser.add_argument("--port", type=int, help="Bind port (default: 9000)")
     parser.add_argument("--config", help="Path to config TOML")
     parser.add_argument(
         "--check",

@@ -1,4 +1,5 @@
 import { apiJson } from "./api.js";
+import { copyTextToClipboard } from "./clipboard.js";
 import {
   TRIAGE_TAG_LABELS,
   buildRouteTree,
@@ -58,13 +59,15 @@ export function initTree({ onSelectRoute, onToast }) {
   const showRouteBadgesEl = document.getElementById("chkShowRouteBadges");
   const reviewStatusEl = document.getElementById("reviewStatusFilter");
   const sortSelectEl = document.getElementById("routeSortSelect");
-  const toggleFiltersBtn = document.getElementById("btnToggleRouteFilters");
-  const advFiltersBox = document.getElementById("routeAdvancedFilters");
   const btnViewTree = document.getElementById("btnViewTree");
   const btnViewList = document.getElementById("btnViewList");
   const treeQuickActions = document.getElementById("treeQuickActions");
   const btnExpandAll = document.getElementById("btnTreeExpandAll");
   const btnCollapseAll = document.getElementById("btnTreeCollapseAll");
+
+  if (sortSelectEl) {
+    sortSelectEl.value = state.filters.sortBy || "path";
+  }
 
   const expandedDirs = new Map();
   let lastSiteForTree = "";
@@ -83,19 +86,10 @@ export function initTree({ onSelectRoute, onToast }) {
         c.classList.toggle("active", (c.dataset.tag || "all") === state.filters.triageTag);
       }
     }
-    if (toggleFiltersBtn) {
-      let activeAdv = 0;
-      if (state.filters.method !== "ALL") activeAdv += 1;
-      if (["js_refs", "js_only", "gql_only"].includes(state.filters.source)) activeAdv += 1;
-      if (state.filters.triageTag !== "all") activeAdv += 1;
-      if (state.filters.reviewStatus !== "all") activeAdv += 1;
-      if (state.filters.includeHidden) activeAdv += 1;
-      if (!state.filters.hideVendor) activeAdv += 1;
-      const open = advFiltersBox && !advFiltersBox.classList.contains("hidden");
-      toggleFiltersBtn.textContent = `${activeAdv > 0 ? `필터 (${activeAdv})` : "필터"} ${open ? "▴" : "▾"}`;
-      toggleFiltersBtn.classList.toggle("active", activeAdv > 0 || Boolean(open));
+    if (sortSelectEl && sortSelectEl.value !== (state.filters.sortBy || "path")) {
+      sortSelectEl.value = state.filters.sortBy || "path";
     }
-    const isTree = state.routeViewMode !== "list";
+    const isTree = state.routeViewMode === "tree";
     if (btnViewTree) btnViewTree.classList.toggle("active", isTree);
     if (btnViewList) btnViewList.classList.toggle("active", !isTree);
     if (treeQuickActions) treeQuickActions.classList.toggle("hidden", !isTree);
@@ -107,11 +101,7 @@ export function initTree({ onSelectRoute, onToast }) {
   }
 
   function copyRouteUrl(url) {
-    if (!navigator.clipboard) {
-      onToast("클립보드 API를 사용할 수 없습니다.", true);
-      return;
-    }
-    navigator.clipboard.writeText(url).then(
+    copyTextToClipboard(url).then(
       () => onToast("URL 복사 완료"),
       () => onToast("URL 복사 실패", true)
     );
@@ -136,28 +126,92 @@ export function initTree({ onSelectRoute, onToast }) {
     top.className = "route-top";
     top.appendChild(makeBadge(r.method, `m-${r.method}`));
 
+    const routeMain = document.createElement("div");
+    routeMain.className = "route-main";
+
     const pathSpan = document.createElement("span");
     pathSpan.className = "route-path";
     pathSpan.textContent = displayPath || r.path_template;
     pathSpan.title = r.menu_name ? `${r.path_template} · ${r.menu_name}` : r.path_template;
-    top.appendChild(pathSpan);
+    routeMain.appendChild(pathSpan);
 
     if (r.menu_name) {
       const menuSpan = document.createElement("span");
       menuSpan.className = "route-menu-hint";
-      menuSpan.textContent = r.menu_name;
+      menuSpan.textContent = `(${r.menu_name})`;
       menuSpan.title = r.menu_name;
-      top.appendChild(menuSpan);
+      routeMain.appendChild(menuSpan);
+    }
+    top.appendChild(routeMain);
+
+    const inlineBadges = document.createElement("div");
+    inlineBadges.className = "route-inline-badges";
+
+    if (state.filters.showRouteBadges) {
+      if (r.param_count > 0) {
+        const pB = makeBadge(`P:${r.param_count}`, "src-STRING route-param-badge");
+        pB.title = `추출된 파라미터 ${r.param_count}개`;
+        inlineBadges.appendChild(pB);
+      }
+      const autoTags = Array.isArray(r.auto_tags) ? r.auto_tags : [];
+      // 1. Security auto tags (excluding UNINVOKED, which anchors on the far right)
+      for (const t of autoTags) {
+        if (t === "UNINVOKED") continue;
+        inlineBadges.appendChild(makeBadge(TRIAGE_TAG_LABELS[t] || t, `tag-${t}`));
+      }
+      // 2. Manual tags
+      for (const mt of r.manual_tags || []) {
+        inlineBadges.appendChild(makeBadge(`#${mt}`, "tag-manual"));
+      }
+      // 3. Review status and note
+      if (r.review_status && r.review_status !== "todo") {
+        inlineBadges.appendChild(makeBadge(r.review_status === "done" ? "완료" : "점검", "st-3xx"));
+      }
+      if (r.review_note) {
+        inlineBadges.appendChild(makeBadge("메모", "st-4xx"));
+      }
+      // 4. Source badges (right of tags/params, left of call status)
+      if (r.vendor_only) {
+        inlineBadges.appendChild(makeBadge("벤더", "src-VENDOR"));
+      }
+      if ((r.tags && r.tags.includes("GQL")) || /#[^/]/.test(r.path_template || "")) {
+        inlineBadges.appendChild(makeBadge("GQL", "src-GQL"));
+      }
+      if (r.has_call || r.has_template) {
+        const jsB = makeBadge("JS", "src-CALL");
+        jsB.title = r.has_template && !r.has_call ? "JS 동적 URL 호출" : "JS API 호출";
+        inlineBadges.appendChild(jsB);
+      }
+      if (r.has_form) {
+        inlineBadges.appendChild(makeBadge("폼", "src-FORM"));
+      }
+      if (r.has_string && !(r.has_call || r.has_template || r.has_form)) {
+        inlineBadges.appendChild(makeBadge("문자", "src-STRING"));
+      }
+      // 5. Far right: call status (HTTP status or 미호출 or HTTP or SPA)
+      if (r.last_status) {
+        inlineBadges.appendChild(makeBadge(String(r.last_status), statusClass(r.last_status)));
+      } else if (autoTags.includes("UNINVOKED")) {
+        inlineBadges.appendChild(makeBadge(TRIAGE_TAG_LABELS.UNINVOKED || "미호출", "tag-UNINVOKED"));
+      } else if (r.has_http) {
+        inlineBadges.appendChild(makeBadge("HTTP", "src-HTTP"));
+      } else if (r.has_page) {
+        const sp = makeBadge("SPA", "src-SPA");
+        sp.title = "브라우저에서 방문한 SPA 화면 경로";
+        inlineBadges.appendChild(sp);
+      }
+    } else if (r.last_status) {
+      inlineBadges.appendChild(makeBadge(String(r.last_status), statusClass(r.last_status)));
+    } else if ((r.auto_tags || []).includes("UNINVOKED")) {
+      inlineBadges.appendChild(makeBadge(TRIAGE_TAG_LABELS.UNINVOKED || "미호출", "tag-UNINVOKED"));
+    } else if (r.has_page && !r.has_http) {
+      const sp = makeBadge("SPA", "src-SPA");
+      sp.title = "브라우저에서 방문한 SPA 화면 경로";
+      inlineBadges.appendChild(sp);
     }
 
-    if (r.last_status) {
-      const stB = makeBadge(String(r.last_status), statusClass(r.last_status));
-      stB.style.flexShrink = "0";
-      top.appendChild(stB);
-    } else if ((r.auto_tags || []).includes("UNINVOKED")) {
-      const uB = makeBadge("미호출", "tag-UNINVOKED");
-      uB.style.flexShrink = "0";
-      top.appendChild(uB);
+    if (inlineBadges.childNodes.length > 0) {
+      top.appendChild(inlineBadges);
     }
 
     const fullUrl = buildRouteUrl(siteOrigin, r.path_template);
@@ -212,39 +266,6 @@ export function initTree({ onSelectRoute, onToast }) {
     top.appendChild(actionsWrap);
 
     row.appendChild(top);
-
-    if (state.filters.showRouteBadges) {
-      const meta = document.createElement("div");
-      meta.className = "route-meta";
-      if (r.last_status) meta.appendChild(makeBadge(String(r.last_status), statusClass(r.last_status)));
-      if ((r.tags && r.tags.includes("GQL")) || (r.path_template || "").includes("#")) {
-        meta.appendChild(makeBadge("GQL", "src-GQL"));
-      }
-      if (r.has_http) meta.appendChild(makeBadge("HTTP", "src-HTTP"));
-      if (r.has_call) meta.appendChild(makeBadge("CALL", "src-CALL"));
-      if (r.has_template) meta.appendChild(makeBadge("TEMPLATE", "src-TEMPLATE"));
-      if (r.has_form) meta.appendChild(makeBadge("HTML 폼", "src-FORM"));
-      if (r.has_string) meta.appendChild(makeBadge("STRING", "src-STRING"));
-      if (r.vendor_only) meta.appendChild(makeBadge("VENDOR", "src-VENDOR"));
-      if (r.param_count > 0) meta.appendChild(makeBadge(`P:${r.param_count}`, "src-STRING"));
-      const shownTags = (r.auto_tags || []).filter((t) => t !== "UNINVOKED").slice(0, 2);
-      if ((r.auto_tags || []).includes("UNINVOKED")) {
-        meta.appendChild(makeBadge(TRIAGE_TAG_LABELS.UNINVOKED || "미호출 API", "tag-UNINVOKED"));
-      }
-      for (const t of shownTags) {
-        meta.appendChild(makeBadge(TRIAGE_TAG_LABELS[t] || t, `tag-${t}`));
-      }
-      for (const mt of r.manual_tags || []) {
-        meta.appendChild(makeBadge(`#${mt}`, "tag-manual"));
-      }
-      if (r.review_status && r.review_status !== "todo") {
-        meta.appendChild(makeBadge(r.review_status === "done" ? "검토완료" : "점검중", "st-3xx"));
-      }
-      if (r.review_note) {
-        meta.appendChild(makeBadge("메모", "st-4xx"));
-      }
-      row.appendChild(meta);
-    }
 
     row.addEventListener("click", () => onSelectRoute(r.id));
     return row;
@@ -371,7 +392,7 @@ export function initTree({ onSelectRoute, onToast }) {
     const siteOrigin = currentSiteOrigin();
     const frag = document.createDocumentFragment();
 
-    if (state.routeViewMode === "list") {
+    if (state.routeViewMode !== "tree") {
       currentTreeRoot = null;
       for (const r of filtered) {
         frag.appendChild(createRouteRow(r, siteOrigin, { displayPath: r.path_template, compact: false }));
@@ -412,24 +433,17 @@ export function initTree({ onSelectRoute, onToast }) {
     render();
   });
 
-  if (toggleFiltersBtn && advFiltersBox) {
-    toggleFiltersBtn.addEventListener("click", () => {
-      advFiltersBox.classList.toggle("hidden");
-      syncFilterChipsUI();
-    });
-  }
-
-  if (btnViewTree) {
-    btnViewTree.addEventListener("click", () => {
-      if (state.routeViewMode === "tree") return;
-      state.routeViewMode = "tree";
-      render();
-    });
-  }
   if (btnViewList) {
     btnViewList.addEventListener("click", () => {
       if (state.routeViewMode === "list") return;
       state.routeViewMode = "list";
+      render();
+    });
+  }
+  if (btnViewTree) {
+    btnViewTree.addEventListener("click", () => {
+      if (state.routeViewMode === "tree") return;
+      state.routeViewMode = "tree";
       render();
     });
   }
@@ -462,13 +476,21 @@ export function initTree({ onSelectRoute, onToast }) {
     if (!btn) return;
     if (btn.dataset.quickTag) {
       const qTag = btn.dataset.quickTag;
-      state.filters.triageTag = state.filters.triageTag === qTag ? "all" : qTag;
+      const turningOn = state.filters.triageTag !== qTag;
+      state.filters.triageTag = turningOn ? qTag : "all";
+      if (turningOn && qTag === "UNINVOKED" && state.filters.source === "http_only") {
+        state.filters.source = "all";
+      }
       syncFilterChipsUI();
       render();
       return;
     }
     if (btn.dataset.source) {
-      state.filters.source = btn.dataset.source;
+      const nextSource = btn.dataset.source;
+      state.filters.source = nextSource;
+      if ((nextSource === "all" || nextSource === "http_only") && state.filters.triageTag === "UNINVOKED") {
+        state.filters.triageTag = "all";
+      }
       syncFilterChipsUI();
       render();
     }

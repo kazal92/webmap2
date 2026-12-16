@@ -17,14 +17,17 @@
     <div class="control-group">
       <label class="field-label" for="projectSelect">프로젝트</label>
       <select id="projectSelect" class="select"></select>
-      <button id="btnNewProject" class="btn btn-ghost" title="새 프로젝트 생성">+ 새 프로젝트</button>
-      <button id="btnEditProject" class="btn btn-ghost" title="현재 프로젝트 ID 및 이름 수정">수정</button>
-      <button id="btnDeleteProject" class="btn btn-ghost btn-danger-ghost" title="현재 프로젝트 삭제">삭제</button>
+      <button id="btnNewProject" class="btn btn-ghost btn-icon" title="새 프로젝트 생성" aria-label="새 프로젝트 생성">+</button>
+      <button id="btnEditProject" class="btn btn-ghost btn-icon" title="현재 프로젝트 ID 및 이름 수정" aria-label="현재 프로젝트 수정">✎</button>
+      <button id="btnDeleteProject" class="btn btn-ghost btn-icon btn-danger-ghost" title="현재 프로젝트 삭제" aria-label="현재 프로젝트 삭제">✕</button>
     </div>
 
     <div class="control-group">
       <label class="field-label" for="siteSelect">대상 Origin</label>
       <select id="siteSelect" class="select select-wide"></select>
+      <button id="btnToggleSiteHidden" type="button" class="btn btn-ghost btn-sm" title="현재 Origin 숨김/복원 (재분석 후에도 유지)">숨김</button>
+      <button id="btnDeleteSite" type="button" class="btn btn-ghost btn-icon btn-danger-ghost" title="현재 Origin 삭제" aria-label="현재 Origin 삭제">✕</button>
+      <button id="btnShowHiddenSites" type="button" class="btn btn-ghost btn-xs hidden" title="숨긴 Origin 표시/감추기">숨김 0</button>
     </div>
 
     <div class="session-pill" id="sessionStatusPill">세션 없음</div>
@@ -47,14 +50,14 @@
   <nav class="subnav" role="tablist">
     <button id="btnToggleLeftPane" type="button" class="pane-toggle-btn active" title="좌측 경로 패널 열기/닫기 ([)" aria-pressed="true">◧ 경로</button>
     <button class="tab-btn active" data-tab="inspector" role="tab" aria-selected="true">인스펙터</button>
-    <button class="tab-btn" data-tab="pages" role="tab" aria-selected="false">메뉴 · 화면맵</button>
-    <button class="tab-btn" data-tab="scripts" role="tab" aria-selected="false">JS · HTML 원문</button>
-    <button class="tab-btn" data-tab="captures" role="tab" aria-selected="false">캡처 목록</button>
-    <button class="tab-btn" data-tab="ws" role="tab" aria-selected="false">WS · SSE 프레임</button>
-    <button class="tab-btn" data-tab="audit" role="tab" aria-selected="false">패시브 감사</button>
+    <button class="tab-btn" data-tab="pages" role="tab" aria-selected="false">메뉴 · 화면맵<span class="tab-count hidden" id="tabCountPages"></span></button>
+    <button class="tab-btn" data-tab="scripts" role="tab" aria-selected="false">JS · HTML 원문<span class="tab-count hidden" id="tabCountScripts"></span></button>
+    <button class="tab-btn" data-tab="captures" role="tab" aria-selected="false">캡처 목록<span class="tab-count hidden" id="tabCountCaptures"></span></button>
+    <button class="tab-btn" data-tab="ws" role="tab" aria-selected="false">WS · SSE 프레임<span class="tab-count hidden" id="tabCountWs"></span></button>
+    <button class="tab-btn" data-tab="audit" role="tab" aria-selected="false">패시브 감사<span class="tab-count hidden" id="tabCountAudit"></span></button>
     <button class="tab-btn" data-tab="graph" role="tab" aria-selected="false">그래프</button>
     <button class="tab-btn" data-tab="report" role="tab" aria-selected="false">리포트</button>
-    <span class="shortcut-hint">단축키: <code>[</code> 패널 · <code>/</code> 검색 · <code>j</code>/<code>k</code> 이동</span>
+    <span class="shortcut-hint">단축키: <code>[</code> 패널 · <code>1</code>~<code>8</code> 탭 · <code>/</code> 검색 · <code>j</code>/<code>k</code> 이동</span>
   </nav>
 
   <div id="toastBanner" class="toast hidden" role="status"></div>
@@ -104,47 +107,36 @@
   <div class="workspace" id="workspace">
     <aside class="left-pane" id="leftPane">
       <div class="pane-header">
-        <input id="routeSearch" class="search-input" type="search" placeholder="경로, 파라미터, 메모 검색 (/)" />
-        <button id="btnToggleRouteFilters" type="button" class="btn btn-ghost btn-sm" title="세부 필터 펼치기/접기">필터 ▾</button>
+        <input id="routeSearch" class="search-input" type="search" placeholder="경로, 메뉴명, 파라미터, 메모 검색 (/)" />
       </div>
 
       <div class="filter-chips filter-chips-primary" id="sourceFilterChips">
-        <button class="chip active" data-source="all">전체</button>
-        <button class="chip" data-source="http_only">HTTP</button>
-        <button class="chip" data-source="js_call_only">JS 호출식</button>
-        <button class="chip" data-quick-tag="UNINVOKED">미호출</button>
+        <button class="chip active" data-source="all" title="실제 HTTP와 JS/HTML 분석 경로 전체">전체</button>
+        <button class="chip" data-source="http_only" title="브라우저가 실제 통신한 HTTP 경로만">HTTP</button>
+        <button class="chip" data-source="spa_only" title="브라우저에서 방문한 SPA 화면 경로 (HTTP 문서 요청 없음)">SPA</button>
+        <button class="chip" data-source="js_call_only" title="JS API 호출 코드 및 HTML 폼 경로">JS호출</button>
+        <button class="chip" data-source="string_only" title="JS 단순 문자열로만 발견된 경로 후보">문자</button>
+        <button class="chip" data-source="gql_only" title="GraphQL 오퍼레이션만">GQL</button>
+        <button class="chip" data-quick-tag="UNINVOKED" title="아직 호출되지 않은 숨은 JS/HTML 경로">미호출</button>
       </div>
 
-      <div class="route-view-bar">
-        <div class="view-seg-group" role="group" aria-label="경로 보기 방식">
-          <button id="btnViewTree" type="button" class="view-seg active">트리</button>
-          <button id="btnViewList" type="button" class="view-seg">목록</button>
-        </div>
-        <div id="treeQuickActions" class="tree-quick-actions">
-          <button id="btnTreeExpandAll" type="button" class="btn btn-ghost btn-xs" title="모든 폴더 펼치기">펼침</button>
-          <button id="btnTreeCollapseAll" type="button" class="btn btn-ghost btn-xs" title="모든 폴더 접기">접음</button>
-        </div>
-        <span id="routeCountBadge" class="count-badge">0건</span>
-      </div>
-
-      <div id="routeAdvancedFilters" class="route-advanced-filters hidden">
-        <div class="filter-chips" id="secondarySourceChips">
-          <button class="chip" data-source="js_refs">JS 참조도</button>
-          <button class="chip" data-source="js_only">JS 참조만</button>
-          <button class="chip" data-source="gql_only">GQL만</button>
-        </div>
-
+      <div id="routeInlineFilters" class="route-inline-filters">
         <div class="filter-chips" id="triageFilterChips">
           <button class="chip active" data-tag="all">전체 태그</button>
-          <button class="chip" data-tag="UNINVOKED">미호출 API</button>
           <button class="chip" data-tag="ADMIN">관리자</button>
           <button class="chip" data-tag="AUTH">인증</button>
           <button class="chip" data-tag="FILE">파일</button>
-          <button class="chip" data-tag="IDOR">IDOR 후보</button>
-          <button class="chip" data-tag="AUTHZ_DENIED">401/403</button>
+          <button class="chip" data-tag="IDOR">IDOR</button>
+          <button class="chip" data-tag="AUTHZ_DENIED">차단</button>
         </div>
 
         <div class="filter-toggles">
+          <select id="routeSortSelect" class="select select-sm" title="정렬 기준">
+            <option value="path" selected>경로순</option>
+            <option value="triage">위험도순</option>
+            <option value="status">상태순</option>
+            <option value="method">메서드순</option>
+          </select>
           <select id="methodFilter" class="select select-sm" title="HTTP 메서드 필터">
             <option value="ALL">전체 메서드</option>
             <option value="GET">GET</option>
@@ -160,14 +152,22 @@
             <option value="done">검토 완료</option>
             <option value="has_note">메모 있음</option>
           </select>
-          <select id="routeSortSelect" class="select select-sm" title="정렬 기준">
-            <option value="triage">위험도순</option>
-            <option value="path">경로순</option>
-          </select>
           <label class="toggle-label"><input type="checkbox" id="chkHideVendor" checked /> 벤더 제외</label>
           <label class="toggle-label"><input type="checkbox" id="chkIncludeHidden" /> 숨김 포함</label>
-          <label class="toggle-label"><input type="checkbox" id="chkShowRouteBadges" /> 세부 배지 표시</label>
+          <label class="toggle-label"><input type="checkbox" id="chkShowRouteBadges" checked /> 세부 배지</label>
         </div>
+      </div>
+
+      <div class="route-view-bar">
+        <div class="view-seg-group" role="group" aria-label="경로 보기 방식">
+          <button id="btnViewList" type="button" class="view-seg active">목록</button>
+          <button id="btnViewTree" type="button" class="view-seg">트리</button>
+        </div>
+        <div id="treeQuickActions" class="tree-quick-actions hidden">
+          <button id="btnTreeExpandAll" type="button" class="btn btn-ghost btn-xs" title="모든 폴더 펼치기">펼침</button>
+          <button id="btnTreeCollapseAll" type="button" class="btn btn-ghost btn-xs" title="모든 폴더 접기">접음</button>
+        </div>
+        <span id="routeCountBadge" class="count-badge">0건</span>
       </div>
 
       <div id="routeListContainer" class="route-list" tabindex="0"></div>
@@ -197,8 +197,10 @@
   <script src="/vendor/prism/components/prism-core.min.js"></script>
   <script src="/vendor/prism/components/prism-clike.min.js"></script>
   <script src="/vendor/prism/components/prism-javascript.min.js"></script>
+  <script src="/vendor/prism/components/prism-css.min.js"></script>
   <script src="/vendor/prism/components/prism-markup.min.js"></script>
   <script src="/vendor/prism/components/prism-json.min.js"></script>
+  <script src="/vendor/prism/components/prism-http.min.js"></script>
   <script src="/vendor/cytoscape/dist/cytoscape.min.js"></script>
   <script type="module" src="/js/main.js"></script>
 </body>

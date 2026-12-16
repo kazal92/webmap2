@@ -27,9 +27,9 @@ def isolated_projects_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
 
 @pytest.fixture()
 def make_app(isolated_projects_dir: Path):
-    def _factory(max_js_url_strings: int = 300):
+    def _factory(max_js_url_strings: int = 2000):
         cfg = AppConfig(
-            server=ServerConfig(host="127.0.0.1", port=8765),
+            server=ServerConfig(host="127.0.0.1", port=9000),
             storage=StorageConfig(projects_dir=isolated_projects_dir),
             analysis=AnalysisConfig(
                 node_bin="node",

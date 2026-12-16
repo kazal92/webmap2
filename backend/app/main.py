@@ -9,7 +9,12 @@ from fastapi.staticfiles import StaticFiles
 from .launcher_config import AppConfig, CYTOSCAPE_ROOT, PRISM_ROOT, WEB_ROOT, load_config
 from .routers import audit, capture, projects, sessions, sites
 from .services.capture_session import CaptureSessionManager
-from .settings import is_loopback_client, is_valid_extension_origin, origin_of, valid_host_header
+from .settings import (
+    is_allowed_client,
+    is_valid_extension_origin,
+    origin_of,
+    valid_host_header,
+)
 from .store.project_store import ProjectStore
 
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -31,7 +36,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
         host_header = request.headers.get("host")
-        if not valid_host_header(host_header, allow_test_host=cfg.allow_test_host):
+        if not valid_host_header(
+            host_header,
+            allow_test_host=cfg.allow_test_host,
+            bind_host=cfg.server.host,
+        ):
             return JSONResponse(status_code=403, content={"detail": "Invalid Host header"})
 
         path = request.url.path
@@ -49,7 +58,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             (is_capture_api or is_chrome_session_api or is_ext_projects_api)
             and bool(origin)
             and is_valid_extension_origin(origin)
-            and is_loopback_client(client_host)
+            and is_allowed_client(client_host, bind_host=cfg.server.host)
         )
 
         if request.method.upper() == "OPTIONS" and is_ext_allowed:
@@ -64,7 +73,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             )
 
         if is_capture_api:
-            if not is_loopback_client(client_host):
+            if not is_allowed_client(client_host, bind_host=cfg.server.host):
                 return JSONResponse(status_code=403, content={"detail": "Loopback client required"})
             response = await call_next(request)
             if is_ext_allowed:
@@ -83,7 +92,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 req_origin = origin_of(str(request.base_url))
                 same_local_origin = (
                     origin_of(origin) == req_origin
-                    or valid_host_header(origin.split("://", 1)[-1], allow_test_host=cfg.allow_test_host)
+                    or valid_host_header(
+                        origin.split("://", 1)[-1],
+                        allow_test_host=cfg.allow_test_host,
+                        bind_host=cfg.server.host,
+                    )
                 )
                 if not same_local_origin and not is_ext_allowed:
                     return JSONResponse(status_code=403, content={"detail": "Cross-origin write blocked"})

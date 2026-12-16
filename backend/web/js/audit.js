@@ -1,5 +1,7 @@
+import { copyTextToClipboard } from "./clipboard.js";
 import { filterAuditFindings } from "./format.js";
 import { renderCodeHighlighted } from "./highlight.js";
+import { attachHorizontalSplitter } from "./splitter.js";
 import { state } from "./state.js";
 
 const CATEGORY_CHIPS = [
@@ -13,7 +15,13 @@ const CATEGORY_CHIPS = [
   ["secret", "Secret"],
 ];
 
-export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast }) {
+export function initAudit({
+  onRunAudit,
+  onReloadAudit,
+  onJumpFromAudit,
+  onUpdateAuditTriage,
+  onToast,
+}) {
   const panel = document.getElementById("tabAudit");
 
   function render() {
@@ -62,6 +70,30 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
       });
       topBar.appendChild(b);
     }
+
+    const byTri = state.auditSummary?.by_triage || {};
+    const confPill = document.createElement("button");
+    confPill.type = "button";
+    confPill.className = "badge st-2xx capture-audit-btn";
+    confPill.textContent = `확정 ${Number(byTri.confirmed || 0)}`;
+    confPill.title = "확정된 항목만 보기";
+    confPill.addEventListener("click", () => {
+      state.auditFilters.triageStatus =
+        state.auditFilters.triageStatus === "confirmed" ? "active" : "confirmed";
+      render();
+    });
+
+    const ignPill = document.createElement("button");
+    ignPill.type = "button";
+    ignPill.className = "badge src-STRING capture-audit-btn";
+    ignPill.textContent = `오탐 무시 ${Number(byTri.ignored || 0)}`;
+    ignPill.title = "오탐 무시 처리된 항목 보기";
+    ignPill.addEventListener("click", () => {
+      state.auditFilters.triageStatus =
+        state.auditFilters.triageStatus === "ignored" ? "active" : "ignored";
+      render();
+    });
+    topBar.append(confPill, ignPill);
     panel.appendChild(topBar);
 
     // 2. Category chips + severity select + vendor toggle + search
@@ -121,15 +153,49 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
       renderListAndDetail(listHost, detailHost);
     });
 
-    filterBar.append(sevSel, vendorLbl, searchInput);
+    const triSel = document.createElement("select");
+    triSel.className = "select select-sm";
+    triSel.title = "오탐/확정 트리아지 상태 필터";
+    for (const [tv, tl] of [
+      ["active", "활성 (무시 제외)"],
+      ["confirmed", "확정됨만"],
+      ["open", "미분류만"],
+      ["ignored", "오탐 무시만"],
+      ["all", "전체 (무시 포함)"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = tv;
+      opt.textContent = tl;
+      if ((state.auditFilters.triageStatus || "active") === tv) opt.selected = true;
+      triSel.appendChild(opt);
+    }
+    triSel.addEventListener("change", () => {
+      state.auditFilters.triageStatus = triSel.value;
+      render();
+    });
+
+    filterBar.append(sevSel, triSel, vendorLbl, searchInput);
     panel.appendChild(filterBar);
 
     const split = document.createElement("div");
-    split.className = "ws-split";
+    split.className = "ws-split audit-split";
     const listHost = document.createElement("div");
+    const splitterEl = document.createElement("div");
+    splitterEl.className = "panel-splitter";
     const detailHost = document.createElement("div");
-    split.append(listHost, detailHost);
+    split.append(listHost, splitterEl, detailHost);
     panel.appendChild(split);
+
+    attachHorizontalSplitter({
+      container: split,
+      splitter: splitterEl,
+      cssVar: "--audit-left-width",
+      storageKey: "webmap2_audit_left_width",
+      defaultWidth: 460,
+      minWidth: 280,
+      maxWidth: 740,
+      reserveRight: 280,
+    });
 
     renderListAndDetail(listHost, detailHost, {
       prevListScrollTop,
@@ -173,7 +239,8 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
 
     for (const f of filtered) {
       const row = document.createElement("div");
-      row.className = "route-item";
+      const triageSt = String(f.triage_status || "open").toLowerCase();
+      row.className = `route-item${triageSt === "ignored" ? " audit-row-ignored" : ""}`;
       if (f.id === state.selectedAuditId) row.classList.add("selected");
 
       const top = document.createElement("div");
@@ -194,6 +261,17 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
       titleSpan.title = f.title;
 
       top.append(sevB, catB, titleSpan);
+      if (triageSt === "confirmed") {
+        const tb = document.createElement("span");
+        tb.className = "badge st-2xx";
+        tb.textContent = "확정";
+        top.appendChild(tb);
+      } else if (triageSt === "ignored") {
+        const ib = document.createElement("span");
+        ib.className = "badge src-STRING";
+        ib.textContent = "무시됨";
+        top.appendChild(ib);
+      }
 
       const meta = document.createElement("div");
       meta.className = "route-meta";
@@ -256,7 +334,7 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
       copyBtn.className = "btn btn-ghost btn-sm";
       copyBtn.textContent = "근거 복사";
       copyBtn.addEventListener("click", () => {
-        navigator.clipboard?.writeText(active.snippet || active.detail || active.title).then(
+        copyTextToClipboard(active.snippet || active.detail || active.title).then(
           () => onToast("감사 근거 복사 완료"),
           () => onToast("복사 실패", true)
         );
@@ -274,6 +352,45 @@ export function initAudit({ onRunAudit, onReloadAudit, onJumpFromAudit, onToast 
       metaLine.style.wordBreak = "break-word";
       metaLine.textContent = `규칙: ${active.rule_id} · 엔진: ${active.engine} · 대상: ${active.target_url} (L${active.line}:${active.col})`;
       card.appendChild(metaLine);
+
+      if (onUpdateAuditTriage) {
+        const activeTriage = String(active.triage_status || "open").toLowerCase();
+        const triageBar = document.createElement("div");
+        triageBar.className = "audit-triage-bar";
+
+        const noteInp = document.createElement("input");
+        noteInp.type = "text";
+        noteInp.className = "search-input";
+        noteInp.placeholder = "트리아지 메모 (예: 테스트용 더미 키, 실서비스 JWT 확인)...";
+        noteInp.value = active.triage_note || "";
+
+        const makeTriageBtn = (targetStatus, label, activeCls) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          const isCur = activeTriage === targetStatus;
+          b.className = isCur ? `btn ${activeCls} btn-sm` : "btn btn-ghost btn-sm";
+          b.textContent = label;
+          b.addEventListener("click", () => {
+            onUpdateAuditTriage(active.id, targetStatus, noteInp.value);
+          });
+          return b;
+        };
+
+        const btnConfirm = makeTriageBtn("confirmed", "확정", "btn-primary");
+        const btnIgnore = makeTriageBtn("ignored", "오탐 무시", "btn-secondary");
+        const btnOpen = makeTriageBtn("open", "미분류", "btn-secondary");
+
+        const btnSaveNote = document.createElement("button");
+        btnSaveNote.type = "button";
+        btnSaveNote.className = "btn btn-ghost btn-sm";
+        btnSaveNote.textContent = "메모 저장";
+        btnSaveNote.addEventListener("click", () => {
+          onUpdateAuditTriage(active.id, activeTriage, noteInp.value);
+        });
+
+        triageBar.append(btnConfirm, btnIgnore, btnOpen, noteInp, btnSaveNote);
+        card.appendChild(triageBar);
+      }
 
       if (active.detail) {
         const desc = document.createElement("p");

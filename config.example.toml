@@ -3,7 +3,7 @@
 
 [server]
 host = "127.0.0.1"
-port = 8765
+port = 9000
 
 [storage]
 projects_dir = "./projects"
@@ -12,4 +12,4 @@ projects_dir = "./projects"
 node_bin = "node"
 timeout_sec = 20
 max_body_bytes = 5242880
-max_js_url_strings = 300
+max_js_url_strings = 2000

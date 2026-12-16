@@ -16,7 +16,7 @@ def analyze_js_code(
     url: str = "",
     node_bin: str = "node",
     timeout_sec: int = 20,
-    max_string_refs: int = 300,
+    max_string_refs: int = 2000,
     known_prefixes: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Run `js-analysis.cjs` over `code` via Node.js subprocess and return structured refs."""

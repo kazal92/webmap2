@@ -18,6 +18,8 @@ SEVERITY_ORDER: dict[str, int] = {
     "info": 4,
 }
 
+VALID_TRIAGE_STATUSES: tuple[str, ...] = ("open", "confirmed", "ignored")
+
 
 def _json_loads(raw: str | None, fallback: Any) -> Any:
     if not raw:
@@ -191,6 +193,63 @@ def clear_target_findings(
         )
 
 
+def set_finding_triage(
+    conn: sqlite3.Connection,
+    site_id: str,
+    finding_id: str,
+    *,
+    status: str,
+    note: str | None = None,
+) -> dict[str, Any] | None:
+    clean_status = str(status or "open").strip().lower()
+    if clean_status not in VALID_TRIAGE_STATUSES:
+        raise ValueError(f"Invalid audit triage status: {status}")
+
+    row = conn.execute(
+        "SELECT id, fingerprint FROM chrome_audit_findings WHERE site_id = ? AND id = ?",
+        (site_id, finding_id),
+    ).fetchone()
+    if not row:
+        return None
+    fp = str(row["fingerprint"])
+
+    if note is None:
+        prev = conn.execute(
+            "SELECT note FROM chrome_audit_triage WHERE site_id = ? AND fingerprint = ?",
+            (site_id, fp),
+        ).fetchone()
+        clean_note = str(prev["note"] or "").strip()[:1000] if prev else ""
+    else:
+        clean_note = str(note).strip()[:1000]
+
+    now = utc_now_iso()
+    if clean_status == "open" and not clean_note:
+        conn.execute(
+            "DELETE FROM chrome_audit_triage WHERE site_id = ? AND fingerprint = ?",
+            (site_id, fp),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO chrome_audit_triage(site_id, fingerprint, status, note, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(site_id, fingerprint) DO UPDATE SET
+                status = excluded.status,
+                note = excluded.note,
+                updated_at = excluded.updated_at
+            """,
+            (site_id, fp, clean_status, clean_note, now),
+        )
+
+    return {
+        "finding_id": finding_id,
+        "fingerprint": fp,
+        "triage_status": clean_status,
+        "triage_note": clean_note,
+        "updated_at": now,
+    }
+
+
 def list_findings(
     conn: sqlite3.Connection,
     site_id: str,
@@ -199,40 +258,59 @@ def list_findings(
     severity: str = "",
     search: str = "",
     include_vendor: bool = False,
+    include_ignored: bool = False,
+    triage_status: str = "",
     limit: int = 500,
 ) -> list[dict[str, Any]]:
-    clauses = ["site_id = ?"]
+    clauses = ["f.site_id = ?"]
     args: list[Any] = [site_id]
 
     if not include_vendor:
-        clauses.append("is_vendor = 0")
+        clauses.append("f.is_vendor = 0")
     if category.strip() and category.strip().lower() != "all":
-        clauses.append("category = ?")
+        clauses.append("f.category = ?")
         args.append(category.strip().lower())
     if severity.strip() and severity.strip().lower() != "all":
-        clauses.append("severity = ?")
+        clauses.append("f.severity = ?")
         args.append(severity.strip().lower())
+
+    norm_triage = str(triage_status or "").strip().lower()
+    if norm_triage in VALID_TRIAGE_STATUSES:
+        clauses.append("COALESCE(t.status, 'open') = ?")
+        args.append(norm_triage)
+    elif not include_ignored:
+        clauses.append("COALESCE(t.status, 'open') != 'ignored'")
+
     if search.strip():
         like = f"%{search.strip()}%"
         clauses.append(
-            "(title LIKE ? OR detail LIKE ? OR rule_id LIKE ? OR target_url LIKE ? OR snippet LIKE ? OR masked_value LIKE ?)"
+            "(f.title LIKE ? OR f.detail LIKE ? OR f.rule_id LIKE ? OR f.target_url LIKE ? OR f.snippet LIKE ? OR f.masked_value LIKE ?)"
         )
         args.extend([like, like, like, like, like, like])
 
     where_sql = " AND ".join(clauses)
     rows = conn.execute(
         f"""
-        SELECT *,
-            CASE severity
+        SELECT f.*,
+            COALESCE(t.status, 'open') AS triage_status,
+            COALESCE(t.note, '') AS triage_note,
+            CASE f.severity
                 WHEN 'critical' THEN 0
                 WHEN 'high' THEN 1
                 WHEN 'medium' THEN 2
                 WHEN 'low' THEN 3
                 ELSE 4
             END AS sev_rank
-        FROM chrome_audit_findings
+        FROM chrome_audit_findings f
+        LEFT JOIN chrome_audit_triage t
+            ON t.site_id = f.site_id AND t.fingerprint = f.fingerprint
         WHERE {where_sql}
-        ORDER BY sev_rank ASC, category ASC, target_url ASC, line ASC
+        ORDER BY
+            CASE WHEN COALESCE(t.status, 'open') = 'ignored' THEN 1 ELSE 0 END ASC,
+            sev_rank ASC,
+            f.category ASC,
+            f.target_url ASC,
+            f.line ASC
         LIMIT ?
         """,
         [*args, max(1, min(limit, 2000))],
@@ -259,6 +337,9 @@ def list_findings(
             "masked_value": r["masked_value"],
             "engine": r["engine"],
             "metadata": _json_loads(r["metadata_json"], {}),
+            "fingerprint": str(r["fingerprint"] or ""),
+            "triage_status": str(r["triage_status"] or "open"),
+            "triage_note": str(r["triage_note"] or ""),
             "created_at": r["created_at"],
         }
         for r in rows
@@ -270,23 +351,40 @@ def summarize_findings(
     site_id: str,
     *,
     include_vendor: bool = False,
+    include_ignored: bool = False,
 ) -> dict[str, Any]:
-    vendor_clause = "" if include_vendor else "AND is_vendor = 0"
+    vendor_clause = "" if include_vendor else "AND f.is_vendor = 0"
+    active_clause = "" if include_ignored else "AND COALESCE(t.status, 'open') != 'ignored'"
     sev_rows = conn.execute(
         f"""
-        SELECT severity, COUNT(*) AS cnt
-        FROM chrome_audit_findings
-        WHERE site_id = ? {vendor_clause}
-        GROUP BY severity
+        SELECT f.severity, COUNT(*) AS cnt
+        FROM chrome_audit_findings f
+        LEFT JOIN chrome_audit_triage t
+            ON t.site_id = f.site_id AND t.fingerprint = f.fingerprint
+        WHERE f.site_id = ? {vendor_clause} {active_clause}
+        GROUP BY f.severity
         """,
         (site_id,),
     ).fetchall()
     cat_rows = conn.execute(
         f"""
-        SELECT category, COUNT(*) AS cnt
-        FROM chrome_audit_findings
-        WHERE site_id = ? {vendor_clause}
-        GROUP BY category
+        SELECT f.category, COUNT(*) AS cnt
+        FROM chrome_audit_findings f
+        LEFT JOIN chrome_audit_triage t
+            ON t.site_id = f.site_id AND t.fingerprint = f.fingerprint
+        WHERE f.site_id = ? {vendor_clause} {active_clause}
+        GROUP BY f.category
+        """,
+        (site_id,),
+    ).fetchall()
+    triage_rows = conn.execute(
+        f"""
+        SELECT COALESCE(t.status, 'open') AS triage_status, COUNT(*) AS cnt
+        FROM chrome_audit_findings f
+        LEFT JOIN chrome_audit_triage t
+            ON t.site_id = f.site_id AND t.fingerprint = f.fingerprint
+        WHERE f.site_id = ? {vendor_clause}
+        GROUP BY COALESCE(t.status, 'open')
         """,
         (site_id,),
     ).fetchall()
@@ -300,4 +398,14 @@ def summarize_findings(
         total += cnt
 
     by_category = {str(r["category"]): int(r["cnt"]) for r in cat_rows}
-    return {"total": total, "by_severity": by_severity, "by_category": by_category}
+    by_triage = {k: 0 for k in VALID_TRIAGE_STATUSES}
+    for r in triage_rows:
+        st = str(r["triage_status"] or "open").lower()
+        if st in by_triage:
+            by_triage[st] = int(r["cnt"])
+    return {
+        "total": total,
+        "by_severity": by_severity,
+        "by_category": by_category,
+        "by_triage": by_triage,
+    }

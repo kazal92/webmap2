@@ -17,7 +17,7 @@ CYTOSCAPE_ROOT = BACKEND_ROOT / "node_modules" / "cytoscape"
 @dataclass(slots=True)
 class ServerConfig:
     host: str = "127.0.0.1"
-    port: int = 8765
+    port: int = 9000
 
 
 @dataclass(slots=True)
@@ -30,7 +30,7 @@ class AnalysisConfig:
     node_bin: str = "node"
     timeout_sec: int = 20
     max_body_bytes: int = 5 * 1024 * 1024
-    max_js_url_strings: int = 300
+    max_js_url_strings: int = 2000
 
 
 @dataclass(slots=True)
@@ -74,7 +74,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     analysis_raw = data.get("analysis", {}) if isinstance(data.get("analysis"), dict) else {}
 
     host = str(os.environ.get("WEBMAP_HOST") or server_raw.get("host") or "127.0.0.1").strip()
-    port_raw = os.environ.get("WEBMAP_PORT") or server_raw.get("port") or 8765
+    port_raw = os.environ.get("WEBMAP_PORT") or server_raw.get("port") or 9000
     port = int(port_raw)
 
     env_projects = os.environ.get("WEBMAP_CHROME_PROJECTS", "").strip()
@@ -87,7 +87,12 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     node_bin = str(os.environ.get("WEBMAP_NODE_BIN") or analysis_raw.get("node_bin") or "node").strip()
     timeout_sec = int(analysis_raw.get("timeout_sec") or 20)
     max_body_bytes = int(analysis_raw.get("max_body_bytes") or (5 * 1024 * 1024))
-    max_js_url_strings = int(analysis_raw.get("max_js_url_strings") or 300)
+    raw_max_str = analysis_raw.get("max_js_url_strings")
+    if raw_max_str is None:
+        max_js_url_strings = 2000
+    else:
+        parsed_max_str = int(raw_max_str)
+        max_js_url_strings = 0 if parsed_max_str == 0 else max(10, parsed_max_str)
 
     return AppConfig(
         server=ServerConfig(host=host, port=port),
@@ -96,7 +101,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
             node_bin=node_bin,
             timeout_sec=max(1, timeout_sec),
             max_body_bytes=max(1024, max_body_bytes),
-            max_js_url_strings=max(10, max_js_url_strings),
+            max_js_url_strings=max_js_url_strings,
         ),
         config_path=chosen_path if chosen_path and chosen_path.is_file() else None,
         allow_test_host=os.environ.get("WEBMAP_ALLOW_TEST_HOST", "").strip() == "1",

@@ -11,16 +11,22 @@ from ..services.reanalyze import get_script_progress, reanalyze_project_or_site_
 from ..store.page_store import list_pages_with_routes, update_page_menu_name
 from ..store.route_store import (
     build_attack_surface_graph,
+    compare_site_sessions,
+    count_hidden_sites,
+    delete_site,
     get_route_detail,
     get_site,
     list_records,
     list_routes,
+    list_site_capture_sessions,
     list_sites,
     set_route_hidden,
     set_route_manual_tags,
+    set_site_hidden,
     upsert_review,
 )
 from ..store.script_store import (
+    extract_script_context,
     get_script_in_project,
     get_sourcemap_source_in_project,
     list_scripts,
@@ -64,11 +70,43 @@ def _resolve_db_path(request: Request, project_id: str):
 
 
 @router.get("/sites")
-def get_sites(request: Request, project_id: str = Query("default")) -> dict:
+def get_sites(
+    request: Request,
+    project_id: str = Query("default"),
+    include_hidden: bool = Query(False),
+) -> dict:
     db_path = _resolve_db_path(request, project_id)
     with db_session(db_path) as conn:
-        sites = list_sites(conn)
-    return {"project_id": project_id, "sites": sites}
+        sites = list_sites(conn, include_hidden=include_hidden)
+        hidden_cnt = count_hidden_sites(conn)
+    return {"project_id": project_id, "sites": sites, "hidden_site_count": hidden_cnt}
+
+
+@router.patch("/sites/{site_id}/hidden")
+def patch_site_hidden(
+    request: Request,
+    site_id: str,
+    body: HiddenBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        if not set_site_hidden(conn, site_id, body.hidden):
+            raise HTTPException(status_code=404, detail="Site not found")
+    return {"site_id": site_id, "hidden": body.hidden}
+
+
+@router.delete("/sites/{site_id}")
+def delete_site_route(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        if not delete_site(conn, site_id):
+            raise HTTPException(status_code=404, detail="Site not found")
+    return {"deleted": site_id}
 
 
 @router.get("/sites/{site_id}/routes")
@@ -286,6 +324,40 @@ def get_site_records(
     return {"site": site, "records": records, "analysis_summary": analysis_summary}
 
 
+@router.get("/sites/{site_id}/sessions")
+def get_site_capture_sessions(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        sessions = list_site_capture_sessions(conn, site_id)
+    return {"site": site, "sessions": sessions}
+
+
+@router.get("/sites/{site_id}/sessions/diff")
+def get_site_sessions_diff(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    session_a: str = Query(...),
+    session_b: str = Query(...),
+) -> dict:
+    if not session_a.strip() or not session_b.strip():
+        raise HTTPException(status_code=400, detail="session_a and session_b are required")
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        diff = compare_site_sessions(conn, site_id, session_a.strip(), session_b.strip())
+    return diff
+
+
 @router.get("/sites/{site_id}/scripts")
 def get_site_scripts(
     request: Request,
@@ -314,6 +386,30 @@ def get_project_script(
     if not script:
         raise HTTPException(status_code=404, detail="Script not found in project")
     return {"script": script}
+
+
+@router.get("/scripts/{script_id}/context")
+def get_project_script_context(
+    request: Request,
+    script_id: str,
+    project_id: str = Query("default"),
+    line: int = Query(1, ge=1),
+    start_offset: int = Query(0, ge=0),
+    end_offset: int = Query(0, ge=0),
+    radius: int = Query(15, ge=1, le=50),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        script = get_script_in_project(conn, script_id)
+    if not script:
+        raise HTTPException(status_code=404, detail="Script not found in project")
+    return extract_script_context(
+        script,
+        line=line,
+        start_offset=start_offset,
+        end_offset=end_offset,
+        radius=radius,
+    )
 
 
 @router.post("/sites/{site_id}/reanalyze")

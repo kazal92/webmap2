@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+from backend.app.analyzers.html_analyzer import analyze_html_document
+from backend.app.analyzers.js_parser import analyze_js_code
 from backend.app.analyzers.route_catalog import extract_http_params, is_noise_target, normalize_path_template
 from backend.tests.conftest import (
     UI_REVIEW_HEADERS,
@@ -840,6 +842,346 @@ def test_traffic_guided_http_prefix_discovery_and_unresolved_sinks(client: TestC
     unresolved = sc_detail["analysis"].get("unresolved_sinks", [])
     assert len(unresolved) >= 1
     assert any(u["callee"] == "fetch" and u["method"] == "POST" for u in unresolved)
+
+
+def test_round3_multi_architecture_route_extraction_coverage(client: TestClient):
+    """Verify multi-site route extraction across React, Next.js, Vue3/WS, Spring/JSP, HTMX, Angular, and Ky/Superagent/Router."""
+    # 1. React/Vite wrapper suppression: dynamic TEMPLATE in wrapper should NOT leak as noisy directRef when caller resolves it
+    react_code = r"""
+    const client = axios.create({ baseURL: "https://api.example.com" });
+    function callApi(path, body) {
+      return client.post(`/v1${path}`, body);
+    }
+    export function saveMember() {
+      return callApi("/member/save", { name: "alice", role: "admin" });
+    }
+    """
+    react_res = analyze_js_code(react_code, url="https://app.example.com/assets/index.js")
+    react_refs = react_res["refs"]
+    assert any(
+        r["method"] == "POST"
+        and r["raw_target"].endswith("/v1/member/save")
+        and r["ref_kind"] == "CALL"
+        and set(["name", "role"]).issubset(set(r.get("fields", [])))
+        for r in react_refs
+    )
+    assert not any(
+        r["ref_kind"] == "TEMPLATE" and "${" in r["raw_target"]
+        for r in react_refs
+    )
+
+    # 2. Next.js fetch + URLSearchParams + new Request() + Ky + Superagent + nested Router
+    modern_code = r"""
+    const searchQs = new URLSearchParams({ cursor: "0", filter: "active" });
+    fetch(`/api/next/items?${searchQs.toString()}`);
+
+    const delReq = new Request("/api/req/orders/99", { method: "DELETE" });
+    fetch(delReq);
+
+    ky.post("/api/ky/checkout", {
+      json: { itemId: "sku-1", qty: 2 },
+      searchParams: { dryRun: "1" },
+    });
+
+    superagent
+      .put("/api/sa/profile")
+      .send({ nickname: "bob", bio: "hello" })
+      .query({ notify: true });
+
+    const appRoutes = [
+      {
+        path: "/admin",
+        children: [
+          { path: "users/:id" },
+          { path: "audit-logs" },
+        ],
+      },
+    ];
+    """
+    modern_res = analyze_js_code(modern_code, url="https://shop.example.com/_next/static/app.js")
+    m_refs = modern_res["refs"]
+    m_strings = modern_res["strings"]
+
+    next_ref = next(r for r in m_refs if "/api/next/items" in r["raw_target"])
+    assert next_ref["method"] == "GET"
+    assert {"cursor", "filter"}.issubset(set(next_ref.get("query_fields", [])))
+
+    req_ref = next(r for r in m_refs if r["raw_target"] == "/api/req/orders/99")
+    assert req_ref["method"] == "DELETE"
+    assert req_ref["ref_kind"] == "CALL"
+
+    ky_ref = next(r for r in m_refs if r["raw_target"] == "/api/ky/checkout")
+    assert ky_ref["method"] == "POST"
+    assert {"itemId", "qty"}.issubset(set(ky_ref.get("fields", [])))
+    assert "dryRun" in ky_ref.get("query_fields", [])
+
+    sa_ref = next(r for r in m_refs if r["raw_target"] == "/api/sa/profile")
+    assert sa_ref["method"] == "PUT"
+    assert {"nickname", "bio"}.issubset(set(sa_ref.get("fields", [])))
+    assert "notify" in sa_ref.get("query_fields", [])
+
+    router_targets = {s["raw_target"] for s in m_strings}
+    assert "/admin" in router_targets
+    assert "/admin/users/:id" in router_targets
+    assert "/admin/audit-logs" in router_targets
+
+    # 3. Angular HttpClient (this.http.* + this.baseUrl class property)
+    angular_code = r"""
+    class BillingService {
+      baseUrl = "https://billing.example.com";
+      constructor(http) {
+        this.http = http;
+      }
+      listInvoices() {
+        return this.http.get(`${this.baseUrl}/v1/invoices`);
+      }
+      updatePlan() {
+        return this.http.patch(`${this.baseUrl}/v1/plan`, { tier: "enterprise", seats: 10 });
+      }
+    }
+    """
+    ng_res = analyze_js_code(angular_code, url="https://ng.example.com/main.js")
+    ng_refs = ng_res["refs"]
+    assert any(
+        r["method"] == "GET"
+        and r["raw_target"] == "https://billing.example.com/v1/invoices"
+        and r["ref_kind"] == "CALL"
+        for r in ng_refs
+    )
+    patch_ref = next(
+        r for r in ng_refs if r["method"] == "PATCH" and r["raw_target"] == "https://billing.example.com/v1/plan"
+    )
+    assert {"tier", "seats"}.issubset(set(patch_ref.get("fields", [])))
+
+    # 4. Legacy Spring/JSP f.action = ... + HTMX + data-* HTML + WebSocket/EventSource end-to-end DB ingest
+    legacy_html = """<!doctype html>
+    <html>
+      <body>
+        <form name="loginForm" method="post">
+          <input type="text" name="userId" />
+          <input type="password" name="userPw" />
+        </form>
+        <button hx-post="/api/ticket/reply" hx-vals='{"ticketId": 42, "message": "ack"}'>Reply</button>
+        <div hx-get="/api/ticket/status?tab=open">Load</div>
+        <a href="#" data-url="/legacy/export.php?fmt=csv">Export</a>
+        <script>
+          function goLogin() {
+            var f = document.loginForm;
+            f.action = "/CubeCEO/login/loginCheckProc";
+            f.submit();
+          }
+          const ws = new WebSocket("wss://ws.example.com/live/events");
+          const sse = new EventSource("/sse/notifications");
+        </script>
+      </body>
+    </html>
+    """
+    html_res = analyze_html_document(legacy_html, page_url="https://app.example.com/login.jsp")
+    h_refs = html_res["refs"]
+    h_strings = html_res["strings"]
+
+    assert any(
+        r["ref_kind"] == "FORM"
+        and r["method"] == "POST"
+        and r["raw_target"] == "/CubeCEO/login/loginCheckProc"
+        for r in h_refs
+    )
+    hx_post = next(r for r in h_refs if r["raw_target"] == "/api/ticket/reply")
+    assert hx_post["ref_kind"] == "CALL"
+    assert hx_post["method"] == "POST"
+    assert {"ticketId", "message"}.issubset(set(hx_post.get("fields", [])))
+    assert any(r["ref_kind"] == "CALL" and r["method"] == "GET" and "/api/ticket/status" in r["raw_target"] for r in h_refs)
+    assert any(s["raw_target"].startswith("/legacy/export.php") and s["callee"] == "[data-url]" for s in h_strings)
+    assert any(r["raw_target"] == "wss://ws.example.com/live/events" and r["callee"] == "new WebSocket" for r in h_refs)
+    assert any(r["raw_target"] == "/sse/notifications" and r["callee"] == "new EventSource" for r in h_refs)
+
+    # End-to-end ingest checks: wss:// maps to https://ws.example.com with WS tag, and f.action persists as FORM POST
+    sess = create_session(client, scope_origin="https://app.example.com", include_subdomains=True)
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.com/login.jsp",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "response_body": legacy_html,
+        },
+    )
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = {s["origin"]: s for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    assert "https://ws.example.com" in sites
+    ws_site_id = sites["https://ws.example.com"]["id"]
+    ws_routes = client.get(f"/api/v1/chrome/sites/{ws_site_id}/routes?project_id=default").json()["routes"]
+    ws_route = next(r for r in ws_routes if r["path_template"] == "/live/events")
+    assert "WS" in ws_route.get("tags", [])
+
+    app_site_id = sites["https://app.example.com"]["id"]
+    app_routes = client.get(f"/api/v1/chrome/sites/{app_site_id}/routes?project_id=default").json()["routes"]
+    by_app_key = {(r["method"], r["path_template"]): r for r in app_routes}
+    assert ("POST", "/CubeCEO/login/loginCheckProc") in by_app_key
+    assert by_app_key[("POST", "/CubeCEO/login/loginCheckProc")]["has_form"] is True
+    assert ("POST", "/api/ticket/reply") in by_app_key
+    assert by_app_key[("POST", "/api/ticket/reply")]["has_call"] is True
+    assert ("GET", "/sse/notifications") in by_app_key
+
+
+def test_round4_legacy_events_ssr_hydration_and_modern_clients(client: TestClient):
+    """Verify legacy inline events + location/jQuery attr, __NEXT_DATA__/_buildManifest, and ky.create/$fetch/URLSearchParams.append."""
+    # 1. Legacy inline HTML events, javascript: href, SSR __NEXT_DATA__, JSON-LD noise rejection
+    ssr_and_legacy_html = """<!doctype html>
+    <html>
+      <head>
+        <script type="application/ld+json">{"@context":"https://schema.org","url":"https://schema.org/IgnoreMe"}</script>
+      </head>
+      <body>
+        <button onclick="goDetail('/admin/excelDown.do')">Export Excel</button>
+        <a href="javascript:openPop('/user/popup.jsp?id=1')">Popup</a>
+        <script>
+          $('#loginFrm').attr('action', '/CubeCEO/login/loginCheckProc').submit();
+          location.href = "/download/report.do?fmt=xlsx";
+          window.open("/popup/audit.jsp?tab=log");
+        </script>
+        <script id="__NEXT_DATA__" type="application/json">
+          {
+            "page": "/admin/users/[id]",
+            "runtimeConfig": {
+              "apiBase": "https://api.example.com/v2/internal"
+            }
+          }
+        </script>
+      </body>
+    </html>
+    """
+    html_res = analyze_html_document(ssr_and_legacy_html, page_url="https://app.example.com/home")
+    h_refs = html_res["refs"]
+    h_strings = html_res["strings"]
+
+    assert any(s["raw_target"] == "/admin/excelDown.do" and s["callee"] == "html[onclick]" for s in h_strings)
+    assert any(s["raw_target"] == "/user/popup.jsp?id=1" and s["callee"] == "a[javascript:]" for s in h_strings)
+    assert any(s["raw_target"] == "/admin/users/[id]" and s["callee"] == "script[__NEXT_DATA__]" for s in h_strings)
+    assert any(
+        s["raw_target"] == "https://api.example.com/v2/internal" and s["callee"] == "script[__NEXT_DATA__]"
+        for s in h_strings
+    )
+    assert not any("IgnoreMe" in s["raw_target"] for s in h_strings)
+
+    assert any(
+        r["ref_kind"] == "FORM"
+        and r["method"] == "POST"
+        and r["raw_target"] == "/CubeCEO/login/loginCheckProc"
+        for r in h_refs
+    )
+    report_ref = next(r for r in h_refs if r["raw_target"] == "/download/report.do?fmt=xlsx")
+    assert report_ref["method"] == "GET"
+    assert "fmt" in report_ref["query_fields"]
+
+    popup_ref = next(r for r in h_refs if r["raw_target"] == "/popup/audit.jsp?tab=log")
+    assert popup_ref["method"] == "GET"
+    assert "tab" in popup_ref["query_fields"]
+
+    # 2. Modern JS: ky.create({ prefixUrl }), $fetch / ofetch.create / useFetch, URLSearchParams.append/set, _buildManifest.js
+    modern_bundle = r"""
+    const kyApi = ky.create({ prefixUrl: "https://api.example.com" });
+    kyApi.post("v1/orders", {
+      json: { itemId: 1, coupon: "VIP" },
+      searchParams: { dry: "1" },
+    });
+
+    const nuxtApi = ofetch.create({ baseURL: "https://api.example.com" });
+    nuxtApi("/v1/nuxt/session", { method: "DELETE" });
+
+    $fetch("/api/nuxt/users", {
+      method: "POST",
+      query: { role: "admin" },
+      body: { email: "a@b.com" },
+    });
+    useFetch("/api/nuxt/profile", { query: { lang: "ko" } });
+
+    const listQs = new URLSearchParams();
+    listQs.append("page", "1");
+    listQs.set("sort", "desc");
+    axios.get(`/api/list?${listQs.toString()}`);
+
+    self.__BUILD_MANIFEST = {
+      sortedPages: ["/admin", "/admin/users/[id]", "/_app", "/_error"],
+      "/billing/invoices/[invoiceId]": ["static/chunks/invoices.js"],
+    };
+    """
+    js_res = analyze_js_code(modern_bundle, url="https://app.example.com/_next/static/manifest.js")
+    j_refs = js_res["refs"]
+    j_strings = js_res["strings"]
+
+    ky_order = next(r for r in j_refs if r["raw_target"] == "v1/orders")
+    assert ky_order["base_url"] == "https://api.example.com"
+    assert ky_order["method"] == "POST"
+    assert {"itemId", "coupon"}.issubset(set(ky_order["fields"]))
+    assert "dry" in ky_order["query_fields"]
+
+    nuxt_del = next(r for r in j_refs if r["raw_target"] == "/v1/nuxt/session")
+    assert nuxt_del["base_url"] == "https://api.example.com"
+    assert nuxt_del["method"] == "DELETE"
+
+    dfetch = next(r for r in j_refs if r["raw_target"] == "/api/nuxt/users")
+    assert dfetch["method"] == "POST"
+    assert "role" in dfetch["query_fields"]
+    assert "email" in dfetch["fields"]
+
+    ufetch = next(r for r in j_refs if r["raw_target"] == "/api/nuxt/profile")
+    assert ufetch["method"] == "GET"
+    assert "lang" in ufetch["query_fields"]
+
+    qs_ref = next(r for r in j_refs if "/api/list" in r["raw_target"])
+    assert {"page", "sort"}.issubset(set(qs_ref["query_fields"]))
+
+    m_targets = {s["raw_target"] for s in j_strings}
+    assert "/admin" in m_targets
+    assert "/admin/users/[id]" in m_targets
+    assert "/billing/invoices/[invoiceId]" in m_targets
+    assert "/_app" not in m_targets
+
+    # 3. End-to-end DB ingest verifies Next.js [id] normalization + ky.create baseURL + HTML __NEXT_DATA__
+    sess = create_session(client, scope_origin="https://app.example.com", include_subdomains=True)
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.com/home",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "response_body": ssr_and_legacy_html,
+        },
+    )
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.com/_next/static/manifest.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": modern_bundle,
+        },
+    )
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = {s["origin"]: s for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    app_routes = client.get(f"/api/v1/chrome/sites/{sites['https://app.example.com']['id']}/routes?project_id=default").json()["routes"]
+    api_routes = client.get(f"/api/v1/chrome/sites/{sites['https://api.example.com']['id']}/routes?project_id=default").json()["routes"]
+
+    app_keys = {(r["method"], r["path_template"]) for r in app_routes}
+    api_keys = {(r["method"], r["path_template"]) for r in api_routes}
+    assert ("GET", "/admin/excelDown.do") in app_keys
+    assert ("GET", "/user/popup.jsp") in app_keys
+    assert ("GET", "/admin/users/{id}") in app_keys
+    assert ("GET", "/billing/invoices/{invoiceId}") in app_keys
+    assert ("POST", "/CubeCEO/login/loginCheckProc") in app_keys
+    assert ("POST", "/v1/orders") in api_keys
+    assert ("GET", "/v2/internal") in api_keys
+
+
 
 
 

@@ -538,6 +538,8 @@ def build_attack_surface_graph(
     filtered_routes: list[dict[str, Any]] = []
     for r in raw_routes:
         has_exec_or_http = bool(r["has_http"] or r["has_call"] or r["has_template"] or r["has_form"])
+        if r.get("has_page") and not has_exec_or_http and not r.get("has_string"):
+            continue
         if not include_string and not has_exec_or_http:
             continue
         if high_risk_only and not _is_high_risk_route(r):
@@ -596,7 +598,7 @@ def build_attack_surface_graph(
                     "source": origin_nid,
                     "target": route_nid,
                     "edge_kind": "owns",
-                    "label": "미호출",
+                    "label": "SPA" if r.get("has_page") else "미호출",
                     "cross_origin": False,
                 }
             )

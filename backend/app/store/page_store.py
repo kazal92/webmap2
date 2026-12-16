@@ -390,6 +390,68 @@ def find_related_routes_by_params(
     return _related_for_route(route_id, routes_by_id, param_index, max_results=max_results)
 
 
+def get_page_with_routes_by_path(
+    conn: sqlite3.Connection,
+    site_id: str,
+    page_path: str,
+) -> dict[str, Any] | None:
+    """Return visited screen/menu summary and its linked API routes for `(site_id, page_path)`."""
+    p = conn.execute(
+        """
+        SELECT p.*, s.origin
+        FROM chrome_pages p
+        JOIN chrome_sites s ON s.id = p.site_id
+        WHERE p.site_id = ? AND p.page_path = ?
+        """,
+        (site_id, page_path),
+    ).fetchone()
+    if not p:
+        return None
+    linked_rows = conn.execute(
+        """
+        SELECT
+            pr.route_id, pr.route_site_id, pr.trigger_label, pr.trigger_kind, pr.hit_count, pr.last_status,
+            r.method, r.path_template, r.last_status AS route_status,
+            rs.origin AS route_origin
+        FROM chrome_page_routes pr
+        JOIN chrome_routes r ON r.id = pr.route_id
+        JOIN chrome_sites rs ON rs.id = pr.route_site_id
+        WHERE pr.page_id = ? AND r.hidden = 0
+        ORDER BY pr.hit_count DESC, r.path_template ASC
+        """,
+        (str(p["id"]),),
+    ).fetchall()
+    return {
+        "id": str(p["id"]),
+        "site_id": str(p["site_id"]),
+        "origin": str(p["origin"]),
+        "page_path": str(p["page_path"]),
+        "sample_url": str(p["sample_url"]),
+        "menu_name": str(p["menu_name"]),
+        "custom_menu_name": str(p["custom_menu_name"]),
+        "display_name": str(p["custom_menu_name"] or p["menu_name"] or p["page_path"]),
+        "page_title": str(p["page_title"]),
+        "heading": str(p["heading"]),
+        "breadcrumb": _json_loads(p["breadcrumb_json"], []),
+        "visit_count": int(p["visit_count"] or 1),
+        "last_seen_at": str(p["last_seen_at"]),
+        "routes": [
+            {
+                "route_id": str(lr["route_id"]),
+                "route_site_id": str(lr["route_site_id"]),
+                "route_origin": str(lr["route_origin"]),
+                "method": str(lr["method"]),
+                "path_template": str(lr["path_template"]),
+                "trigger_label": str(lr["trigger_label"]),
+                "trigger_kind": str(lr["trigger_kind"]),
+                "hit_count": int(lr["hit_count"] or 1),
+                "last_status": lr["last_status"] if lr["last_status"] is not None else lr["route_status"],
+            }
+            for lr in linked_rows
+        ],
+    }
+
+
 def list_pages_for_route(conn: sqlite3.Connection, route_id: str) -> list[dict[str, Any]]:
     """Return screens/menus and triggers that invoke `route_id`."""
     rows = conn.execute(
@@ -491,7 +553,7 @@ def list_pages_with_routes(
         SELECT
             pr.id AS link_id, pr.page_id, pr.route_id, pr.route_site_id,
             pr.trigger_label, pr.trigger_kind, pr.source_kind, pr.hit_count, pr.last_status,
-            r.method, r.path_template, r.has_http, r.has_call, r.has_template, r.has_form, r.has_string,
+            r.method, r.path_template, r.has_http, r.has_call, r.has_template, r.has_form, r.has_string, r.has_page,
             r.last_status AS route_status, r.params_json, r.tags_json, r.manual_tags_json, r.hidden,
             rs.origin AS route_origin,
             rev.status AS review_status, rev.priority AS review_priority, rev.note AS review_note
@@ -517,6 +579,7 @@ def list_pages_with_routes(
             has_template=bool(lr["has_template"]),
             has_form=bool(lr["has_form"]),
             has_string=bool(lr["has_string"]),
+            has_page=bool(lr["has_page"]) if "has_page" in lr.keys() else False,
             last_status=lr["route_status"],
             params=params_obj,
         )

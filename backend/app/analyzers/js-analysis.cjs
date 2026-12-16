@@ -166,6 +166,7 @@ function looksLikeEndpointString(str) {
   if (s.length < 2 || s.length > 400) return false;
   if (/[\s\r\n\t"'<>\\`]/.test(s)) return false;
   if (/^\/[a-zA-Z]$/.test(s)) return false;
+  if (/^\/(?:_app|_error|_document)(?:$|\/)/.test(s)) return false;
   if (/^\/\/[#@]/.test(s) || s.startsWith("/*") || s.endsWith("*/")) return false;
   if (/^(?:data|mailto|javascript|tel|blob|about|urn|webpack):/i.test(s)) return false;
   if (/^https?:\/\/(?:www\.w3\.org|schemas\.|purl\.org)/i.test(s)) return false;
@@ -173,7 +174,7 @@ function looksLikeEndpointString(str) {
   if (/^\/?\d{2,4}\/\d{1,2}(?:\/\d{1,4})?$/.test(s)) return false;
   // Filter regex-like strings e.g. /^api\/v1/[gim]
   if (s.startsWith("/") && /[\\^$()\[\]*+]/.test(s) && !s.includes("${")) return false;
-  if (/^https?:\/\/[^\s/]+/i.test(s)) return true;
+  if (/^(?:https?|wss?):\/\/[^\s/]+/i.test(s)) return true;
   if (/^\/\/[a-z0-9.-]+\.[a-z]{2,}\//i.test(s)) return true;
   if (s.startsWith("/") && s.length > 1 && !s.startsWith("//")) return true;
   if ((s.startsWith("./") || s.startsWith("../")) && s.length > 2) return true;
@@ -265,6 +266,8 @@ function collectSymbolTables(ast) {
   const axiosPropInstances = new Map();
   const storeAxiosProps = new WeakMap();
   const axiosModuleNames = new Set(["axios"]);
+  const optionsClientInstances = new Map();
+  const pendingOptionsClients = [];
   const identAliases = new Map();
   const pendingCreateCalls = [];
   const pendingPropCreateCalls = [];
@@ -283,6 +286,26 @@ function collectSymbolTables(ast) {
   const classMethodKeys = new Set();
   const varDefCounts = new Map();
   const objectEvalCache = new WeakMap();
+  const thisStringProps = new Map();
+  const thisPropDefCounts = new Map();
+  const classThisProps = new WeakMap();
+
+  function recordThisProp(classNode, propName, val) {
+    if (!propName || typeof val !== "string" || !val) return;
+    const cnt = (thisPropDefCounts.get(propName) || 0) + 1;
+    thisPropDefCounts.set(propName, cnt);
+    if (cnt === 1) {
+      thisStringProps.set(propName, val);
+    } else {
+      thisStringProps.delete(propName);
+    }
+    if (classNode) {
+      if (!classThisProps.has(classNode)) {
+        classThisProps.set(classNode, new Map());
+      }
+      classThisProps.get(classNode).set(propName, val);
+    }
+  }
 
   function bumpVarDef(name) {
     if (!name) return;
@@ -495,7 +518,6 @@ function collectSymbolTables(ast) {
       return null;
     }
     if (node.type === "MemberExpression") {
-      const objMap = evalObjectExpr(node.object, scope, depth + 1, visitedIds);
       let prop = null;
       if (!node.computed) {
         prop = getPropName(node.property);
@@ -503,6 +525,20 @@ function collectSymbolTables(ast) {
         const kev = evalSimpleExpr(node.property, scope, depth + 1, visitedIds);
         if (kev && !kev.dynamic) prop = kev.value;
       }
+      const objExpr = unwrapExpr(node.object);
+      if (objExpr && objExpr.type === "ThisExpression" && prop) {
+        const cls = scope && scope.path
+          ? scope.path.findParent((p) => p.isClassDeclaration() || p.isClassExpression())
+          : null;
+        const clsMap = cls ? classThisProps.get(cls.node) : null;
+        if (clsMap && clsMap.has(prop)) {
+          return { value: clsMap.get(prop), dynamic: false };
+        }
+        if (thisStringProps.has(prop)) {
+          return { value: thisStringProps.get(prop), dynamic: false };
+        }
+      }
+      const objMap = evalObjectExpr(node.object, scope, depth + 1, visitedIds);
       if (objMap && prop && objMap.has(prop)) {
         const val = objMap.get(prop);
         if (typeof val === "string") {
@@ -681,6 +717,15 @@ function collectSymbolTables(ast) {
         registerFunction(mName, path.node, path.scope);
       }
     },
+    ClassProperty(path) {
+      const propName = getPropName(path.node.key);
+      if (!propName || !path.node.value) return;
+      const ev = evalSimpleExpr(path.node.value, path.scope);
+      if (ev && !ev.dynamic) {
+        const cls = path.findParent((p) => p.isClassDeclaration() || p.isClassExpression());
+        recordThisProp(cls ? cls.node : null, propName, ev.value);
+      }
+    },
     VariableDeclarator(path) {
       const { id } = path.node;
       if (id.type === "Identifier") bumpVarDef(id.name);
@@ -749,21 +794,43 @@ function collectSymbolTables(ast) {
         }
         if (init.type === "CallExpression") {
           const chain = getMemberChain(init.callee);
-          if (chain && chain.length === 2 && chain[1] === "create") {
-            pendingCreateCalls.push({ varName: name, objName: chain[0], cfgArg: init.arguments[0], scope: path.scope });
-            if (chain[0] === "axios") {
-              let baseURL = "";
-              const cfg = unwrapExpr(init.arguments[0]);
-              if (cfg && cfg.type === "ObjectExpression") {
-                for (const prop of cfg.properties) {
-                  if (prop.type === "ObjectProperty" && getPropName(prop.key) === "baseURL") {
-                    const ev = evalSimpleExpr(prop.value, path.scope);
-                    if (ev && !ev.dynamic) baseURL = ev.value;
+          if (chain && chain.length === 2 && (chain[1] === "create" || chain[1] === "extend")) {
+            const cRoot = chain[0];
+            if (cRoot === "ky" || cRoot === "ofetch" || cRoot === "$fetch") {
+              pendingOptionsClients.push({
+                varName: name,
+                kind: cRoot === "ky" ? "ky" : "ofetch",
+                parentName: "",
+                cfgArg: init.arguments[0],
+                scope: path.scope,
+              });
+              return;
+            }
+            if (chain[1] === "extend") {
+              pendingOptionsClients.push({
+                varName: name,
+                kind: "",
+                parentName: cRoot,
+                cfgArg: init.arguments[0],
+                scope: path.scope,
+              });
+            }
+            if (chain[1] === "create") {
+              pendingCreateCalls.push({ varName: name, objName: cRoot, cfgArg: init.arguments[0], scope: path.scope });
+              if (cRoot === "axios") {
+                let baseURL = "";
+                const cfg = unwrapExpr(init.arguments[0]);
+                if (cfg && cfg.type === "ObjectExpression") {
+                  for (const prop of cfg.properties) {
+                    if (prop.type === "ObjectProperty" && getPropName(prop.key) === "baseURL") {
+                      const ev = evalSimpleExpr(prop.value, path.scope);
+                      if (ev && !ev.dynamic) baseURL = ev.value;
+                    }
                   }
                 }
+                axiosInstances.set(name, baseURL);
+                return;
               }
-              axiosInstances.set(name, baseURL);
-              return;
             }
           }
           const calleeU = unwrapExpr(init.callee);
@@ -799,6 +866,12 @@ function collectSymbolTables(ast) {
         if (obj && obj.type === "Identifier" && prop && AXIOS_SIGNATURE_PROPS.has(prop)) {
           axiosModuleNames.add(obj.name);
           if (!axiosInstances.has(obj.name)) axiosInstances.set(obj.name, "");
+        } else if (obj && obj.type === "ThisExpression" && prop) {
+          const ev = evalSimpleExpr(path.node.right, path.scope);
+          if (ev && !ev.dynamic) {
+            const cls = path.findParent((p) => p.isClassDeclaration() || p.isClassExpression());
+            recordThisProp(cls ? cls.node : null, prop, ev.value);
+          }
         }
       }
     },
@@ -835,7 +908,11 @@ function collectSymbolTables(ast) {
     const cfg = unwrapExpr(cfgArg);
     if (cfg && cfg.type === "ObjectExpression") {
       for (const prop of cfg.properties) {
-        if (prop.type === "ObjectProperty" && getPropName(prop.key) === "baseURL") {
+        if (prop.type !== "ObjectProperty") continue;
+        const pk = getPropName(prop.key);
+        if (!pk) continue;
+        const pkl = pk.toLowerCase();
+        if (pkl === "baseurl" || pkl === "prefixurl") {
           const ev = evalSimpleExpr(prop.value, scope);
           if (ev && !ev.dynamic) baseURL = ev.value;
         }
@@ -847,6 +924,32 @@ function collectSymbolTables(ast) {
   for (const item of pendingCreateCalls) {
     if (axiosModuleNames.has(item.objName) || axiosInstances.has(item.objName)) {
       axiosInstances.set(item.varName, extractBaseUrlFromCfg(item.cfgArg, item.scope));
+    }
+  }
+
+  for (const item of pendingOptionsClients) {
+    if (item.parentName) {
+      const parentInst = optionsClientInstances.get(item.parentName);
+      if (parentInst) {
+        const ownBase = extractBaseUrlFromCfg(item.cfgArg, item.scope);
+        optionsClientInstances.set(item.varName, {
+          kind: parentInst.kind,
+          baseURL: ownBase || parentInst.baseURL || "",
+        });
+      }
+    } else {
+      optionsClientInstances.set(item.varName, {
+        kind: item.kind,
+        baseURL: extractBaseUrlFromCfg(item.cfgArg, item.scope),
+      });
+    }
+  }
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (const [dst, src] of identAliases.entries()) {
+      if (optionsClientInstances.has(src) && !optionsClientInstances.has(dst)) {
+        optionsClientInstances.set(dst, optionsClientInstances.get(src));
+      }
     }
   }
 
@@ -984,6 +1087,7 @@ function collectSymbolTables(ast) {
     axiosInstances,
     axiosPropInstances,
     storeAxiosProps,
+    optionsClientInstances,
     destructuredClients,
     functions,
     fnKeyByFnNode,
@@ -994,6 +1098,8 @@ function collectSymbolTables(ast) {
     functionDefCounts,
     classMethodKeys,
     varDefCounts,
+    thisStringProps,
+    classThisProps,
     evalSimpleExpr,
     extractPayloadKeys,
   };
@@ -1203,6 +1309,19 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     if (node.type === "MemberExpression") {
       if (!node.computed) {
         const propName = getPropName(node.property);
+        const objExpr = unwrapExpr(node.object);
+        if (objExpr && objExpr.type === "ThisExpression" && propName) {
+          const cls = curScope && curScope.path
+            ? curScope.path.findParent((p) => p.isClassDeclaration() || p.isClassExpression())
+            : null;
+          const clsMap = cls ? tables.classThisProps.get(cls.node) : null;
+          if (clsMap && clsMap.has(propName)) {
+            return { value: clsMap.get(propName), dynamic: false };
+          }
+          if (tables.thisStringProps.has(propName)) {
+            return { value: tables.thisStringProps.get(propName), dynamic: false };
+          }
+        }
         const lu = lookupMemberOnExpr(node.object, propName, curEnv, curScope, visited, depth + 1);
         if (lu.found) {
           return resolveExpr(lu.valueNode, lu.env, lu.scope, visited, depth + 1);
@@ -1362,10 +1481,10 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
         } else if (kl === "baseurl") {
           const ev = resolveExpr(prop.value, objEnv, objScope);
           if (ev && !ev.dynamic) baseURL = ev.value;
-        } else if (kl === "body" || kl === "data") {
+        } else if (kl === "body" || kl === "data" || kl === "json") {
           const res = tables.extractPayloadKeys(prop.value, objEnv, objScope);
           res.bodyFields.forEach((f) => fields.add(f));
-        } else if (kl === "params") {
+        } else if (kl === "params" || kl === "searchparams" || kl === "query") {
           const res = tables.extractPayloadKeys(prop.value, objEnv, objScope);
           res.bodyFields.forEach((f) => queryFields.add(f));
         }
@@ -1376,11 +1495,76 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     return { method, urlExpr, urlEnv, urlScope, baseURL, fields, queryFields };
   }
 
-  // 1) fetch(url, opts) or fetch(new Request(url, opts))
+  function collectUrlSearchVarKeys(rawNode, scope, outSet, depth = 0) {
+    if (depth > 8 || !rawNode) return;
+    const n = unwrapExpr(rawNode);
+    if (!n) return;
+    if (n.type === "Identifier") {
+      const hasShadow = scope ? Boolean(scope.getBinding(n.name)?.path?.isVariableDeclarator() && (tables.varDefCounts.get(n.name) || 0) > 1) : false;
+      if (!hasShadow && tables.urlSearchVars.has(n.name)) {
+        tables.urlSearchVars.get(n.name).forEach((k) => outSet.add(k));
+        return;
+      }
+      const b = scope ? scope.getBinding(n.name) : null;
+      if (b && b.path && b.path.isVariableDeclarator() && b.path.node.init) {
+        collectUrlSearchVarKeys(b.path.node.init, b.path.scope, outSet, depth + 1);
+      } else if ((tables.varDefCounts.get(n.name) || 0) <= 1 && tables.uniqueVarInits.has(n.name)) {
+        const u = tables.uniqueVarInits.get(n.name);
+        collectUrlSearchVarKeys(u.node, u.scope, outSet, depth + 1);
+      }
+      return;
+    }
+    if (n.type === "CallExpression") {
+      if (
+        n.callee.type === "MemberExpression" &&
+        !n.callee.computed &&
+        getPropName(n.callee.property) === "toString"
+      ) {
+        collectUrlSearchVarKeys(n.callee.object, scope, outSet, depth + 1);
+      }
+      return;
+    }
+    if (n.type === "NewExpression" && n.callee.type === "Identifier" && n.callee.name === "URLSearchParams") {
+      if (n.arguments[0]) {
+        tables.extractPayloadKeys(n.arguments[0], null, scope).bodyFields.forEach((k) => outSet.add(k));
+      }
+      return;
+    }
+    if (n.type === "TemplateLiteral") {
+      for (const expr of n.expressions || []) {
+        collectUrlSearchVarKeys(expr, scope, outSet, depth + 1);
+      }
+      return;
+    }
+    if (n.type === "BinaryExpression" && n.operator === "+") {
+      collectUrlSearchVarKeys(n.left, scope, outSet, depth + 1);
+      collectUrlSearchVarKeys(n.right, scope, outSet, depth + 1);
+    }
+  }
+
+  // 1) fetch(url, opts) or fetch(new Request(url, opts)) or const req = new Request(...); fetch(req)
   if (callee.type === "Identifier" && callee.name === "fetch") {
     let targetArg = unwrapExpr(args[0]);
     let optsArg = args[1];
-    if (
+    let targetScope = callScope;
+    if (targetArg && targetArg.type === "Identifier") {
+      const b = callScope ? callScope.getBinding(targetArg.name) : null;
+      let initNode = null;
+      let initScope = callScope;
+      if (b && b.path && b.path.isVariableDeclarator() && b.path.node.init) {
+        initNode = unwrapExpr(b.path.node.init);
+        initScope = b.path.scope;
+      } else if ((tables.varDefCounts.get(targetArg.name) || 0) <= 1 && tables.uniqueVarInits.has(targetArg.name)) {
+        const u = tables.uniqueVarInits.get(targetArg.name);
+        initNode = unwrapExpr(u.node);
+        initScope = u.scope;
+      }
+      if (initNode && initNode.type === "NewExpression" && initNode.callee.type === "Identifier" && initNode.callee.name === "Request") {
+        targetArg = unwrapExpr(initNode.arguments[0]);
+        optsArg = initNode.arguments[1] || optsArg;
+        targetScope = initScope;
+      }
+    } else if (
       targetArg &&
       targetArg.type === "NewExpression" &&
       targetArg.callee.type === "Identifier" &&
@@ -1389,8 +1573,9 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
       optsArg = targetArg.arguments[1] || optsArg;
       targetArg = targetArg.arguments[0];
     }
-    const resolved = resolveExpr(targetArg);
-    const opts = extractFromOptionsObject(optsArg);
+    const resolved = resolveExpr(targetArg, paramEnv, targetScope);
+    const opts = extractFromOptionsObject(optsArg, paramEnv, targetScope);
+    collectUrlSearchVarKeys(targetArg, targetScope, opts.queryFields);
     return {
       isSink: true,
       calleeName: "fetch",
@@ -1404,6 +1589,31 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     };
   }
 
+  // 1b) $fetch / ofetch / useFetch / ky.create() / ofetch.create() direct calls
+  if (
+    callee.type === "Identifier" &&
+    (callee.name === "$fetch" ||
+      callee.name === "ofetch" ||
+      callee.name === "useFetch" ||
+      tables.optionsClientInstances.has(callee.name))
+  ) {
+    const inst = tables.optionsClientInstances.get(callee.name);
+    const resolved = resolveExpr(args[0], paramEnv, callScope);
+    const opts = extractFromOptionsObject(args[1], paramEnv, callScope);
+    collectUrlSearchVarKeys(args[0], callScope, opts.queryFields);
+    return {
+      isSink: true,
+      calleeName: callee.name,
+      resolved,
+      targetArg: args[0],
+      method: opts.method || "GET",
+      baseURL: opts.baseURL || (inst ? inst.baseURL : ""),
+      fields: opts.fields,
+      queryFields: opts.queryFields,
+      payloadArg: null,
+    };
+  }
+
   // 2) axios(cfg) or axios(url, cfg) — including store-hosted axiosInstance (`const o = t().axiosInstance; o(cfg)`)
   const directAxios = resolveAxiosCallee(callee, callScope);
   if (directAxios) {
@@ -1411,6 +1621,7 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     const firstArg = unwrapExpr(args[0]);
     const cfgOpts = extractFromOptionsObject(firstArg);
     if (cfgOpts.urlExpr) {
+      collectUrlSearchVarKeys(cfgOpts.urlExpr, cfgOpts.urlScope || callScope, cfgOpts.queryFields);
       return {
         isSink: true,
         calleeName: callee.name,
@@ -1424,6 +1635,7 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
       };
     }
     const opts = extractFromOptionsObject(args[1]);
+    collectUrlSearchVarKeys(args[0], callScope, opts.queryFields);
     return {
       isSink: true,
       calleeName: callee.name,
@@ -1451,6 +1663,7 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     const opts = extractFromOptionsObject(args[cfgIdx]);
     opts.fields.forEach((f) => fields.add(f));
     opts.queryFields.forEach((f) => queryFields.add(f));
+    collectUrlSearchVarKeys(args[0], callScope, queryFields);
     return {
       isSink: true,
       calleeName: `${info.client}.${info.method.toLowerCase()}`,
@@ -1469,18 +1682,27 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     const tail = chain[chain.length - 1];
     const tailLower = tail.toLowerCase();
     const root = chain[0];
+    const ownerChain = chain.slice(0, -1).join(".");
     const rootAxios = callee.type === "MemberExpression" ? resolveAxiosCallee(callee.object, callScope) : null;
+    const optClient = tables.optionsClientInstances.get(root);
+    const isClientRoot =
+      root === "axios" ||
+      root === "ky" ||
+      root === "superagent" ||
+      root === "got" ||
+      root === "ofetch" ||
+      root === "$fetch" ||
+      Boolean(optClient) ||
+      tables.axiosInstances.has(root) ||
+      ownerChain === "this.http" ||
+      ownerChain === "this.httpClient" ||
+      ownerChain === "this.$http" ||
+      ownerChain === "this.axios" ||
+      ownerChain === "this.$axios" ||
+      ownerChain === "this.api";
 
-    if (
-      (rootAxios ||
-        root === "axios" ||
-        tables.axiosInstances.has(root) ||
-        chain.join(".") === "this.http" ||
-        chain.join(".") === "this.axios" ||
-        tailLower === "request") &&
-      (HTTP_METHODS.has(tailLower) || tailLower === "request")
-    ) {
-      const base = (rootAxios && rootAxios.baseURL) || tables.axiosInstances.get(root) || "";
+    if ((rootAxios || isClientRoot || tailLower === "request") && (HTTP_METHODS.has(tailLower) || tailLower === "request")) {
+      const base = (rootAxios && rootAxios.baseURL) || tables.axiosInstances.get(root) || (optClient && optClient.baseURL) || "";
       const a0 = unwrapExpr(args[0]);
       if (
         tailLower === "request" &&
@@ -1488,6 +1710,7 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
           (a0 && a0.type === "Identifier" && tables.objectExprNodes.has(a0.name)))
       ) {
         const opts = extractFromOptionsObject(a0);
+        collectUrlSearchVarKeys(opts.urlExpr, opts.urlScope || callScope, opts.queryFields);
         return {
           isSink: true,
           calleeName: chain.join("."),
@@ -1502,16 +1725,23 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
       }
       const method = HTTP_METHODS.has(tailLower) ? tailLower.toUpperCase() : "GET";
       const hasBody = method === "POST" || method === "PUT" || method === "PATCH";
+      const isOptionsAsSecondArg =
+        root === "ky" ||
+        root === "got" ||
+        root === "ofetch" ||
+        root === "$fetch" ||
+        Boolean(optClient);
       const fields = new Set();
       const queryFields = new Set();
-      const payloadArg = hasBody ? args[1] : null;
-      if (hasBody && args[1]) {
-        tables.extractPayloadKeys(args[1], paramEnv, callScope).bodyFields.forEach((f) => fields.add(f));
+      const payloadArg = !isOptionsAsSecondArg && hasBody ? args[1] : null;
+      if (payloadArg) {
+        tables.extractPayloadKeys(payloadArg, paramEnv, callScope).bodyFields.forEach((f) => fields.add(f));
       }
-      const cfgIdx = hasBody ? 2 : 1;
+      const cfgIdx = isOptionsAsSecondArg ? 1 : (hasBody ? 2 : 1);
       const opts = extractFromOptionsObject(args[cfgIdx]);
       opts.fields.forEach((f) => fields.add(f));
       opts.queryFields.forEach((f) => queryFields.add(f));
+      collectUrlSearchVarKeys(args[0], callScope, queryFields);
       return {
         isSink: true,
         calleeName: chain.join("."),
@@ -1710,7 +1940,7 @@ function enclosingNamedFunction(path, fnKeyByFnNode) {
 
 function analyzeJs(input) {
   const code = typeof input.code === "string" ? input.code : "";
-  const maxStringRefs = typeof input.maxStringRefs === "number" ? input.maxStringRefs : 300;
+  const maxStringRefs = typeof input.maxStringRefs === "number" ? input.maxStringRefs : 2000;
   const knownPrefixes = normalizeKnownPrefixes(input.knownPrefixes);
   const ast = parseSource(code);
   const tables = collectSymbolTables(ast);
@@ -1770,6 +2000,101 @@ function analyzeJs(input) {
     }
   }
 
+  function joinRoutePath(parent, child) {
+    const c = String(child || "").trim();
+    if (!c || c === "*") return "";
+    if (c.startsWith("/") || /^https?:\/\//i.test(c)) return c;
+    const p = String(parent || "").trim();
+    if (!p) return c.startsWith("/") ? c : `/${c}`;
+    if (p === "/") return `/${c.replace(/^\/+/, "")}`;
+    return `${p.replace(/\/+$/, "")}/${c.replace(/^\/+/, "")}`;
+  }
+
+  const visitedRouterObjs = new WeakSet();
+
+  function emitRouterPathString(rawPath, locNode) {
+    if (!rawPath || !looksLikeEndpointString(rawPath)) return;
+    const loc = locFromNode(locNode, code);
+    const key = `${rawPath}@${loc.line}:${loc.col}`;
+    if (seenStrings.has(key)) return;
+    seenStrings.add(key);
+    strings.push({
+      ref_kind: "STRING",
+      method: "GET",
+      raw_target: rawPath,
+      base_url: "",
+      fields: [],
+      query_fields: parseQueryKeys(rawPath),
+      callee: "router-nested",
+      confidence: "medium",
+      ...loc,
+    });
+  }
+
+  function emitManifestRoute(rawPath, locNode) {
+    if (typeof rawPath !== "string") return;
+    const s = rawPath.trim();
+    if (s.length < 2 || s.length > 300 || !s.startsWith("/") || s.startsWith("//")) return;
+    if (/[\s\r\n\t"'<>\\`]/.test(s)) return;
+    if (/^\/[a-zA-Z]$/.test(s) || /^\/(?:_app|_error|_document)(?:$|\/)/.test(s)) return;
+    if (/\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot)(?:\?|$)/i.test(s)) return;
+    const loc = locFromNode(locNode, code);
+    const key = `${s}@${loc.line}:${loc.col}`;
+    if (seenStrings.has(key)) return;
+    seenStrings.add(key);
+    strings.push({
+      ref_kind: "STRING",
+      method: "GET",
+      raw_target: s,
+      base_url: "",
+      fields: [],
+      query_fields: parseQueryKeys(s),
+      callee: "next[buildManifest]",
+      confidence: "medium",
+      ...loc,
+    });
+  }
+
+  function collectNestedRoutes(objNode, parentPrefix = "", depth = 0) {
+    if (!objNode || objNode.type !== "ObjectExpression" || depth > 6) return;
+    if (visitedRouterObjs.has(objNode)) return;
+
+    let pathProp = null;
+    let childrenProp = null;
+    for (const prop of objNode.properties || []) {
+      if (prop.type !== "ObjectProperty") continue;
+      const k = getPropName(prop.key);
+      if (k === "path") pathProp = prop;
+      else if (k === "children") childrenProp = prop;
+    }
+    if (!pathProp && !childrenProp) return;
+    visitedRouterObjs.add(objNode);
+
+    let curPrefix = parentPrefix;
+    if (pathProp) {
+      const pv = unwrapExpr(pathProp.value);
+      if (pv && pv.type === "StringLiteral") {
+        const combined = joinRoutePath(parentPrefix, pv.value);
+        if (combined) {
+          curPrefix = combined;
+          if (depth > 0) emitRouterPathString(combined, pv);
+        }
+      }
+    }
+
+    if (childrenProp) {
+      const cv = unwrapExpr(childrenProp.value);
+      if (cv && cv.type === "ArrayExpression") {
+        for (const el of cv.elements || []) {
+          const elU = unwrapExpr(el);
+          if (elU && elU.type === "ObjectExpression") {
+            collectNestedRoutes(elU, curPrefix, depth + 1);
+          }
+        }
+      }
+    }
+  }
+
   const directSinks = [];
   const callSitesByCallee = new Map();
 
@@ -1781,6 +2106,29 @@ function analyzeJs(input) {
 
       const sink = analyzeSinkCall(path.node, tables, null, scopeRoot, path.scope);
       if (sink.isSink) {
+        let chainPath = path;
+        for (let step = 0; step < 5; step++) {
+          if (
+            !chainPath.parentPath ||
+            !chainPath.parentPath.isMemberExpression() ||
+            !chainPath.parentPath.parentPath ||
+            !chainPath.parentPath.parentPath.isCallExpression()
+          ) {
+            break;
+          }
+          const chCall = chainPath.parentPath.parentPath.node;
+          const chProp = getPropName(chainPath.parentPath.node.property);
+          if (chProp === "send" && chCall.arguments[0]) {
+            tables
+              .extractPayloadKeys(chCall.arguments[0], null, chainPath.parentPath.parentPath.scope)
+              .bodyFields.forEach((f) => sink.fields.add(f));
+          } else if (chProp === "query" && chCall.arguments[0]) {
+            tables
+              .extractPayloadKeys(chCall.arguments[0], null, chainPath.parentPath.parentPath.scope)
+              .bodyFields.forEach((f) => sink.queryFields.add(f));
+          }
+          chainPath = chainPath.parentPath.parentPath;
+        }
         markTargetStrings(sink.targetArg);
         directSinks.push({
           callNode: path.node,
@@ -1920,10 +2268,30 @@ function analyzeJs(input) {
             if (targetOrig && targetOrig.type === "StringLiteral" && targetOrig.value === "*") {
               addSastHint(path.node, "postmessage_wildcard_target", "medium", 'postMessage(..., "*") 와일드카드 전송', "민감 데이터가 임의의 수신 창으로 노출될 수 있습니다.");
             }
-          } else if ((fullChain === "location.assign" || fullChain === "location.replace" || fullChain === "window.location.assign" || fullChain === "window.location.replace" || fullChain === "window.open") && callArgs[0] && !isPureLiteral(callArgs[0])) {
-            const snip = makeSnippet(code, callArgs[0]);
-            const sev = REDIRECT_SOURCE_RE.test(snip) ? "high" : "medium";
-            addSastHint(path.node, "open_redirect_sink", sev, `동적 내비게이션/리다이렉트: ${fullChain}()`, "URL 파라미터나 사용자 입력이 목적지 URL로 전달되면 Open Redirect가 발생할 수 있습니다.");
+          } else if (fullChain === "location.assign" || fullChain === "location.replace" || fullChain === "window.location.assign" || fullChain === "window.location.replace" || fullChain === "window.open") {
+            if (callArgs[0] && !isPureLiteral(callArgs[0])) {
+              const snip = makeSnippet(code, callArgs[0]);
+              const sev = REDIRECT_SOURCE_RE.test(snip) ? "high" : "medium";
+              addSastHint(path.node, "open_redirect_sink", sev, `동적 내비게이션/리다이렉트: ${fullChain}()`, "URL 파라미터나 사용자 입력이 목적지 URL로 전달되면 Open Redirect가 발생할 수 있습니다.");
+            }
+            const navEv = callArgs[0] ? tables.evalSimpleExpr(callArgs[0], path.scope) : null;
+            if (navEv && navEv.value && looksLikeEndpointString(navEv.value)) {
+              markTargetStrings(callArgs[0]);
+              emitSinkRef(
+                {
+                  resolved: navEv,
+                  method: "GET",
+                  baseURL: "",
+                  fields: new Set(),
+                  queryFields: new Set(),
+                  calleeName: fullChain,
+                },
+                path.node,
+                [],
+                "medium",
+                path.node.start
+              );
+            }
           } else if ((fullChain === "localStorage.setItem" || fullChain === "sessionStorage.setItem") && callArgs[0]) {
             const kNode = unwrapExpr(callArgs[0]);
             if (kNode && kNode.type === "StringLiteral" && TOKEN_KEY_RE.test(kNode.value)) {
@@ -1931,6 +2299,30 @@ function analyzeJs(input) {
             }
           } else if (tailProp === "html" && callArgs[0] && !isPureLiteral(callArgs[0]) && callee.object && callee.object.type === "CallExpression" && callee.object.callee && callee.object.callee.name === "$") {
             addSastHint(path.node, "dom_xss_sink", "medium", "jQuery .html() 동적 DOM 삽입", "사용자 입력이 $(...).html()에 전달되면 DOM XSS가 발생할 수 있습니다.");
+          }
+        }
+        if ((tailProp === "attr" || tailProp === "prop") && callArgs.length >= 2) {
+          const arg0 = unwrapExpr(callArgs[0]);
+          if (arg0 && arg0.type === "StringLiteral" && arg0.value.toLowerCase() === "action") {
+            const actEv = tables.evalSimpleExpr(callArgs[1], path.scope);
+            if (actEv && actEv.value && looksLikeEndpointString(actEv.value)) {
+              markTargetStrings(callArgs[1]);
+              emitSinkRef(
+                {
+                  refKind: actEv.dynamic ? "TEMPLATE" : "FORM",
+                  resolved: actEv,
+                  method: "POST",
+                  baseURL: "",
+                  fields: new Set(),
+                  queryFields: new Set(),
+                  calleeName: `$.${tailProp}(action)`,
+                },
+                path.node,
+                [],
+                "high",
+                path.node.start
+              );
+            }
           }
         }
       }
@@ -1960,10 +2352,30 @@ function analyzeJs(input) {
             addSastHint(path.node, "dom_cookie_write", "medium", "클라이언트 JS document.cookie 쓰기", "JS에서 쿠키를 설정하면 HttpOnly 플래그를 부여할 수 없으며, 입력 검증 누락 시 쿠키 인젝션 위험이 있습니다.");
           } else if (full === "document.domain") {
             addSastHint(path.node, "dom_domain_relax", "medium", "document.domain SOP 완화 설정", "서브도메인 간 동일 출처 정책(SOP) 경계가 약화됩니다.");
-          } else if ((full === "location.href" || full === "window.location.href" || full === "document.location.href" || full === "window.location" || full === "document.location") && !isPureLiteral(right)) {
-            const snip = makeSnippet(code, right);
-            const sev = REDIRECT_SOURCE_RE.test(snip) ? "high" : "medium";
-            addSastHint(path.node, "open_redirect_sink", sev, `동적 리다이렉트 대입: ${full}`, "외부 입력이 location 대입으로 흐르면 Open Redirect / javascript: XSS 위험이 있습니다.");
+          } else if (full === "location.href" || full === "window.location.href" || full === "document.location.href" || full === "window.location" || full === "document.location") {
+            if (!isPureLiteral(right)) {
+              const snip = makeSnippet(code, right);
+              const sev = REDIRECT_SOURCE_RE.test(snip) ? "high" : "medium";
+              addSastHint(path.node, "open_redirect_sink", sev, `동적 리다이렉트 대입: ${full}`, "외부 입력이 location 대입으로 흐르면 Open Redirect / javascript: XSS 위험이 있습니다.");
+            }
+            const locEv = tables.evalSimpleExpr(right, path.scope);
+            if (locEv && locEv.value && looksLikeEndpointString(locEv.value)) {
+              markTargetStrings(right);
+              emitSinkRef(
+                {
+                  resolved: locEv,
+                  method: "GET",
+                  baseURL: "",
+                  fields: new Set(),
+                  queryFields: new Set(),
+                  calleeName: full,
+                },
+                path.node,
+                [],
+                "medium",
+                path.node.start
+              );
+            }
           } else if (full === "window.onmessage" || full === "onmessage") {
             const hasCheck = handlerChecksOrigin(right);
             addSastHint(
@@ -1977,16 +2389,105 @@ function analyzeJs(input) {
             addSastHint(path.node, "token_storage", "medium", `브라우저 스토리지 토큰 대입: ${full}`, "XSS 발생 시 스토리지에 저장된 토큰이 탈취될 수 있습니다.");
           }
         }
-      } else if (left.type === "Identifier" && left.name === "location" && !isPureLiteral(right)) {
-        const snip = makeSnippet(code, right);
-        const sev = REDIRECT_SOURCE_RE.test(snip) ? "high" : "medium";
-        addSastHint(path.node, "open_redirect_sink", sev, "동적 location 대입", "Open Redirect 가능성을 점검하세요.");
+        if (!left.computed && prop === "action") {
+          const ev = tables.evalSimpleExpr(right, path.scope);
+          if (ev && ev.value && looksLikeEndpointString(ev.value)) {
+            markTargetStrings(right);
+            emitSinkRef(
+              {
+                refKind: ev.dynamic ? "TEMPLATE" : "FORM",
+                resolved: ev,
+                method: "POST",
+                baseURL: "",
+                fields: new Set(),
+                queryFields: new Set(),
+                calleeName: "*.action=",
+              },
+              path.node,
+              [],
+              "high",
+              path.node.start
+            );
+          }
+        }
+      } else if (left.type === "Identifier" && left.name === "location") {
+        if (!isPureLiteral(right)) {
+          const snip = makeSnippet(code, right);
+          const sev = REDIRECT_SOURCE_RE.test(snip) ? "high" : "medium";
+          addSastHint(path.node, "open_redirect_sink", sev, "동적 location 대입", "Open Redirect 가능성을 점검하세요.");
+        }
+        const locEv = tables.evalSimpleExpr(right, path.scope);
+        if (locEv && locEv.value && looksLikeEndpointString(locEv.value)) {
+          markTargetStrings(right);
+          emitSinkRef(
+            {
+              resolved: locEv,
+              method: "GET",
+              baseURL: "",
+              fields: new Set(),
+              queryFields: new Set(),
+              calleeName: "location",
+            },
+            path.node,
+            [],
+            "medium",
+            path.node.start
+          );
+        }
       }
     },
     NewExpression(path) {
       const c = unwrapExpr(path.node.callee);
       if (c && c.type === "Identifier" && c.name === "Function") {
         addSastHint(path.node, "code_eval_sink", "high", "동적 new Function() 생성", "문자열을 코드로 컴파일하는 싱크입니다.");
+      } else if (c && c.type === "Identifier" && (c.name === "WebSocket" || c.name === "EventSource") && path.node.arguments[0]) {
+        const ev = tables.evalSimpleExpr(path.node.arguments[0], path.scope);
+        if (ev && ev.value && (/^wss?:\/\//i.test(ev.value) || looksLikeEndpointString(ev.value))) {
+          markTargetStrings(path.node.arguments[0]);
+          emitSinkRef(
+            {
+              resolved: ev,
+              method: "GET",
+              baseURL: "",
+              fields: new Set(),
+              queryFields: new Set(),
+              calleeName: `new ${c.name}`,
+            },
+            path.node,
+            [],
+            "high",
+            path.node.start
+          );
+        }
+      }
+    },
+    ObjectExpression(path) {
+      collectNestedRoutes(path.node, "", 0);
+      const props = path.node.properties || [];
+      let hasSortedPages = false;
+      for (const prop of props) {
+        if (prop.type !== "ObjectProperty") continue;
+        if (getPropName(prop.key) === "sortedPages") {
+          const arr = unwrapExpr(prop.value);
+          if (arr && arr.type === "ArrayExpression") {
+            hasSortedPages = true;
+            for (const el of arr.elements || []) {
+              const u = unwrapExpr(el);
+              if (u && u.type === "StringLiteral") {
+                emitManifestRoute(u.value, u);
+              }
+            }
+          }
+        }
+      }
+      if (hasSortedPages) {
+        for (const prop of props) {
+          if (prop.type !== "ObjectProperty") continue;
+          const kName = getPropName(prop.key);
+          if (kName && kName.startsWith("/")) {
+            emitManifestRoute(kName, prop.key);
+          }
+        }
       }
     },
     JSXAttribute(path) {
@@ -2019,7 +2520,7 @@ function analyzeJs(input) {
         return;
       }
       totalStringCandidates += 1;
-      if (strings.length >= maxStringRefs) {
+      if (maxStringRefs > 0 && strings.length >= maxStringRefs) {
         limited = true;
         return;
       }
@@ -2050,7 +2551,7 @@ function analyzeJs(input) {
     if (typeof sinkCallStart === "number") {
       resolvedSinkOffsets.add(sinkCallStart);
     }
-    const kind = sinkInfo.resolved.dynamic ? "TEMPLATE" : "CALL";
+    const kind = sinkInfo.refKind || (sinkInfo.resolved.dynamic ? "TEMPLATE" : "CALL");
     const loc = locFromNode(nodeForLoc, code);
     const fields = new Set([...sinkInfo.fields, ...callerFields]);
     const qFields = new Set([...sinkInfo.queryFields, ...parseQueryKeys(rawTarget)]);
@@ -2102,6 +2603,7 @@ function analyzeJs(input) {
   const MAX_BFS_TASKS = 8000;
   let bfsTasksProcessed = 0;
   const propagatedCallers = new Set();
+  const supersededDirectRefs = new Set();
   let frontier = [];
   let frameSeq = 0;
 
@@ -2245,6 +2747,16 @@ function analyzeJs(input) {
             hop === 1 ? "high" : "medium",
             entry.sinkCallNode.start
           );
+          if (currentEmitted && entry.directRef && entry.directRef.ref_kind === "TEMPLATE") {
+            const rawDirectPath = String(entry.directRef.raw_target || "").split("?")[0];
+            const resolvedPath = String(reEvaluated.resolved.value || "").split("?")[0];
+            const hasNonSegmentPlaceholder = /(?:^|[^/])\$\{/.test(rawDirectPath);
+            const addedPathSegments =
+              resolvedPath.split("/").length > rawDirectPath.split("/").length;
+            if (hasNonSegmentPlaceholder || addedPathSegments) {
+              supersededDirectRefs.add(entry.directRef);
+            }
+          }
         }
       }
 
@@ -2296,15 +2808,16 @@ function analyzeJs(input) {
     });
   }
 
+  const finalRefs = refs.filter((r) => !supersededDirectRefs.has(r));
   const finalStrings = strings.filter((s) => !sinkStringOffsets.has(s.start_offset));
 
   return {
-    refs,
+    refs: finalRefs,
     strings: finalStrings,
     sast_hints: sastHints,
     unresolved_sinks: unresolvedSinks,
     stats: {
-      ref_count: refs.length,
+      ref_count: finalRefs.length,
       string_count: finalStrings.length,
       sast_count: sastHints.length,
       unresolved_sink_count: unresolvedSinks.length,

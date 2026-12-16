@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 const {
   UPLOAD_CONCURRENCY,
   RECORD_TIMEOUT_MS,
+  DEFAULT_SERVER_URL,
   validateProjectId,
   formatProjectOptionLabel,
   pickSelectedProjectId,
@@ -18,6 +19,7 @@ const {
   siteDomain,
   inCaptureScope,
   createUploadQueue,
+  stopCaptureSession,
   RequestTracker,
   WebSocketTracker,
 } = require("../../chrome-capture-extension/worker.js");
@@ -368,4 +370,139 @@ test("SPA navigation boundary resets previous menu and blocks nav trigger leakag
   assert.equal(docUrlOverride.page_url, "https://www.example.co.kr/ko/company/history");
   assert.equal(docUrlOverride.menu_name, "");
   assert.equal(docUrlOverride.trigger_label, "페이지 로드");
+});
+
+test("DEFAULT_SERVER_URL uses default port 9000", () => {
+  assert.equal(DEFAULT_SERVER_URL, "http://127.0.0.1:9000");
+});
+
+test("uploadQueue.drain aborts stalled in-flight and queued uploads on timeout", async () => {
+  let abortedCount = 0;
+  const queue = createUploadQueue({
+    concurrency: 1,
+    timeoutMs: 5000,
+    uploader: (_payload, { signal }) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          abortedCount += 1;
+          reject(new Error("aborted"));
+        });
+      }),
+  });
+
+  const p1 = queue.enqueue({ id: 1 }).catch((err) => err);
+  const p2 = queue.enqueue({ id: 2 }).catch((err) => err);
+
+  const drainRes = await queue.drain({ maxWaitMs: 40, abortOnTimeout: true });
+  assert.equal(drainRes.timedOut, true);
+  await Promise.all([p1, p2]);
+  assert.equal(abortedCount, 1);
+  assert.equal(queue.stats().active, 0);
+  assert.equal(queue.stats().queued, 0);
+});
+
+test("stopCaptureSession stops cleanly when server is down (Failed to fetch)", async () => {
+  const state = {
+    status: "active",
+    tabId: 77,
+    sessionId: "sess-1",
+    browserToken: "tok-1",
+    lastError: "",
+  };
+  let detachedTab = null;
+  let cleared = false;
+  let saved = false;
+  const queue = createUploadQueue({
+    concurrency: 1,
+    timeoutMs: 5000,
+    uploader: (_payload, { signal }) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+  });
+  const stalled = queue.enqueue({ id: 1 }).catch(() => {});
+
+  const res = await stopCaptureSession({
+    state,
+    drainMaxWaitMs: 25,
+    clearLocalContext: () => {
+      cleared = true;
+    },
+    detachDebugger: async (tabId) => {
+      detachedTab = tabId;
+    },
+    uploadQueue: queue,
+    stopRemoteSession: async () => {
+      throw new TypeError("Failed to fetch");
+    },
+    saveState: async () => {
+      saved = true;
+    },
+  });
+  await stalled;
+
+  assert.equal(res.ok, true);
+  assert.equal(cleared, true);
+  assert.equal(detachedTab, 77);
+  assert.equal(saved, true);
+  assert.equal(state.status, "stopped");
+  assert.equal(state.tabId, null);
+  assert.equal(state.sessionId, null);
+  assert.equal(state.browserToken, null);
+  assert.match(state.lastError, /서버 연결이 끊겨 로컬 캡처만 중지했습니다/);
+  assert.match(state.lastError, /Failed to fetch/);
+});
+
+test("stopCaptureSession stops cleanly when server restarted (HTTP 404)", async () => {
+  const state = {
+    status: "paused",
+    tabId: null,
+    sessionId: "sess-old",
+    browserToken: "tok-old",
+    lastError: "",
+  };
+  let saved = false;
+
+  const res = await stopCaptureSession({
+    state,
+    stopRemoteSession: async () => {
+      throw new Error("HTTP 404: Session not found");
+    },
+    saveState: async () => {
+      saved = true;
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(saved, true);
+  assert.equal(state.status, "stopped");
+  assert.equal(state.sessionId, null);
+  assert.equal(state.browserToken, null);
+  assert.match(state.lastError, /HTTP 404/);
+});
+
+test("stopCaptureSession clears lastError when remote /stop succeeds cleanly", async () => {
+  const state = {
+    status: "active",
+    tabId: 12,
+    sessionId: "sess-ok",
+    browserToken: "tok-ok",
+    lastError: "이전 경고",
+  };
+  let stoppedSid = "";
+
+  const res = await stopCaptureSession({
+    state,
+    detachDebugger: async () => {},
+    uploadQueue: createUploadQueue({ concurrency: 1, timeoutMs: 1000, uploader: async () => ({ ok: true }) }),
+    stopRemoteSession: async (sid) => {
+      stoppedSid = sid;
+    },
+    saveState: async () => {},
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(stoppedSid, "sess-ok");
+  assert.equal(state.status, "stopped");
+  assert.equal(state.lastError, "");
 });

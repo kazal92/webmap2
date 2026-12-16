@@ -1,4 +1,5 @@
 import { TRIAGE_TAG_LABELS, buildCytoscapeElements } from "./format.js";
+import { attachHorizontalSplitter } from "./splitter.js";
 import { state } from "./state.js";
 
 function getCyStyle(isLight) {
@@ -291,6 +292,7 @@ export function initGraph({
   let cy = null;
   let canvasHost = null;
   let detailHost = null;
+  let nodeListHost = null;
   let searchCountEl = null;
   let focusBtnTop = null;
 
@@ -471,6 +473,106 @@ export function initGraph({
 
     bar.append(left, actions);
     detailHost.appendChild(bar);
+    renderNodeList();
+  }
+
+  function renderNodeList() {
+    if (!nodeListHost) return;
+    nodeListHost.textContent = "";
+    if (!cy) return;
+
+    const nodes = [];
+    cy.nodes().forEach((el) => {
+      nodes.push({
+        data: el.data(),
+        matched: el.hasClass("search-hit"),
+        dimmed: el.hasClass("search-dim"),
+      });
+    });
+
+    const kindRank = { finding: 0, route: 1, page: 2, script: 3, origin: 4 };
+    nodes.sort((a, b) => {
+      if (a.matched !== b.matched) return a.matched ? -1 : 1;
+      const ka = kindRank[a.data.kind] ?? 5;
+      const kb = kindRank[b.data.kind] ?? 5;
+      if (ka !== kb) return ka - kb;
+      return (Number(b.data.triage_score || 0) - Number(a.data.triage_score || 0)) ||
+        String(a.data.raw_label || a.data.label || "").localeCompare(
+          String(b.data.raw_label || b.data.label || "")
+        );
+    });
+
+    const card = document.createElement("div");
+    card.className = "card graph-node-list-card";
+
+    const head = document.createElement("div");
+    head.className = "card-header";
+    const hTitle = document.createElement("div");
+    hTitle.className = "card-title";
+    hTitle.textContent = `표시 노드 (${nodes.length})`;
+    head.appendChild(hTitle);
+    card.appendChild(head);
+
+    const list = document.createElement("div");
+    list.className = "graph-node-list";
+    const selectedId = state.graphSelectedNode?.id || "";
+
+    const shown = nodes.slice(0, 120);
+    for (const item of shown) {
+      const n = item.data;
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "graph-node-row";
+      if (n.id === selectedId) row.classList.add("selected");
+      if (item.dimmed) row.classList.add("dimmed");
+
+      const badge = document.createElement("span");
+      const kindMap = {
+        origin: ["Origin", "src-CALL"],
+        page: ["화면", "st-2xx"],
+        script: ["JS", "tag-UNINVOKED"],
+        finding: ["단서", `sev-${n.severity || "medium"}`],
+        route: [n.method || "API", (n.triage_score || 0) >= 50 ? "sev-high" : "src-HTTP"],
+      };
+      const [kLabel, kClass] = kindMap[n.kind] || ["노드", "src-STRING"];
+      badge.className = `badge ${kClass}`;
+      badge.textContent = kLabel;
+
+      const txt = document.createElement("span");
+      txt.className = "graph-node-label";
+      txt.textContent = n.raw_label || n.path_template || n.page_path || n.origin || n.label || n.id;
+      txt.title = n.url || txt.textContent;
+
+      row.append(badge, txt);
+      if (n.kind === "route" && Number(n.triage_score || 0) > 0) {
+        const sc = document.createElement("span");
+        sc.className = "badge tag-score";
+        sc.textContent = String(n.triage_score);
+        row.appendChild(sc);
+      }
+
+      row.addEventListener("click", () => {
+        if (!cy) return;
+        const target = cy.getElementById(n.id);
+        if (!target || target.length === 0) return;
+        cy.nodes().unselect();
+        target.select();
+        state.graphSelectedNode = target.data();
+        cy.animate({ center: { eles: target } }, { duration: 150 });
+        renderDetailBar();
+      });
+      list.appendChild(row);
+    }
+
+    if (nodes.length > shown.length) {
+      const more = document.createElement("div");
+      more.className = "graph-node-more";
+      more.textContent = `상위 ${shown.length}개 표시 중 (총 ${nodes.length}개 — 검색으로 필터링하세요)`;
+      list.appendChild(more);
+    }
+
+    card.appendChild(list);
+    nodeListHost.appendChild(card);
   }
 
   function applySearchOnly() {
@@ -514,6 +616,7 @@ export function initGraph({
     if (searchCountEl) {
       searchCountEl.textContent = q ? `검색 일치: ${hits}개` : "";
     }
+    renderNodeList();
   }
 
   function rebuildCanvas() {
@@ -836,20 +939,53 @@ export function initGraph({
       return;
     }
 
+    const split = document.createElement("div");
+    split.className = "graph-split";
+
+    const sidePane = document.createElement("aside");
+    sidePane.className = "graph-side-pane";
+
+    detailHost = document.createElement("div");
+    nodeListHost = document.createElement("div");
+    sidePane.append(detailHost, nodeListHost);
+
+    const splitterEl = document.createElement("div");
+    splitterEl.className = "panel-splitter";
+
+    const canvasWrap = document.createElement("div");
+    canvasWrap.className = "graph-canvas-wrap";
+
     canvasHost = document.createElement("div");
     canvasHost.className = "graph-canvas";
     canvasHost.id = "cyGraphCanvas";
-    panel.appendChild(canvasHost);
+    canvasWrap.appendChild(canvasHost);
 
-    detailHost = document.createElement("div");
-    panel.appendChild(detailHost);
+    split.append(sidePane, splitterEl, canvasWrap);
+    panel.appendChild(split);
+
+    attachHorizontalSplitter({
+      container: split,
+      splitter: splitterEl,
+      cssVar: "--graph-side-width",
+      storageKey: "webmap2_graph_left_width",
+      defaultWidth: 320,
+      minWidth: 230,
+      maxWidth: 620,
+      reserveRight: 280,
+      onResize: () => {
+        if (cy) cy.resize();
+      },
+    });
+
     rebuildCanvas();
   }
 
-  function resize() {
+  function resize({ fit = false } = {}) {
     if (cy) {
       cy.resize();
-      cy.fit(undefined, 24);
+      if (fit) {
+        cy.fit(undefined, 24);
+      }
     }
   }
 

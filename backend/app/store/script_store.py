@@ -142,6 +142,72 @@ def get_script_in_project(conn: sqlite3.Connection, script_id: str) -> dict[str,
     }
 
 
+def extract_script_context(
+    script: dict[str, Any],
+    *,
+    line: int = 1,
+    start_offset: int = 0,
+    end_offset: int = 0,
+    radius: int = 15,
+) -> dict[str, Any]:
+    """Return ±radius source lines or a centered minified snippet window around a script match."""
+    safe_radius = max(1, min(50, int(radius)))
+    content = str(script.get("content") or "")
+    lines_raw = content.splitlines()
+    total_lines = len(lines_raw)
+    target_line = max(1, min(max(1, total_lines), int(line)))
+    safe_start = max(0, min(len(content), int(start_offset)))
+    safe_end = max(safe_start, min(len(content), int(end_offset)))
+
+    target_line_text = lines_raw[target_line - 1] if 1 <= target_line <= total_lines else ""
+    is_minified = len(target_line_text) > 1000 or (total_lines <= 3 and len(content) > 2000)
+
+    if is_minified:
+        if safe_start == 0 and target_line > 1 and total_lines > 0:
+            # Find character offset of target_line start
+            pos = 0
+            for idx in range(target_line - 1):
+                pos += len(lines_raw[idx]) + 1
+            safe_start = min(len(content), pos)
+            safe_end = min(len(content), safe_start + 80)
+        win_start = max(0, safe_start - 900)
+        win_end = min(len(content), max(safe_end, safe_start) + 900)
+        return {
+            "script_id": str(script.get("id") or ""),
+            "source_kind": str(script.get("source_kind") or "js"),
+            "is_minified": True,
+            "target_line": target_line,
+            "total_lines": total_lines,
+            "window_start": win_start,
+            "window_end": win_end,
+            "snippet_window": content[win_start:win_end],
+            "target_rel_start": max(0, safe_start - win_start),
+            "target_rel_end": max(0, safe_end - win_start),
+            "lines": [],
+        }
+
+    start_idx = max(0, target_line - 1 - safe_radius)
+    end_idx = min(total_lines, target_line + safe_radius)
+    ctx_lines = [
+        {
+            "line": idx + 1,
+            "text": lines_raw[idx],
+            "is_target": (idx + 1) == target_line,
+        }
+        for idx in range(start_idx, end_idx)
+    ]
+    return {
+        "script_id": str(script.get("id") or ""),
+        "source_kind": str(script.get("source_kind") or "js"),
+        "is_minified": False,
+        "target_line": target_line,
+        "total_lines": total_lines,
+        "start_line": start_idx + 1 if ctx_lines else 1,
+        "end_line": end_idx,
+        "lines": ctx_lines,
+    }
+
+
 def update_script_analysis(
     conn: sqlite3.Connection,
     script_id: str,
@@ -184,10 +250,10 @@ def clear_script_locations(conn: sqlite3.Connection, script_id: str) -> list[str
 
 
 def recompute_site_route_flags(conn: sqlite3.Connection, site_id: str) -> None:
-    """Recompute JS/HTML source flags & auto triage tags for `site_id`, preserving HTTP & reviews."""
+    """Recompute JS/HTML source flags & auto triage tags for `site_id`, preserving HTTP, SPA pages & reviews."""
     route_rows = conn.execute(
         """
-        SELECT id, path_template, method, has_http, last_status, params_json, tags_json
+        SELECT id, path_template, method, has_http, has_page, last_status, params_json, tags_json
         FROM chrome_routes
         WHERE site_id = ?
         """,
@@ -195,6 +261,7 @@ def recompute_site_route_flags(conn: sqlite3.Connection, site_id: str) -> None:
     ).fetchall()
     for r in route_rows:
         rid = str(r["id"])
+        has_page = bool(r["has_page"]) if "has_page" in r.keys() else False
         counts = conn.execute(
             """
             SELECT
@@ -210,7 +277,7 @@ def recompute_site_route_flags(conn: sqlite3.Connection, site_id: str) -> None:
         c_tpl = int(counts["c_tpl"] or 0)
         c_form = int(counts["c_form"] or 0)
         c_str = int(counts["c_str"] or 0)
-        if not r["has_http"] and (c_call + c_tpl + c_form + c_str) == 0:
+        if not r["has_http"] and not has_page and (c_call + c_tpl + c_form + c_str) == 0:
             conn.execute("DELETE FROM chrome_routes WHERE id = ?", (rid,))
         else:
             loc_rows = conn.execute(
@@ -279,6 +346,7 @@ def recompute_site_route_flags(conn: sqlite3.Connection, site_id: str) -> None:
                 has_template=c_tpl > 0,
                 has_form=c_form > 0,
                 has_string=c_str > 0,
+                has_page=has_page,
                 last_status=r["last_status"],
                 params=rebuilt_params,
             )

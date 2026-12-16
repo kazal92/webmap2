@@ -1,3 +1,5 @@
+import { copyTextToClipboard } from "./clipboard.js";
+import { renderMarkdownToElement } from "./markdown.js";
 import { state } from "./state.js";
 
 function makeMetricCard(label, value) {
@@ -48,7 +50,7 @@ export function initReport({ onLoadReport, onDownloadMd, onDownloadCsv, onToast 
     copyBtn.addEventListener("click", () => {
       const md = state.reportPreview?.markdown || "";
       if (!md) return;
-      navigator.clipboard?.writeText(md).then(
+      copyTextToClipboard(md).then(
         () => onToast(`Markdown 리포트(${md.length.toLocaleString()}자) 복사 완료`),
         () => onToast("복사 실패", true)
       );
@@ -143,22 +145,56 @@ export function initReport({ onLoadReport, onDownloadMd, onDownloadCsv, onToast 
     );
     panel.appendChild(metrics);
 
-    // 3. Markdown preview (safe textContent only)
+    // 3. Markdown preview (safe DOM render or raw .md toggle)
     const previewCard = document.createElement("div");
     previewCard.className = "card";
     const pHead = document.createElement("div");
     pHead.className = "card-header";
     const pTitle = document.createElement("div");
     pTitle.className = "card-title";
-    pTitle.textContent = `Markdown 미리보기 (${(state.reportPreview.markdown || "").length.toLocaleString()}자)`;
-    pHead.appendChild(pTitle);
+    pTitle.textContent = `Markdown 리포트 (${(state.reportPreview.markdown || "").length.toLocaleString()}자)`;
+
+    const modeGroup = document.createElement("div");
+    modeGroup.className = "view-seg-group";
+    const isRaw = state.reportViewMode === "raw";
+
+    const btnRendered = document.createElement("button");
+    btnRendered.type = "button";
+    btnRendered.className = `view-seg ${!isRaw ? "active" : ""}`;
+    btnRendered.textContent = "미리보기";
+    btnRendered.addEventListener("click", () => {
+      if (state.reportViewMode === "rendered") return;
+      state.reportViewMode = "rendered";
+      render();
+    });
+
+    const btnRaw = document.createElement("button");
+    btnRaw.type = "button";
+    btnRaw.className = `view-seg ${isRaw ? "active" : ""}`;
+    btnRaw.textContent = "원문(MD)";
+    btnRaw.addEventListener("click", () => {
+      if (state.reportViewMode === "raw") return;
+      state.reportViewMode = "raw";
+      render();
+    });
+
+    modeGroup.append(btnRendered, btnRaw);
+    pHead.append(pTitle, modeGroup);
     previewCard.appendChild(pHead);
 
-    const pre = document.createElement("pre");
-    pre.className = "code-box minified-wrap";
-    pre.style.maxHeight = "60vh";
-    pre.textContent = state.reportPreview.markdown || "";
-    previewCard.appendChild(pre);
+    const mdText = state.reportPreview.markdown || "";
+    if (isRaw) {
+      const pre = document.createElement("pre");
+      pre.className = "code-box minified-wrap";
+      pre.style.maxHeight = "64vh";
+      pre.textContent = mdText;
+      previewCard.appendChild(pre);
+    } else {
+      const box = document.createElement("div");
+      box.className = "md-preview-scroll";
+      box.appendChild(renderMarkdownToElement(mdText));
+      previewCard.appendChild(box);
+    }
     panel.appendChild(previewCard);
   }
 

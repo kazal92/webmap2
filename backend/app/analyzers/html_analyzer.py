@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from html.parser import HTMLParser
+import json
+import re
 from typing import Any
 
 from .js_parser import analyze_js_code
@@ -24,6 +26,12 @@ _VOID_HTML_TAGS = frozenset(
     {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 )
 _HIDDEN_HEADING_CLASSES = frozenset({"logo", "hide-txt", "sr-only", "visually-hidden", "blind", "a11y-hidden", "offscreen"})
+_INLINE_JS_STRING_RE = re.compile(r"""(?:'([^'\\]{2,300})'|"([^"\\]{2,300})")""")
+_JSON_SCRIPT_TYPES = frozenset({"application/json", "application/ld+json"})
+_HYDRATION_SCRIPT_IDS = frozenset({"__NEXT_DATA__", "__NUXT_DATA__"})
+_MAX_JSON_SCRIPT_BYTES = 512 * 1024
+_MAX_JSON_WALK_NODES = 4000
+_LEGACY_EXT_URL_RE = re.compile(r"\.(?:do|jsp|jspx|aspx|asp|php|action)(?:\?|$)", re.IGNORECASE)
 
 
 def _line_starts(text: str) -> list[int]:
@@ -52,8 +60,10 @@ class _WebMapHtmlParser(HTMLParser):
         self.html_text = html_text
         self.starts = _line_starts(html_text)
         self.forms: list[dict[str, Any]] = []
+        self.htmx_calls: list[dict[str, Any]] = []
         self.links: list[dict[str, Any]] = []
         self.inline_scripts: list[dict[str, Any]] = []
+        self.json_scripts: list[dict[str, Any]] = []
         self.sast_hints: list[dict[str, Any]] = []
         self.external_inputs: list[tuple[str, str]] = []  # (form_id, field_name)
         self.page_title: str = ""
@@ -74,6 +84,8 @@ class _WebMapHtmlParser(HTMLParser):
         self._button_form_entry: dict[str, Any] | None = None
         self._in_script = False
         self._script_is_js = False
+        self._script_is_json = False
+        self._script_id = ""
         self._script_has_src = False
         self._script_buf: list[str] = []
         self._script_tag_end_offset: int = 0
@@ -116,6 +128,91 @@ class _WebMapHtmlParser(HTMLParser):
                 or bool(classes & _HIDDEN_HEADING_CLASSES)
             )
             self._heading_tag_stack.append((t, is_hidden_child))
+
+        hx_end_pos: tuple[int, int] | None = None
+        for attr_name, http_method in (
+            ("hx-get", "GET"),
+            ("hx-post", "POST"),
+            ("hx-put", "PUT"),
+            ("hx-patch", "PATCH"),
+            ("hx-delete", "DELETE"),
+        ):
+            hx_url = attr_map.get(attr_name, "").strip()
+            if not hx_url:
+                continue
+            hx_fields: list[str] = []
+            hx_vals_raw = attr_map.get("hx-vals", "").strip()
+            if hx_vals_raw and not hx_vals_raw.startswith("js:"):
+                try:
+                    parsed_vals = json.loads(hx_vals_raw)
+                    if isinstance(parsed_vals, dict):
+                        hx_fields = sorted({str(k).strip() for k in parsed_vals.keys() if str(k).strip()})
+                except ValueError:
+                    pass
+            if hx_end_pos is None:
+                hx_end_pos = _line_col_for_offset(self.starts, end_off)
+            self.htmx_calls.append(
+                {
+                    "method": http_method,
+                    "url": hx_url,
+                    "fields": hx_fields,
+                    "attr": attr_name,
+                    "line": line,
+                    "col": col,
+                    "end_line": hx_end_pos[0],
+                    "end_col": hx_end_pos[1],
+                    "start_offset": start_off,
+                    "end_offset": end_off,
+                    "snippet": tag_text.strip()[:240],
+                }
+            )
+
+        existing_url_attrs = {attr_map.get("href", "").strip(), attr_map.get("action", "").strip()}
+        for data_attr in ("data-url", "data-action", "data-href", "data-endpoint"):
+            data_val = attr_map.get(data_attr, "").strip()
+            if not data_val or data_val in existing_url_attrs:
+                continue
+            existing_url_attrs.add(data_val)
+            if hx_end_pos is None:
+                hx_end_pos = _line_col_for_offset(self.starts, end_off)
+            self.links.append(
+                {
+                    "href": data_val,
+                    "callee": f"[{data_attr}]",
+                    "line": line,
+                    "col": col,
+                    "end_line": hx_end_pos[0],
+                    "end_col": hx_end_pos[1],
+                    "start_offset": start_off,
+                    "end_offset": end_off,
+                    "snippet": tag_text.strip()[:240],
+                }
+            )
+
+        for ev_attr in ("onclick", "onsubmit", "onchange"):
+            handler_code = attr_map.get(ev_attr, "").strip()
+            if not handler_code:
+                continue
+            for m in _INLINE_JS_STRING_RE.finditer(handler_code):
+                val = (m.group(1) or m.group(2) or "").strip()
+                if not val or val in existing_url_attrs or is_noise_target(val):
+                    continue
+                existing_url_attrs.add(val)
+                if hx_end_pos is None:
+                    hx_end_pos = _line_col_for_offset(self.starts, end_off)
+                self.links.append(
+                    {
+                        "href": val,
+                        "callee": f"html[{ev_attr}]",
+                        "line": line,
+                        "col": col,
+                        "end_line": hx_end_pos[0],
+                        "end_col": hx_end_pos[1],
+                        "start_offset": start_off,
+                        "end_offset": end_off,
+                        "snippet": tag_text.strip()[:240],
+                    }
+                )
 
         if t == "main":
             self._main_depth += 1
@@ -214,18 +311,39 @@ class _WebMapHtmlParser(HTMLParser):
             href = attr_map.get("href", "").strip()
             if href:
                 end_line, end_col = _line_col_for_offset(self.starts, end_off)
-                self.links.append(
-                    {
-                        "href": href,
-                        "line": line,
-                        "col": col,
-                        "end_line": end_line,
-                        "end_col": end_col,
-                        "start_offset": start_off,
-                        "end_offset": end_off,
-                        "snippet": tag_text.strip()[:240],
-                    }
-                )
+                if href.lower().startswith("javascript:"):
+                    seen_js_vals: set[str] = set()
+                    for m in _INLINE_JS_STRING_RE.finditer(href[len("javascript:") :]):
+                        val = (m.group(1) or m.group(2) or "").strip()
+                        if not val or val in seen_js_vals or is_noise_target(val):
+                            continue
+                        seen_js_vals.add(val)
+                        self.links.append(
+                            {
+                                "href": val,
+                                "callee": "a[javascript:]",
+                                "line": line,
+                                "col": col,
+                                "end_line": end_line,
+                                "end_col": end_col,
+                                "start_offset": start_off,
+                                "end_offset": end_off,
+                                "snippet": tag_text.strip()[:240],
+                            }
+                        )
+                else:
+                    self.links.append(
+                        {
+                            "href": href,
+                            "line": line,
+                            "col": col,
+                            "end_line": end_line,
+                            "end_col": end_col,
+                            "start_offset": start_off,
+                            "end_offset": end_off,
+                            "snippet": tag_text.strip()[:240],
+                        }
+                    )
             return
 
         if t == "iframe" or t == "frame":
@@ -271,9 +389,12 @@ class _WebMapHtmlParser(HTMLParser):
 
         if t == "script":
             stype = attr_map.get("type", "").split(";", 1)[0].strip().lower()
+            script_id = attr_map.get("id", "").strip()
             has_src = "src" in attr_map and bool(attr_map.get("src", "").strip())
             self._in_script = True
             self._script_is_js = stype in _JS_SCRIPT_TYPES
+            self._script_id = script_id
+            self._script_is_json = (stype in _JSON_SCRIPT_TYPES) or (script_id in _HYDRATION_SCRIPT_IDS)
             self._script_has_src = has_src
             self._script_buf = []
             self._script_tag_end_offset = end_off
@@ -322,22 +443,34 @@ class _WebMapHtmlParser(HTMLParser):
             return
         if t == "script" and self._in_script:
             raw_code = "".join(self._script_buf)
-            if self._script_is_js and not self._script_has_src and raw_code.strip():
+            if not self._script_has_src and raw_code.strip():
                 body_start = self._script_tag_end_offset
-                # Verify exact body slice inside html_text if possible
                 probe = self.html_text.find(raw_code, max(0, body_start - 4))
                 if probe != -1:
                     body_start = probe
                 start_line, start_col = _line_col_for_offset(self.starts, body_start)
-                self.inline_scripts.append(
-                    {
-                        "code": raw_code,
-                        "body_start_offset": body_start,
-                        "body_start_line": start_line,
-                        "body_start_col": start_col,
-                    }
-                )
+                if self._script_is_js:
+                    self.inline_scripts.append(
+                        {
+                            "code": raw_code,
+                            "body_start_offset": body_start,
+                            "body_start_line": start_line,
+                            "body_start_col": start_col,
+                        }
+                    )
+                elif self._script_is_json and len(raw_code) <= _MAX_JSON_SCRIPT_BYTES:
+                    self.json_scripts.append(
+                        {
+                            "id": self._script_id,
+                            "raw": raw_code,
+                            "body_start_offset": body_start,
+                            "body_start_line": start_line,
+                            "body_start_col": start_col,
+                        }
+                    )
             self._in_script = False
+            self._script_is_json = False
+            self._script_id = ""
             self._script_buf = []
 
     def handle_data(self, data: str) -> None:
@@ -357,7 +490,7 @@ def analyze_html_document(
     page_url: str,
     node_bin: str = "node",
     timeout_sec: int = 20,
-    max_string_refs: int = 300,
+    max_string_refs: int = 2000,
 ) -> dict[str, Any]:
     """Analyze an HTML document for forms, links, and inline `<script>` JS calls."""
     if not html_text or not html_text.strip():
@@ -411,12 +544,39 @@ def analyze_html_document(
             }
         )
 
+    for hx in parser.htmx_calls:
+        hx_url = hx["url"]
+        resolved_hx = resolve_target_url(hx_url, page_url=page_url)
+        if is_noise_target(hx_url) and is_noise_target(resolved_hx):
+            continue
+        method = hx["method"]
+        hx_fields = hx["fields"]
+        refs.append(
+            {
+                "ref_kind": "CALL",
+                "method": method,
+                "raw_target": hx_url,
+                "base_url": page_url,
+                "fields": hx_fields if method != "GET" else [],
+                "query_fields": hx_fields if method == "GET" else [],
+                "callee": f"htmx[{hx['attr']}]",
+                "confidence": "high",
+                "line": hx["line"],
+                "col": hx["col"],
+                "end_line": hx["end_line"],
+                "end_col": hx["end_col"],
+                "start_offset": hx["start_offset"],
+                "end_offset": hx["end_offset"],
+                "snippet": hx["snippet"],
+            }
+        )
+
     for link in parser.links:
         href = link["href"]
         resolved = resolve_target_url(href, page_url=page_url)
         if is_noise_target(href) and is_noise_target(resolved):
             continue
-        if len(strings) >= max_string_refs:
+        if max_string_refs > 0 and len(strings) >= max_string_refs:
             break
         strings.append(
             {
@@ -426,7 +586,7 @@ def analyze_html_document(
                 "base_url": page_url,
                 "fields": [],
                 "query_fields": [],
-                "callee": "a[href]",
+                "callee": link.get("callee", "a[href]"),
                 "confidence": "low",
                 "line": link["line"],
                 "col": link["col"],
@@ -440,6 +600,56 @@ def analyze_html_document(
 
     any_limited = False
     sast_hints: list[dict[str, Any]] = list(parser.sast_hints)
+
+    for js_item in parser.json_scripts:
+        if max_string_refs > 0 and len(strings) >= max_string_refs:
+            any_limited = True
+            break
+        raw_json = js_item["raw"]
+        try:
+            parsed_json = json.loads(raw_json)
+        except ValueError:
+            continue
+        if (
+            isinstance(parsed_json, dict)
+            and "@context" in parsed_json
+            and "schema.org" in str(parsed_json.get("@context", "")).lower()
+        ):
+            continue
+        script_id = js_item["id"]
+        is_hydration = script_id in _HYDRATION_SCRIPT_IDS
+        callee_label = f"script[{script_id or 'json'}]"
+        confidence = "medium" if is_hydration else "low"
+        base_off = js_item["body_start_offset"]
+        for target in _extract_urls_from_json(parsed_json):
+            if max_string_refs > 0 and len(strings) >= max_string_refs:
+                any_limited = True
+                break
+            rel_off = raw_json.find(target)
+            abs_start = base_off + rel_off if rel_off != -1 else base_off
+            abs_end = abs_start + len(target) if rel_off != -1 else base_off + min(len(raw_json), 120)
+            t_line, t_col = _line_col_for_offset(starts, abs_start)
+            e_line, e_col = _line_col_for_offset(starts, abs_end)
+            strings.append(
+                {
+                    "ref_kind": "STRING",
+                    "method": "GET",
+                    "raw_target": target,
+                    "base_url": page_url,
+                    "fields": [],
+                    "query_fields": [],
+                    "callee": callee_label,
+                    "confidence": confidence,
+                    "line": t_line,
+                    "col": t_col,
+                    "end_line": e_line,
+                    "end_col": e_col,
+                    "start_offset": abs_start,
+                    "end_offset": abs_end,
+                    "snippet": target[:240],
+                }
+            )
+
     for inline in parser.inline_scripts:
         res = analyze_js_code(
             inline["code"],
@@ -457,7 +667,7 @@ def analyze_html_document(
         for item in res.get("refs", []):
             refs.append(_remap_inline_item(item, base_off, base_line, base_col, page_url))
         for item in res.get("strings", []):
-            if len(strings) >= max_string_refs:
+            if max_string_refs > 0 and len(strings) >= max_string_refs:
                 any_limited = True
                 break
             strings.append(_remap_inline_item(item, base_off, base_line, base_col, page_url))
@@ -479,6 +689,48 @@ def analyze_html_document(
             "limited": any_limited,
         },
     }
+
+
+def _extract_urls_from_json(data: Any, *, max_nodes: int = _MAX_JSON_WALK_NODES) -> list[str]:
+    """Walk parsed JSON hydration/config payloads and return plausible route/API strings."""
+    results: list[str] = []
+    seen: set[str] = set()
+    stack: list[tuple[Any, str, int]] = [(data, "", 0)]
+    visited_nodes = 0
+
+    while stack and visited_nodes < max_nodes:
+        val, key_hint, depth = stack.pop()
+        visited_nodes += 1
+        if isinstance(val, dict):
+            if depth >= 12:
+                continue
+            for k, child in reversed(list(val.items())):
+                stack.append((child, str(k), depth + 1))
+        elif isinstance(val, list):
+            if depth >= 12:
+                continue
+            for child in reversed(val):
+                stack.append((child, key_hint, depth + 1))
+        elif isinstance(val, str):
+            s = val.strip()
+            if len(s) < 2 or len(s) > 400 or s in seen:
+                continue
+            low = s.lower()
+            if low.startswith(("http://schema.org", "https://schema.org")):
+                continue
+            if is_noise_target(s):
+                continue
+            is_candidate = (
+                low.startswith(("http://", "https://", "ws://", "wss://"))
+                or (s.startswith("/") and not s.startswith("//"))
+                or bool(_LEGACY_EXT_URL_RE.search(s))
+                or (key_hint == "page" and s.startswith("/"))
+            )
+            if is_candidate:
+                seen.add(s)
+                results.append(s)
+
+    return results
 
 
 def _remap_inline_item(

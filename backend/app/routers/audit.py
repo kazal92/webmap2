@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel
 
 from ..analyzers.betterleaks import find_betterleaks_binary
 from ..analyzers.http_privacy import presidio_available
 from ..services.audit_service import run_site_audit_sync
-from ..store.audit_store import list_findings, summarize_findings
+from ..store.audit_store import list_findings, set_finding_triage, summarize_findings
 from ..store.route_store import get_site
 from ..store.sqlite_base import db_session
 
@@ -49,6 +50,11 @@ async def run_site_audit(
     return result
 
 
+class AuditTriageBody(BaseModel):
+    status: str
+    note: str | None = None
+
+
 @router.get("/sites/{site_id}/audit")
 def get_site_audit(
     request: Request,
@@ -58,6 +64,8 @@ def get_site_audit(
     severity: str = Query("all"),
     search: str = Query(""),
     include_vendor: bool = Query(False),
+    include_ignored: bool = Query(False),
+    triage_status: str = Query(""),
     limit: int = Query(500, ge=1, le=2000),
 ) -> dict:
     db_path = _resolve_db_path(request, project_id)
@@ -72,9 +80,16 @@ def get_site_audit(
             severity=severity,
             search=search,
             include_vendor=include_vendor,
+            include_ignored=include_ignored,
+            triage_status=triage_status,
             limit=limit,
         )
-        summary = summarize_findings(conn, site_id, include_vendor=include_vendor)
+        summary = summarize_findings(
+            conn,
+            site_id,
+            include_vendor=include_vendor,
+            include_ignored=False,
+        )
 
     return {
         "site": site,
@@ -87,3 +102,35 @@ def get_site_audit(
             "http": "builtin",
         },
     }
+
+
+@router.put("/sites/{site_id}/audit/{finding_id}/triage")
+def put_audit_finding_triage(
+    request: Request,
+    site_id: str,
+    finding_id: str,
+    body: AuditTriageBody,
+    project_id: str = Query("default"),
+    include_vendor: bool = Query(False),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        try:
+            triage = set_finding_triage(
+                conn,
+                site_id,
+                finding_id,
+                status=body.status,
+                note=body.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not triage:
+            raise HTTPException(status_code=404, detail="Audit finding not found")
+        summary = summarize_findings(
+            conn,
+            site_id,
+            include_vendor=include_vendor,
+            include_ignored=False,
+        )
+    return {"triage": triage, "summary": summary}

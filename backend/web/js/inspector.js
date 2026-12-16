@@ -1,21 +1,26 @@
 import { apiJson } from "./api.js";
+import { copyTextToClipboard } from "./clipboard.js";
 import {
   TRIAGE_TAG_LABELS,
+  buildBurpRawRequest,
   buildCurlCommand,
+  buildEstimatedBurpRawRequest,
+  buildEstimatedCurlCommand,
   buildRouteUrl,
-  formatBody,
   formatGraphqlBody,
+  formatSourceKindLabel,
   isSafeHttpUrl,
 } from "./format.js";
-import { renderCodeHighlighted } from "./highlight.js";
+import {
+  renderCodeHighlighted,
+  renderCodeLineHighlighted,
+  renderHttpRawHighlighted,
+} from "./highlight.js";
+import { prettyFormatCode, resolvePrettyJumpOffset } from "./pretty_core.js";
 import { state } from "./state.js";
 
 function copyText(text, onToast, label) {
-  if (!navigator.clipboard) {
-    onToast("클립보드 API를 사용할 수 없습니다.", true);
-    return;
-  }
-  navigator.clipboard.writeText(text).then(
+  copyTextToClipboard(text).then(
     () => onToast(`${label} 복사 완료`),
     () => onToast(`${label} 복사 실패`, true)
   );
@@ -45,9 +50,11 @@ export function initInspector({
   const panel = document.getElementById("tabInspector");
   let activeSubTab = "http"; // "http" | "params" | "notes"
   let selectedRecordIdx = 0;
-  let reqViewMode = "body"; // "body" | "headers" | "raw"
-  let respViewMode = "body"; // "body" | "headers" | "raw"
   let lastRouteId = "";
+  let estIncludeAuth = true;
+  let estBodyMode = "auto"; // "auto" | "json" | "form"
+  let rawPrettyMode = true;
+  const expandedCtxMap = new Map(); // locKey -> { open, loading, data, error }
 
   async function saveReviewQuick(routeId, nextStatus, nextPriority, nextNote) {
     try {
@@ -90,14 +97,22 @@ export function initInspector({
       return;
     }
 
-    const { route, records = [], locations = [], related_routes: relatedRoutes = [], pages = [], review } = detail;
+    const {
+      route,
+      records = [],
+      locations = [],
+      related_routes: relatedRoutes = [],
+      pages = [],
+      spa_page: spaPage = null,
+      site_auth_headers: siteAuthHeaders = {},
+      review,
+    } = detail;
 
     if (route.id !== lastRouteId) {
       lastRouteId = route.id;
       selectedRecordIdx = 0;
-      activeSubTab = records.length > 0 ? "http" : "params";
-      reqViewMode = "body";
-      respViewMode = "body";
+      estBodyMode = "auto";
+      activeSubTab = "http";
     }
     if (selectedRecordIdx >= records.length) selectedRecordIdx = 0;
     const activeRecord = records[selectedRecordIdx] || null;
@@ -105,6 +120,7 @@ export function initInspector({
     const siteOrigin = (state.sites.find((s) => s.id === state.siteId) || {}).origin || "";
     const preferredUrl =
       activeRecord?.url ||
+      spaPage?.sample_url ||
       locations.find((loc) => isSafeHttpUrl(loc.resolved_url))?.resolved_url ||
       "";
     const routeUrl = buildRouteUrl(siteOrigin, route.path_template, preferredUrl);
@@ -129,41 +145,40 @@ export function initInspector({
     pathEl.textContent = route.path_template;
     pathEl.title = routeUrl;
 
-    const scoreBadge = document.createElement("span");
-    scoreBadge.className = "badge tag-score";
-    scoreBadge.textContent = `점수 ${route.triage_score || 0}`;
-
     titleWrap.append(mBadge, pathEl);
-    if ((route.tags && route.tags.includes("GQL")) || (route.path_template || "").includes("#")) {
-      const b = document.createElement("span");
-      b.className = "badge src-GQL";
-      b.textContent = "GQL";
-      titleWrap.appendChild(b);
-    }
-    for (const [flag, label, cls] of [
-      [route.has_http, "HTTP", "src-HTTP"],
-      [route.has_call, "CALL", "src-CALL"],
-      [route.has_template, "TEMPLATE", "src-TEMPLATE"],
-      [route.has_form, "HTML 폼", "src-FORM"],
-      [route.has_string, "STRING", "src-STRING"],
-      [route.vendor_only, "VENDOR", "src-VENDOR"],
-    ]) {
-      if (!flag) continue;
+    if (route.has_http) {
       const sb = document.createElement("span");
-      sb.className = `badge ${cls}`;
-      sb.textContent = label;
+      sb.className = `badge ${activeRecord?.status != null ? statusBadgeClass(activeRecord.status) : "src-HTTP"}`;
+      sb.textContent = activeRecord?.status != null ? `HTTP ${activeRecord.status}` : "HTTP";
       titleWrap.appendChild(sb);
+    } else {
+      if (route.has_page) {
+        const sp = document.createElement("span");
+        sp.className = "badge src-SPA";
+        sp.textContent = "SPA";
+        sp.title = "브라우저에서 방문한 SPA 화면 경로";
+        titleWrap.appendChild(sp);
+      }
+      const primarySrc =
+        route.has_call || route.has_template ? ["JS", "src-CALL"] :
+        route.has_form ? ["폼", "src-FORM"] :
+        !route.has_page && route.has_string ? ["문자", "src-STRING"] : null;
+      if (primarySrc) {
+        const sb = document.createElement("span");
+        sb.className = `badge ${primarySrc[1]}`;
+        sb.textContent = primarySrc[0];
+        titleWrap.appendChild(sb);
+      }
     }
-    titleWrap.appendChild(scoreBadge);
 
     const autoTags = Array.isArray(route.auto_tags) ? route.auto_tags : [];
     if (autoTags.includes("UNINVOKED")) {
       const ub = document.createElement("span");
       ub.className = "badge tag-UNINVOKED";
-      ub.textContent = TRIAGE_TAG_LABELS.UNINVOKED || "미호출 API";
+      ub.textContent = TRIAGE_TAG_LABELS.UNINVOKED || "미호출";
       titleWrap.appendChild(ub);
     }
-    for (const t of autoTags.filter((x) => x !== "UNINVOKED").slice(0, 3)) {
+    for (const t of autoTags.filter((x) => x !== "UNINVOKED")) {
       const tb = document.createElement("span");
       tb.className = `badge tag-${t}`;
       tb.textContent = TRIAGE_TAG_LABELS[t] || t;
@@ -212,15 +227,26 @@ export function initInspector({
       window.open(routeUrl, "_blank", "noopener,noreferrer");
     });
 
-    actions.append(quickStatusSel, copyUrlBtn, openPageBtn);
-    if (activeRecord) {
-      const curlBtn = document.createElement("button");
-      curlBtn.type = "button";
-      curlBtn.className = "btn btn-secondary btn-sm";
-      curlBtn.textContent = "cURL 복사";
-      curlBtn.addEventListener("click", () => copyText(buildCurlCommand(activeRecord), onToast, "cURL"));
-      actions.appendChild(curlBtn);
+    actions.append(quickStatusSel);
+    if (!route.has_http && (!route.has_page || route.has_call || route.has_template || route.has_form)) {
+      const estQuickBtn = document.createElement("button");
+      estQuickBtn.type = "button";
+      estQuickBtn.className = "btn btn-secondary btn-sm";
+      estQuickBtn.textContent = "추정 Raw 복사";
+      estQuickBtn.title = "미호출 API 파라미터와 최근 세션 헤더를 조합한 Burp Repeater용 요청 초안 복사";
+      estQuickBtn.addEventListener("click", () => {
+        const estRaw = buildEstimatedBurpRawRequest(route, {
+          origin: siteOrigin,
+          locations,
+          authHeaders: siteAuthHeaders,
+          includeAuthHeaders: estIncludeAuth,
+          bodyMode: estBodyMode,
+        });
+        copyText(estRaw, onToast, "추정 Burp Raw");
+      });
+      actions.appendChild(estQuickBtn);
     }
+    actions.append(copyUrlBtn, openPageBtn);
 
     headRow.append(titleWrap, actions);
     sticky.appendChild(headRow);
@@ -256,7 +282,13 @@ export function initInspector({
 
     // 2. Sub-tab Bodies
     if (activeSubTab === "http") {
-      renderHttpSubTab(activeRecord, records);
+      renderHttpSubTab(activeRecord, records, {
+        route,
+        locations,
+        siteOrigin,
+        siteAuthHeaders,
+        spaPage,
+      });
     } else if (activeSubTab === "params") {
       renderParamsAndEvidenceSubTab(route, paramBuckets, locations, relatedRoutes, pages);
     } else {
@@ -268,24 +300,248 @@ export function initInspector({
     }
   }
 
-  function renderHttpSubTab(activeRecord, records) {
+  function renderHttpSubTab(activeRecord, records, ctx = {}) {
     if (!activeRecord) {
-      const empty = document.createElement("div");
-      empty.className = "empty-state";
-      const h = document.createElement("h3");
-      h.textContent = "아직 실제 HTTP 요청이 캡처되지 않은 미호출 API입니다";
-      const p = document.createElement("p");
-      p.textContent = "JS/HTML 정적 분석으로 발굴된 경로입니다. 파라미터와 호출 코드 근거를 확인하세요.";
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn btn-primary btn-sm";
-      btn.textContent = "파라미터 · JS 근거 보기";
-      btn.addEventListener("click", () => {
+      const { route, locations = [], siteOrigin = "", siteAuthHeaders = {}, spaPage = null } = ctx;
+      const authKeys = Object.keys(siteAuthHeaders || {});
+      const getEstOpts = () => ({
+        origin: siteOrigin,
+        locations,
+        authHeaders: siteAuthHeaders,
+        includeAuthHeaders: estIncludeAuth,
+        bodyMode: estBodyMode,
+      });
+
+      if (spaPage) {
+        const spaCard = document.createElement("div");
+        spaCard.className = "card";
+
+        const sHead = document.createElement("div");
+        sHead.className = "card-header";
+        const sTitleWrap = document.createElement("div");
+        sTitleWrap.style.display = "flex";
+        sTitleWrap.style.alignItems = "center";
+        sTitleWrap.style.gap = "8px";
+        sTitleWrap.style.flexWrap = "wrap";
+
+        const sTitle = document.createElement("div");
+        sTitle.className = "card-title";
+        sTitle.textContent = `SPA 방문 화면 · ${spaPage.display_name || spaPage.page_path}`;
+
+        const visitBadge = document.createElement("span");
+        visitBadge.className = "badge src-SPA";
+        visitBadge.textContent = `방문 ${spaPage.visit_count ?? 1}회`;
+        sTitleWrap.append(sTitle, visitBadge);
+
+        const openMapBtn = document.createElement("button");
+        openMapBtn.type = "button";
+        openMapBtn.className = "btn btn-secondary btn-sm";
+        openMapBtn.textContent = "화면맵에서 열기";
+        openMapBtn.addEventListener("click", () => {
+          if (onOpenPage) onOpenPage(spaPage.id);
+        });
+
+        sHead.append(sTitleWrap, openMapBtn);
+        spaCard.appendChild(sHead);
+
+        const sMeta = document.createElement("div");
+        sMeta.style.fontSize = "12px";
+        sMeta.style.color = "var(--text-muted)";
+        sMeta.style.marginBottom = "10px";
+        sMeta.textContent = `${spaPage.sample_url || routeUrl} — SPA 클라이언트 라우팅 화면으로 별도 HTML 문서 HTTP 요청 없이 전환되었습니다. 아래에서 이 화면에서 호출한 백엔드 API로 이동할 수 있습니다.`;
+        spaCard.appendChild(sMeta);
+
+        const linkedApis = Array.isArray(spaPage.routes) ? spaPage.routes : [];
+        if (linkedApis.length === 0) {
+          const emptyApi = document.createElement("div");
+          emptyApi.style.fontSize = "12px";
+          emptyApi.style.color = "var(--text-muted)";
+          emptyApi.textContent = "이 화면에서 별도 API 호출이 캡처되지 않았습니다.";
+          spaCard.appendChild(emptyApi);
+        } else {
+          const apiList = document.createElement("div");
+          apiList.style.display = "flex";
+          apiList.style.flexDirection = "column";
+          apiList.style.gap = "6px";
+          for (const api of linkedApis) {
+            const rowBtn = document.createElement("button");
+            rowBtn.type = "button";
+            rowBtn.className = "related-param-chip";
+            rowBtn.style.display = "flex";
+            rowBtn.style.alignItems = "center";
+            rowBtn.style.gap = "8px";
+            rowBtn.style.justifyContent = "space-between";
+            rowBtn.style.width = "100%";
+            rowBtn.style.textAlign = "left";
+            rowBtn.style.padding = "6px 10px";
+            rowBtn.title = `${api.route_origin}${api.path_template}`;
+
+            const leftPart = document.createElement("span");
+            leftPart.style.display = "flex";
+            leftPart.style.alignItems = "center";
+            leftPart.style.gap = "6px";
+            leftPart.style.minWidth = "0";
+
+            const trigSpan = document.createElement("span");
+            trigSpan.className = "badge src-STRING";
+            trigSpan.textContent = api.trigger_label || "페이지 로드";
+
+            const mSpan = document.createElement("span");
+            mSpan.className = `badge m-${api.method}`;
+            mSpan.textContent = api.method;
+
+            const pSpan = document.createElement("span");
+            pSpan.style.fontFamily = "var(--mono)";
+            pSpan.style.fontSize = "12px";
+            pSpan.textContent = api.path_template;
+
+            leftPart.append(trigSpan, mSpan, pSpan);
+
+            const rightPart = document.createElement("span");
+            rightPart.style.display = "flex";
+            rightPart.style.alignItems = "center";
+            rightPart.style.gap = "6px";
+            rightPart.style.fontSize = "11px";
+            rightPart.style.color = "var(--text-muted)";
+
+            const originSpan = document.createElement("span");
+            originSpan.textContent = api.route_origin;
+            rightPart.appendChild(originSpan);
+
+            if (api.last_status != null) {
+              const stSpan = document.createElement("span");
+              stSpan.className = `badge ${statusBadgeClass(api.last_status)}`;
+              stSpan.textContent = String(api.last_status);
+              rightPart.appendChild(stSpan);
+            }
+
+            rowBtn.append(leftPart, rightPart);
+            rowBtn.addEventListener("click", () => {
+              if (onSelectRelatedRoute) {
+                onSelectRelatedRoute({
+                  route_id: api.route_id,
+                  site_id: api.route_site_id,
+                });
+              }
+            });
+            apiList.appendChild(rowBtn);
+          }
+          spaCard.appendChild(apiList);
+        }
+
+        panel.appendChild(spaCard);
+        if (!route.has_call && !route.has_template && !route.has_form) {
+          return;
+        }
+      }
+
+      const card = document.createElement("div");
+      card.className = "card";
+
+      const head = document.createElement("div");
+      head.className = "card-header";
+      const title = document.createElement("div");
+      title.className = "card-title";
+      title.textContent = "추정 HTTP 요청 초안 (미호출 API · Burp Repeater용)";
+
+      const hActions = document.createElement("div");
+      hActions.style.display = "flex";
+      hActions.style.gap = "6px";
+      hActions.style.flexWrap = "wrap";
+
+      const copyRawBtn = document.createElement("button");
+      copyRawBtn.type = "button";
+      copyRawBtn.className = "btn btn-primary btn-sm";
+      copyRawBtn.textContent = "Burp Raw 복사";
+      copyRawBtn.addEventListener("click", () => {
+        copyText(buildEstimatedBurpRawRequest(route, getEstOpts()), onToast, "추정 Burp Raw");
+      });
+
+      const copyCurlBtn = document.createElement("button");
+      copyCurlBtn.type = "button";
+      copyCurlBtn.className = "btn btn-secondary btn-sm";
+      copyCurlBtn.textContent = "cURL 복사";
+      copyCurlBtn.addEventListener("click", () => {
+        copyText(buildEstimatedCurlCommand(route, getEstOpts()), onToast, "추정 cURL");
+      });
+
+      const evBtn = document.createElement("button");
+      evBtn.type = "button";
+      evBtn.className = "btn btn-ghost btn-sm";
+      evBtn.textContent = "파라미터 · JS 근거 보기";
+      evBtn.addEventListener("click", () => {
         activeSubTab = "params";
         render();
       });
-      empty.append(h, p, btn);
-      panel.appendChild(empty);
+
+      hActions.append(copyRawBtn, copyCurlBtn, evBtn);
+      head.append(title, hActions);
+      card.appendChild(head);
+
+      const hint = document.createElement("div");
+      hint.style.fontSize = "12px";
+      hint.style.color = "var(--text-muted)";
+      hint.style.marginBottom = "8px";
+      hint.textContent =
+        "실제 통신은 아직 캡처되지 않았습니다. JS/HTML 추출 파라미터와 동일 Origin 최근 세션 헤더를 조합한 수동 점검 초안입니다 (자동 전송 없음).";
+      card.appendChild(hint);
+
+      const bar = document.createElement("div");
+      bar.className = "ws-toolbar";
+      bar.style.marginBottom = "8px";
+
+      const authLbl = document.createElement("label");
+      authLbl.className = "toggle-label";
+      const authChk = document.createElement("input");
+      authChk.type = "checkbox";
+      authChk.checked = estIncludeAuth;
+      authChk.disabled = authKeys.length === 0;
+      authChk.addEventListener("change", () => {
+        estIncludeAuth = authChk.checked;
+        updateEstPre();
+      });
+      authLbl.append(
+        authChk,
+        document.createTextNode(
+          authKeys.length > 0
+            ? `최근 세션 헤더 포함 (${authKeys.slice(0, 4).join(", ")}${authKeys.length > 4 ? ` 외 ${authKeys.length - 4}` : ""})`
+            : "수집된 세션 헤더 없음"
+        )
+      );
+      bar.appendChild(authLbl);
+
+      const bodySel = document.createElement("select");
+      bodySel.className = "select select-sm";
+      bodySel.title = "본문 직렬화 형식";
+      for (const [val, lbl] of [
+        ["auto", "본문 형식: 자동"],
+        ["json", "본문 형식: JSON"],
+        ["form", "본문 형식: Form URL-Encoded"],
+      ]) {
+        const o = document.createElement("option");
+        o.value = val;
+        o.textContent = lbl;
+        if (estBodyMode === val) o.selected = true;
+        bodySel.appendChild(o);
+      }
+      bodySel.addEventListener("change", () => {
+        estBodyMode = bodySel.value;
+        updateEstPre();
+      });
+      bar.appendChild(bodySel);
+      card.appendChild(bar);
+
+      const pre = document.createElement("pre");
+      pre.className = "code-box";
+      const updateEstPre = () => {
+        renderHttpRawHighlighted(pre, buildEstimatedBurpRawRequest(route, getEstOpts()), {
+          prettyBody: true,
+        });
+      };
+      updateEstPre();
+      card.appendChild(pre);
+
+      panel.appendChild(card);
       return;
     }
 
@@ -355,57 +611,40 @@ export function initInspector({
     const grid = document.createElement("div");
     grid.className = "http-grid";
 
+    const curlText = buildCurlCommand(activeRecord);
+
     // Request Pane
-    const reqHeadersObj =
-      activeRecord.wire_request_headers && Object.keys(activeRecord.wire_request_headers).length > 0
-        ? activeRecord.wire_request_headers
-        : activeRecord.request_headers;
-    const reqCt = Object.entries(reqHeadersObj || {}).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "";
-    const reqBodyFmt = formatBody(activeRecord.request_body || "", reqCt);
-    const reqRawText = `${activeRecord.method} ${activeRecord.url}\n${formatHeadersText(reqHeadersObj)}${
-      activeRecord.request_body ? `\n\n${activeRecord.request_body}` : ""
-    }`;
+    const reqRawText = buildBurpRawRequest(activeRecord);
+    const reqHeaders = activeRecord.wire_request_headers || activeRecord.request_headers || {};
+    const reqCt = Object.entries(reqHeaders).find(([k]) => k.toLowerCase() === "content-type")?.[1] || "";
 
     grid.appendChild(
       buildTrafficPane({
         title: "요청 (Request)",
-        mode: reqViewMode,
-        onChangeMode: (m) => {
-          reqViewMode = m;
-          render();
-        },
-        copyLabel: "HTTP 요청 원문",
+        copyLabel: "HTTP 요청 Raw",
         copyPayload: reqRawText,
-        bodyText: reqBodyFmt.formatted || "(요청 본문 없음 — Headers 탭에서 헤더 확인)",
-        bodyKind: reqBodyFmt.kind,
-        headersText: `${activeRecord.method} ${activeRecord.url}\n${formatHeadersText(reqHeadersObj)}`,
+        curlPayload: curlText,
         rawText: reqRawText,
+        contentType: String(reqCt || ""),
       })
     );
 
     // Response Pane
-    const respFmt = formatBody(activeRecord.response_body || "", activeRecord.mime_type || "");
-    const respPreview =
-      respFmt.formatted.length > 50000
-        ? respFmt.formatted.slice(0, 50000) + "\n\n... (50 KB 초과분 생략 — JS·HTML 원문 탭 또는 복사 사용)"
-        : respFmt.formatted;
     const respHeadersText = `HTTP ${activeRecord.status ?? "-"}\n${formatHeadersText(activeRecord.response_headers)}`;
     const respRawText = `${respHeadersText}${activeRecord.response_body ? `\n\n${activeRecord.response_body}` : ""}`;
+    const respCt =
+      activeRecord.mime_type ||
+      Object.entries(activeRecord.response_headers || {}).find(([k]) => k.toLowerCase() === "content-type")?.[1] ||
+      "";
 
     grid.appendChild(
       buildTrafficPane({
         title: `응답 (${activeRecord.status ?? "-"} · ${activeRecord.mime_type || "unknown"}${activeRecord.body_truncated ? " · 절단됨" : ""})`,
-        mode: respViewMode,
-        onChangeMode: (m) => {
-          respViewMode = m;
-          render();
-        },
-        copyLabel: "HTTP 응답 원문",
+        copyLabel: "HTTP 응답 Raw",
         copyPayload: respRawText,
-        bodyText: respPreview || "(응답 본문 없음 — Headers 탭에서 헤더 확인)",
-        bodyKind: respFmt.kind,
-        headersText: respHeadersText,
+        curlPayload: curlText,
         rawText: respRawText,
+        contentType: String(respCt || ""),
       })
     );
 
@@ -414,14 +653,11 @@ export function initInspector({
 
   function buildTrafficPane({
     title,
-    mode,
-    onChangeMode,
     copyLabel,
     copyPayload,
-    bodyText,
-    bodyKind,
-    headersText,
+    curlPayload,
     rawText,
+    contentType = "",
   }) {
     const card = document.createElement("div");
     card.className = "card";
@@ -440,18 +676,20 @@ export function initInspector({
 
     const modeTabs = document.createElement("div");
     modeTabs.className = "insp-pane-tabs";
-    for (const [mKey, mLbl] of [
-      ["body", "Body"],
-      ["headers", "Headers"],
-      ["raw", "Raw"],
-    ]) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `insp-pane-tab ${mode === mKey ? "active" : ""}`;
-      btn.textContent = mLbl;
-      btn.addEventListener("click", () => onChangeMode(mKey));
-      modeTabs.appendChild(btn);
-    }
+
+    const prettyTabBtn = document.createElement("button");
+    prettyTabBtn.type = "button";
+    prettyTabBtn.className = `insp-pane-tab ${rawPrettyMode ? "active" : ""}`;
+    prettyTabBtn.textContent = "Pretty Raw";
+    prettyTabBtn.title = "헤더·JSON/HTML/JS 본문 자동 들여쓰기 및 색상 표시";
+
+    const rawTabBtn = document.createElement("button");
+    rawTabBtn.type = "button";
+    rawTabBtn.className = `insp-pane-tab ${!rawPrettyMode ? "active" : ""}`;
+    rawTabBtn.textContent = "원본 Raw";
+    rawTabBtn.title = "수신된 본문 원문 그대로 색상 표시";
+
+    modeTabs.append(prettyTabBtn, rawTabBtn);
 
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
@@ -459,22 +697,37 @@ export function initInspector({
     copyBtn.textContent = "복사";
     copyBtn.addEventListener("click", () => copyText(copyPayload, onToast, copyLabel));
 
-    rightCtrl.append(modeTabs, copyBtn);
+    const curlBtn = document.createElement("button");
+    curlBtn.type = "button";
+    curlBtn.className = "btn btn-ghost btn-sm";
+    curlBtn.textContent = "cURL 복사";
+    curlBtn.addEventListener("click", () => copyText(curlPayload, onToast, "cURL"));
+
+    rightCtrl.append(modeTabs, copyBtn, curlBtn);
     top.append(lbl, rightCtrl);
     card.appendChild(top);
 
     const pre = document.createElement("pre");
     pre.className = "code-box";
-    if (mode === "headers") {
-      pre.textContent = headersText;
-    } else if (mode === "raw") {
-      pre.textContent = rawText.length > 60000 ? rawText.slice(0, 60000) + "\n\n... (60 KB 초과분 생략)" : rawText;
-    } else if (bodyKind === "json" || bodyKind === "html" || bodyKind === "xml" || bodyKind === "js") {
-      const lang = bodyKind === "js" ? "javascript" : bodyKind === "json" ? "json" : "markup";
-      renderCodeHighlighted(pre, bodyText, lang);
-    } else {
-      pre.textContent = bodyText;
-    }
+    const paintPane = () => {
+      prettyTabBtn.classList.toggle("active", rawPrettyMode);
+      rawTabBtn.classList.toggle("active", !rawPrettyMode);
+      renderHttpRawHighlighted(pre, rawText, {
+        prettyBody: rawPrettyMode,
+        contentType,
+      });
+    };
+    prettyTabBtn.addEventListener("click", () => {
+      if (rawPrettyMode) return;
+      rawPrettyMode = true;
+      paintPane();
+    });
+    rawTabBtn.addEventListener("click", () => {
+      if (!rawPrettyMode) return;
+      rawPrettyMode = false;
+      paintPane();
+    });
+    paintPane();
     card.appendChild(pre);
     return card;
   }
@@ -611,7 +864,102 @@ export function initInspector({
       noLoc.textContent = "연결된 JS/HTML 정적 분석 근거가 없습니다.";
       locCard.appendChild(noLoc);
     } else {
+      const renderInlineContextBox = (host, loc, ctxState, lang) => {
+        host.textContent = "";
+        if (!ctxState || !ctxState.open) return;
+
+        const box = document.createElement("div");
+        box.className = "inline-ctx-box";
+        if (ctxState.loading) {
+          box.textContent = "원문 ±15줄 컨텍스트 불러오는 중...";
+          host.appendChild(box);
+          return;
+        }
+        if (ctxState.error) {
+          box.style.color = "var(--red)";
+          box.textContent = `컨텍스트 로드 실패: ${ctxState.error}`;
+          host.appendChild(box);
+          return;
+        }
+
+        const data = ctxState.data;
+        if (!data) return;
+
+        let displayLines = [];
+        let copyBlock = "";
+        let headerInfo = "";
+
+        if (data.is_minified) {
+          const snippetWin = String(data.snippet_window || "");
+          const formatted = prettyFormatCode(snippetWin, lang);
+          const mapped = resolvePrettyJumpOffset(
+            snippetWin,
+            formatted.text,
+            data.target_rel_start || 0,
+            data.target_rel_end || 0,
+            formatted.checkpoints
+          );
+          const allLines = formatted.text.split("\n");
+          let pos = 0;
+          let targetIdx = 0;
+          for (let idx = 0; idx < allLines.length; idx += 1) {
+            const lineLen = allLines[idx].length;
+            if (mapped.start >= pos && mapped.start <= pos + lineLen) {
+              targetIdx = idx;
+              break;
+            }
+            pos += lineLen + 1;
+          }
+          const sliceFrom = Math.max(0, targetIdx - 15);
+          const sliceTo = Math.min(allLines.length, targetIdx + 16);
+          for (let idx = sliceFrom; idx < sliceTo; idx += 1) {
+            displayLines.push({
+              line: idx + 1,
+              text: allLines[idx],
+              is_target: idx === targetIdx,
+            });
+          }
+          copyBlock = displayLines.map((l) => l.text).join("\n");
+          headerInfo = "미니파이 자동 정렬 · ±15줄 미리보기";
+        } else {
+          displayLines = Array.isArray(data.lines) ? data.lines : [];
+          copyBlock = displayLines.map((l) => `${l.line}: ${l.text}`).join("\n");
+          headerInfo = `원문 L${data.start_line ?? 1}–L${data.end_line ?? 1} (기준 L${data.target_line})`;
+        }
+
+        const cHead = document.createElement("div");
+        cHead.className = "inline-ctx-head";
+        const cTitle = document.createElement("span");
+        cTitle.textContent = headerInfo;
+        const cCopyBtn = document.createElement("button");
+        cCopyBtn.type = "button";
+        cCopyBtn.className = "btn btn-ghost btn-xs";
+        cCopyBtn.textContent = "컨텍스트 복사";
+        cCopyBtn.addEventListener("click", () => copyText(copyBlock, onToast, "JS 컨텍스트"));
+        cHead.append(cTitle, cCopyBtn);
+        box.appendChild(cHead);
+
+        const body = document.createElement("div");
+        body.className = "inline-ctx-lines code-box";
+        for (const ln of displayLines) {
+          const rowEl = document.createElement("div");
+          rowEl.className = `inline-ctx-line${ln.is_target ? " is-target" : ""}`;
+          const gEl = document.createElement("span");
+          gEl.className = "inline-ctx-gutter";
+          gEl.textContent = String(ln.line);
+          const tEl = document.createElement("span");
+          tEl.className = "inline-ctx-code";
+          renderCodeLineHighlighted(tEl, ln.text || "", lang, null);
+          rowEl.append(gEl, tEl);
+          body.appendChild(rowEl);
+        }
+        box.appendChild(body);
+        host.appendChild(box);
+      };
+
       for (const loc of locations) {
+        const locKey = loc.id || `${loc.script_id}:${loc.line}:${loc.col}:${loc.start_offset}`;
+        const lang = loc.script_source_kind === "html" ? "markup" : "javascript";
         const item = document.createElement("div");
         item.className = "evidence-item";
 
@@ -620,17 +968,72 @@ export function initInspector({
 
         const kindBadge = document.createElement("span");
         kindBadge.className = `badge src-${loc.ref_kind}`;
-        kindBadge.textContent = loc.ref_kind === "FORM" ? "HTML 폼" : loc.ref_kind;
+        kindBadge.textContent = formatSourceKindLabel(loc.ref_kind);
+        kindBadge.title = loc.ref_kind || "";
 
         const fileLabel = document.createElement("span");
         fileLabel.style.fontFamily = "var(--mono)";
         fileLabel.style.fontSize = "11px";
         fileLabel.textContent = `${loc.source_origin}${loc.script_path} : L${loc.line}:${loc.col}`;
 
+        const ctxHost = document.createElement("div");
+        const curCtx = expandedCtxMap.get(locKey);
+
+        const ctxBtn = document.createElement("button");
+        ctxBtn.type = "button";
+        ctxBtn.className = `btn ${curCtx?.open ? "btn-secondary" : "btn-ghost"} btn-sm`;
+        ctxBtn.style.marginLeft = "auto";
+        ctxBtn.textContent = curCtx?.open ? "컨텍스트 접기" : "±15줄 보기";
+        ctxBtn.disabled = !loc.script_id;
+        ctxBtn.addEventListener("click", async () => {
+          const prev = expandedCtxMap.get(locKey) || { open: false, loading: false, data: null, error: "" };
+          if (prev.open) {
+            prev.open = false;
+            expandedCtxMap.set(locKey, prev);
+            ctxBtn.className = "btn btn-ghost btn-sm";
+            ctxBtn.textContent = "±15줄 보기";
+            renderInlineContextBox(ctxHost, loc, prev, lang);
+            return;
+          }
+          if (prev.data) {
+            prev.open = true;
+            expandedCtxMap.set(locKey, prev);
+            ctxBtn.className = "btn btn-secondary btn-sm";
+            ctxBtn.textContent = "컨텍스트 접기";
+            renderInlineContextBox(ctxHost, loc, prev, lang);
+            return;
+          }
+          const nextState = { open: true, loading: true, data: null, error: "" };
+          expandedCtxMap.set(locKey, nextState);
+          ctxBtn.className = "btn btn-secondary btn-sm";
+          ctxBtn.textContent = "컨텍스트 접기";
+          renderInlineContextBox(ctxHost, loc, nextState, lang);
+          try {
+            const qs = new URLSearchParams({
+              project_id: state.projectId,
+              line: String(loc.line || 1),
+              start_offset: String(loc.start_offset || 0),
+              end_offset: String(loc.end_offset || 0),
+              radius: "15",
+            });
+            const data = await apiJson(
+              `/api/v1/chrome/scripts/${encodeURIComponent(loc.script_id)}/context?${qs.toString()}`
+            );
+            nextState.loading = false;
+            nextState.data = data;
+          } catch (err) {
+            nextState.loading = false;
+            nextState.error = err?.message || "오류";
+          }
+          expandedCtxMap.set(locKey, nextState);
+          if (document.body.contains(ctxHost)) {
+            renderInlineContextBox(ctxHost, loc, nextState, lang);
+          }
+        });
+
         const jumpBtn = document.createElement("button");
         jumpBtn.type = "button";
         jumpBtn.className = "btn btn-primary btn-sm";
-        jumpBtn.style.marginLeft = "auto";
         jumpBtn.textContent = "원문으로 점프";
         jumpBtn.addEventListener("click", () => onJumpToScript(loc));
 
@@ -641,13 +1044,14 @@ export function initInspector({
           calleeSpan.textContent = loc.callee;
           head.appendChild(calleeSpan);
         }
-        head.appendChild(jumpBtn);
+        head.append(ctxBtn, jumpBtn);
 
         const snip = document.createElement("div");
         snip.className = "evidence-snippet";
         snip.textContent = loc.snippet || loc.raw_target;
 
-        item.append(head, snip);
+        renderInlineContextBox(ctxHost, loc, curCtx, lang);
+        item.append(head, snip, ctxHost);
         locCard.appendChild(item);
       }
     }
@@ -668,6 +1072,25 @@ export function initInspector({
 
     const triageWrap = document.createElement("div");
     triageWrap.className = "tag-editor";
+
+    const scoreB = document.createElement("span");
+    scoreB.className = "badge tag-score";
+    scoreB.textContent = `위험점수 ${route.triage_score || 0}`;
+    triageWrap.appendChild(scoreB);
+
+    for (const [flag, label, cls] of [
+      [route.has_http, "HTTP", "src-HTTP"],
+      [route.has_call || route.has_template, "JS", "src-CALL"],
+      [route.has_form, "폼", "src-FORM"],
+      [route.has_string && !(route.has_call || route.has_template || route.has_form), "문자", "src-STRING"],
+      [route.vendor_only, "벤더", "src-VENDOR"],
+    ]) {
+      if (!flag) continue;
+      const sb = document.createElement("span");
+      sb.className = `badge ${cls}`;
+      sb.textContent = label;
+      triageWrap.appendChild(sb);
+    }
 
     for (const t of route.auto_tags || []) {
       const b = document.createElement("span");

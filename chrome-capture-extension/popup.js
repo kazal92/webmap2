@@ -119,6 +119,9 @@ async function refreshProjects(preferredId) {
 
 function render(res) {
   if (!res || !res.ok) {
+    if (res && res.state) {
+      lastRuntimeState = res.state;
+    }
     els.errBox.textContent = (res && res.error) || "연결 실패";
     updateButtons();
     return;
@@ -240,8 +243,15 @@ els.btnPause.addEventListener("click", async () => {
 });
 
 els.btnStop.addEventListener("click", async () => {
-  const res = await send({ type: "STOP" });
-  render(res);
+  els.btnStop.disabled = true;
+  els.btnStop.textContent = "중지 중...";
+  try {
+    const res = await send({ type: "STOP" });
+    render(res);
+  } finally {
+    els.btnStop.textContent = "중지";
+    updateButtons();
+  }
 });
 
 init();

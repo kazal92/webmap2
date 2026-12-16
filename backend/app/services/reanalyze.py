@@ -14,7 +14,7 @@ from ..analyzers.js_parser import analyze_js_code
 from ..analyzers.resources import is_static_asset_path
 from ..analyzers.route_catalog import is_noise_target, normalize_path_template, resolve_target_url
 from ..launcher_config import AnalysisConfig
-from ..settings import host_of, in_capture_scope, origin_of, site_domain
+from ..settings import host_of, http_origin_of, in_capture_scope, origin_of, site_domain
 from ..store.audit_store import clear_target_findings, upsert_finding
 from ..store.page_store import link_page_route, normalize_page_path, upsert_page
 from ..store.project_store import ProjectStore
@@ -215,7 +215,7 @@ def persist_analysis_output(
         if scope_origin and not in_capture_scope(resolved_url, scope_origin, include_subdomains):
             continue
 
-        target_origin = origin_of(resolved_url)
+        target_origin = http_origin_of(resolved_url)
         if not target_origin:
             continue
 
@@ -236,6 +236,7 @@ def persist_analysis_output(
             bucket = "form" if ref_kind == "FORM" else "js"
             params_payload[bucket] = fields
 
+        is_ws_route = resolved_url.lower().startswith(("ws://", "wss://")) or item.get("callee") == "new WebSocket"
         route_id = upsert_route(
             conn,
             site_id=target_site_id,
@@ -243,6 +244,7 @@ def persist_analysis_output(
             method=method,
             source_flag=ref_kind,
             params=params_payload,
+            tags=["WS"] if is_ws_route else None,
             increment_hit=False,
         )
         add_location(

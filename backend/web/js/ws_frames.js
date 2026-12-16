@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from "./clipboard.js";
 import { formatWsPayload } from "./format.js";
 import { renderCodeHighlighted } from "./highlight.js";
 import { state } from "./state.js";
@@ -181,7 +182,7 @@ export function initWsFrames({ onReloadWs, onToast }) {
       copyBtn.className = "btn btn-secondary btn-sm";
       copyBtn.textContent = "페이로드 복사";
       copyBtn.addEventListener("click", () => {
-        navigator.clipboard?.writeText(activeFrame.payload || "").then(
+        copyTextToClipboard(activeFrame.payload || "").then(
           () => onToast("프레임 페이로드 복사 완료"),
           () => onToast("복사 실패", true)
         );

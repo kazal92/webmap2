@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 8
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -20,6 +22,7 @@ CREATE TABLE IF NOT EXISTS chrome_sites (
     id TEXT PRIMARY KEY,
     origin TEXT UNIQUE NOT NULL,
     site_domain TEXT NOT NULL,
+    hidden INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -84,6 +87,7 @@ CREATE TABLE IF NOT EXISTS chrome_routes (
     has_template INTEGER NOT NULL DEFAULT 0,
     has_form INTEGER NOT NULL DEFAULT 0,
     has_string INTEGER NOT NULL DEFAULT 0,
+    has_page INTEGER NOT NULL DEFAULT 0,
     last_status INTEGER,
     hit_count INTEGER NOT NULL DEFAULT 0,
     params_json TEXT NOT NULL DEFAULT '{}',
@@ -195,6 +199,15 @@ CREATE TABLE IF NOT EXISTS chrome_audit_findings (
     UNIQUE(site_id, fingerprint)
 );
 
+CREATE TABLE IF NOT EXISTS chrome_audit_triage (
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (site_id, fingerprint)
+);
+
 CREATE TABLE IF NOT EXISTS chrome_pages (
     id TEXT PRIMARY KEY,
     site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
@@ -267,18 +280,108 @@ def utc_now_iso() -> str:
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Idempotently migrate existing DBs to the latest schema version."""
     conn.executescript(SCHEMA_SQL)
+    site_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_sites)").fetchall()}
+    if "hidden" not in site_cols:
+        conn.execute("ALTER TABLE chrome_sites ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_routes)").fetchall()}
     if "manual_tags_json" not in cols:
         conn.execute("ALTER TABLE chrome_routes ADD COLUMN manual_tags_json TEXT NOT NULL DEFAULT '[]'")
+    if "has_page" not in cols:
+        conn.execute("ALTER TABLE chrome_routes ADD COLUMN has_page INTEGER NOT NULL DEFAULT 0")
     rec_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_records)").fetchall()}
     for col_name in ("page_url", "menu_name", "trigger_label"):
         if col_name not in rec_cols:
             conn.execute(f"ALTER TABLE chrome_records ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+    _backfill_visited_pages_to_routes(conn)
     conn.execute(
         "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('schema_version', ?)",
         (str(SCHEMA_VERSION),),
     )
     conn.commit()
+
+
+def _backfill_visited_pages_to_routes(conn: sqlite3.Connection) -> None:
+    """Idempotently sync visited chrome_pages rows into chrome_routes with has_page=1."""
+    from ..analyzers.triage import AUTO_TRIAGE_TAG_CODES, compute_route_triage
+
+    page_rows = conn.execute(
+        "SELECT site_id, page_path, first_seen_at, last_seen_at FROM chrome_pages"
+    ).fetchall()
+    if not page_rows:
+        return
+    now = utc_now_iso()
+    for p in page_rows:
+        site_id = str(p["site_id"])
+        page_path = str(p["page_path"] or "/").strip() or "/"
+        existing = conn.execute(
+            "SELECT * FROM chrome_routes WHERE site_id = ? AND path_template = ? AND method = 'GET'",
+            (site_id, page_path),
+        ).fetchone()
+        if existing:
+            if not existing["has_page"]:
+                try:
+                    params_obj = json.loads(existing["params_json"] or "{}")
+                except json.JSONDecodeError:
+                    params_obj = {}
+                try:
+                    existing_tags = json.loads(existing["tags_json"] or "[]")
+                except json.JSONDecodeError:
+                    existing_tags = []
+                system_tags = {
+                    str(t)
+                    for t in existing_tags
+                    if str(t).strip() and str(t) not in AUTO_TRIAGE_TAG_CODES
+                }
+                auto_tags, _ = compute_route_triage(
+                    path_template=page_path,
+                    method="GET",
+                    has_http=bool(existing["has_http"]),
+                    has_call=bool(existing["has_call"]),
+                    has_template=bool(existing["has_template"]),
+                    has_form=bool(existing["has_form"]),
+                    has_string=bool(existing["has_string"]),
+                    has_page=True,
+                    last_status=existing["last_status"],
+                    params=params_obj if isinstance(params_obj, dict) else {},
+                )
+                merged_tags = sorted(system_tags | set(auto_tags))
+                conn.execute(
+                    "UPDATE chrome_routes SET has_page = 1, tags_json = ? WHERE id = ?",
+                    (json.dumps(merged_tags, ensure_ascii=False), str(existing["id"])),
+                )
+        else:
+            auto_tags, _ = compute_route_triage(
+                path_template=page_path,
+                method="GET",
+                has_http=False,
+                has_call=False,
+                has_template=False,
+                has_form=False,
+                has_string=False,
+                has_page=True,
+                last_status=None,
+                params={},
+            )
+            first_seen = str(p["first_seen_at"] or now)
+            last_seen = str(p["last_seen_at"] or first_seen)
+            conn.execute(
+                """
+                INSERT INTO chrome_routes(
+                    id, site_id, path_template, method,
+                    has_http, has_call, has_template, has_form, has_string, has_page,
+                    last_status, hit_count, params_json, tags_json, manual_tags_json,
+                    hidden, first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, 'GET', 0, 0, 0, 0, 0, 1, NULL, 0, '{}', ?, '[]', 0, ?, ?)
+                """,
+                (
+                    uuid.uuid4().hex,
+                    site_id,
+                    page_path,
+                    json.dumps(sorted(auto_tags), ensure_ascii=False),
+                    first_seen,
+                    last_seen,
+                ),
+            )
 
 
 def open_db(db_path: Path) -> sqlite3.Connection:

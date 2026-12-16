@@ -12,7 +12,7 @@ from typing import Any
 
 from ..analyzers.triage import AUTO_TRIAGE_TAG_CODES, compute_route_triage, sanitize_manual_tags
 from ..settings import origin_of, site_domain
-from .page_store import find_related_routes_by_params, list_pages_for_route
+from .page_store import find_related_routes_by_params, get_page_with_routes_by_path, list_pages_for_route
 from .sqlite_base import utc_now_iso
 
 
@@ -64,26 +64,60 @@ def ensure_site(conn: sqlite3.Connection, origin_url: str) -> dict[str, Any]:
     return dict(row)
 
 
-def list_sites(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def list_sites(conn: sqlite3.Connection, *, include_hidden: bool = False) -> list[dict[str, Any]]:
+    where_sql = "" if include_hidden else "WHERE s.hidden = 0"
     rows = conn.execute(
-        """
+        f"""
         SELECT
             s.id,
             s.origin,
             s.site_domain,
+            s.hidden,
             s.created_at,
             s.updated_at,
             (SELECT COUNT(*) FROM chrome_routes r WHERE r.site_id = s.id AND r.hidden = 0) AS route_count,
+            (SELECT COUNT(*) FROM chrome_routes r WHERE r.site_id = s.id AND r.hidden = 0 AND r.has_http = 1) AS http_route_count,
             (SELECT COUNT(*) FROM chrome_routes r WHERE r.site_id = s.id AND r.hidden = 1) AS hidden_route_count,
             (SELECT COUNT(*) FROM chrome_records rec WHERE rec.site_id = s.id) AS record_count,
             (SELECT COUNT(*) FROM chrome_scripts sc WHERE sc.site_id = s.id) AS script_count,
             (SELECT COUNT(*) FROM chrome_sourcemaps sm WHERE sm.site_id = s.id) AS sourcemap_count,
             (SELECT COUNT(*) FROM chrome_ws_frames wf WHERE wf.site_id = s.id) AS ws_frame_count
         FROM chrome_sites s
+        {where_sql}
         ORDER BY s.updated_at DESC, s.origin ASC
         """
     ).fetchall()
-    return [dict(r) for r in rows]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["hidden"] = bool(d.get("hidden", 0))
+        d["has_traffic"] = bool(
+            int(d.get("record_count") or 0) > 0
+            or int(d.get("http_route_count") or 0) > 0
+            or int(d.get("script_count") or 0) > 0
+            or int(d.get("ws_frame_count") or 0) > 0
+        )
+        out.append(d)
+    out.sort(key=lambda s: (1 if s["hidden"] else 0, 0 if s["has_traffic"] else 1))
+    return out
+
+
+def count_hidden_sites(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COUNT(*) AS cnt FROM chrome_sites WHERE hidden = 1").fetchone()
+    return int(row["cnt"] or 0) if row else 0
+
+
+def set_site_hidden(conn: sqlite3.Connection, site_id: str, hidden: bool) -> bool:
+    cur = conn.execute(
+        "UPDATE chrome_sites SET hidden = ?, updated_at = ? WHERE id = ?",
+        (1 if hidden else 0, utc_now_iso(), site_id),
+    )
+    return cur.rowcount > 0
+
+
+def delete_site(conn: sqlite3.Connection, site_id: str) -> bool:
+    cur = conn.execute("DELETE FROM chrome_sites WHERE id = ?", (site_id,))
+    return cur.rowcount > 0
 
 
 def get_site(conn: sqlite3.Connection, site_id: str) -> dict[str, Any] | None:
@@ -192,6 +226,7 @@ def upsert_route(
         "TEMPLATE": "has_template",
         "FORM": "has_form",
         "STRING": "has_string",
+        "PAGE": "has_page",
     }
     col_name = flag_map.get(source_flag.upper(), "has_string")
 
@@ -218,6 +253,7 @@ def upsert_route(
             "has_template": bool(existing["has_template"]),
             "has_form": bool(existing["has_form"]),
             "has_string": bool(existing["has_string"]),
+            "has_page": bool(existing["has_page"]) if "has_page" in existing.keys() else False,
         }
         flags_now[col_name] = True
         auto_tags, _ = compute_route_triage(
@@ -228,6 +264,7 @@ def upsert_route(
             has_template=flags_now["has_template"],
             has_form=flags_now["has_form"],
             has_string=flags_now["has_string"],
+            has_page=flags_now["has_page"],
             last_status=new_status,
             params=merged_params,
         )
@@ -271,6 +308,7 @@ def upsert_route(
         has_template=bool(flags["has_template"]),
         has_form=bool(flags["has_form"]),
         has_string=bool(flags["has_string"]),
+        has_page=bool(flags["has_page"]),
         last_status=status,
         params=merged_params,
     )
@@ -279,9 +317,9 @@ def upsert_route(
         """
         INSERT INTO chrome_routes(
             id, site_id, path_template, method,
-            has_http, has_call, has_template, has_form, has_string,
+            has_http, has_call, has_template, has_form, has_string, has_page,
             last_status, hit_count, params_json, tags_json, hidden, first_seen_at, last_seen_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         """,
         (
             route_id,
@@ -293,6 +331,7 @@ def upsert_route(
             flags["has_template"],
             flags["has_form"],
             flags["has_string"],
+            flags["has_page"],
             status,
             1 if increment_hit else 0,
             json.dumps(merged_params, ensure_ascii=False),
@@ -377,6 +416,7 @@ def _format_route_row(row: sqlite3.Row) -> dict[str, Any]:
     has_template = bool(row["has_template"])
     has_form = bool(row["has_form"])
     has_string = bool(row["has_string"])
+    has_page = bool(row["has_page"]) if "has_page" in row.keys() else False
     last_status = row["last_status"]
 
     persisted_tags = _json_loads(row["tags_json"], [])
@@ -391,6 +431,7 @@ def _format_route_row(row: sqlite3.Row) -> dict[str, Any]:
         has_template=has_template,
         has_form=has_form,
         has_string=has_string,
+        has_page=has_page,
         last_status=last_status,
         params=params,
     )
@@ -412,6 +453,7 @@ def _format_route_row(row: sqlite3.Row) -> dict[str, Any]:
         "has_template": has_template,
         "has_form": has_form,
         "has_string": has_string,
+        "has_page": has_page,
         "last_status": last_status,
         "hit_count": int(row["hit_count"]),
         "params": params,
@@ -452,6 +494,8 @@ def list_routes(
     sf = (source_filter or "all").strip().lower()
     if sf == "http_only":
         clauses.append("r.has_http = 1")
+    elif sf == "spa_only":
+        clauses.append("r.has_page = 1 AND r.has_http = 0")
     elif sf == "js_refs":
         clauses.append("(r.has_call = 1 OR r.has_template = 1 OR r.has_form = 1 OR r.has_string = 1)")
     elif sf == "js_call_only":
@@ -461,7 +505,9 @@ def list_routes(
             "r.has_http = 0 AND (r.has_call = 1 OR r.has_template = 1 OR r.has_form = 1 OR r.has_string = 1)"
         )
     elif sf == "gql_only":
-        clauses.append("(r.tags_json LIKE '%\"GQL\"%' OR r.path_template LIKE '%#%')")
+        clauses.append(
+            "(r.tags_json LIKE '%\"GQL\"%' OR (r.path_template LIKE '%#%' AND r.path_template NOT LIKE '%#/%'))"
+        )
 
     if method and method.upper() != "ALL":
         clauses.append("r.method = ?")
@@ -478,6 +524,7 @@ def list_routes(
         clauses.append(
             """(
                 r.has_http = 1
+                OR r.has_page = 1
                 OR EXISTS (
                     SELECT 1 FROM chrome_locations loc
                     JOIN chrome_scripts sc ON sc.id = loc.script_id
@@ -497,6 +544,7 @@ def list_routes(
             (SELECT COUNT(*) FROM chrome_locations loc WHERE loc.route_id = r.id) AS location_count,
             CASE
                 WHEN r.has_http = 0
+                 AND r.has_page = 0
                  AND EXISTS (SELECT 1 FROM chrome_locations loc WHERE loc.route_id = r.id)
                  AND NOT EXISTS (
                      SELECT 1 FROM chrome_locations loc
@@ -536,8 +584,27 @@ def list_routes(
             disp = str(mr["display_name"] or "").strip()
             if disp and not disp.startswith("/"):
                 menu_by_route[rid] = disp
+
+        page_menu_rows = conn.execute(
+            """
+            SELECT page_path,
+                   COALESCE(NULLIF(custom_menu_name, ''), NULLIF(menu_name, ''), page_path) AS display_name
+            FROM chrome_pages
+            WHERE site_id = ?
+            """,
+            (site_id,),
+        ).fetchall()
+        menu_by_page_path: dict[str, str] = {}
+        for pm in page_menu_rows:
+            disp = str(pm["display_name"] or "").strip()
+            if disp and not disp.startswith("/"):
+                menu_by_page_path[str(pm["page_path"])] = disp
+
         for item in formatted:
-            item["menu_name"] = menu_by_route.get(item["id"], "")
+            if item["has_page"] and item["path_template"] in menu_by_page_path:
+                item["menu_name"] = menu_by_page_path[item["path_template"]]
+            else:
+                item["menu_name"] = menu_by_route.get(item["id"], "")
 
     norm_tag = (tag or "").strip().lower()
     if norm_tag and norm_tag != "all":
@@ -555,6 +622,49 @@ def list_routes(
             formatted = [item for item in formatted if item["review_status"] == norm_rev]
 
     return formatted
+
+
+_AUTH_CONTEXT_HEADER_MAP: dict[str, str] = {
+    "cookie": "Cookie",
+    "authorization": "Authorization",
+    "x-csrf-token": "X-CSRF-Token",
+    "x-xsrf-token": "X-XSRF-Token",
+    "x-auth-token": "X-Auth-Token",
+    "x-api-key": "X-API-Key",
+    "x-requested-with": "X-Requested-With",
+    "origin": "Origin",
+    "referer": "Referer",
+    "user-agent": "User-Agent",
+}
+
+
+def get_latest_site_auth_headers(conn: sqlite3.Connection, site_id: str) -> dict[str, str]:
+    rows = conn.execute(
+        """
+        SELECT wire_request_headers_json, request_headers_json
+        FROM chrome_records
+        WHERE site_id = ?
+        ORDER BY seq DESC, created_at DESC
+        LIMIT 30
+        """,
+        (site_id,),
+    ).fetchall()
+    collected: dict[str, str] = {}
+    for row in rows:
+        wire_headers = _json_loads(row["wire_request_headers_json"], {})
+        req_headers = _json_loads(row["request_headers_json"], {})
+        source = wire_headers if isinstance(wire_headers, dict) and wire_headers else req_headers
+        if not isinstance(source, dict):
+            continue
+        for k, v in source.items():
+            clean_k = str(k or "").strip().lower()
+            canon = _AUTH_CONTEXT_HEADER_MAP.get(clean_k)
+            if not canon or canon in collected:
+                continue
+            val = "" if v is None else str(v).strip()
+            if val:
+                collected[canon] = val
+    return collected
 
 
 def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> dict[str, Any] | None:
@@ -676,6 +786,8 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
         "locations": locations,
         "related_routes": find_related_routes_by_params(conn, route_id),
         "pages": list_pages_for_route(conn, route_id),
+        "spa_page": get_page_with_routes_by_path(conn, site_id, route["path_template"]),
+        "site_auth_headers": get_latest_site_auth_headers(conn, site_id),
         "review": {
             "route_id": route_id,
             "status": route["review_status"],
@@ -847,6 +959,243 @@ def list_records(
             item["script_location_count"] = 0
         out.append(item)
     return out
+
+
+def _describe_auth_hint(wire_headers: dict[str, Any], req_headers: dict[str, Any]) -> str:
+    merged: dict[str, str] = {}
+    for src in (req_headers, wire_headers):
+        if isinstance(src, dict):
+            for k, v in src.items():
+                if v is not None and str(v).strip():
+                    merged[str(k).strip().lower()] = str(v)
+    parts: list[str] = []
+    if "authorization" in merged:
+        parts.append("Authorization")
+    if "cookie" in merged:
+        parts.append("Cookie")
+    if any(k in merged for k in ("x-csrf-token", "x-xsrf-token", "x-auth-token", "x-api-key")):
+        parts.append("Token/Key")
+    return " + ".join(parts) if parts else "인증 헤더 없음"
+
+
+def list_site_capture_sessions(conn: sqlite3.Connection, site_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT session_id, method, path_template, wire_request_headers_json, request_headers_json, created_at
+        FROM chrome_records
+        WHERE site_id = ? AND session_id IS NOT NULL AND session_id != ''
+        ORDER BY seq DESC, created_at DESC
+        """,
+        (site_id,),
+    ).fetchall()
+
+    sessions_map: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        sid = str(row["session_id"] or "").strip()
+        if not sid:
+            continue
+        entry = sessions_map.get(sid)
+        created_at = str(row["created_at"] or "")
+        if entry is None:
+            wire_h = _json_loads(row["wire_request_headers_json"], {})
+            req_h = _json_loads(row["request_headers_json"], {})
+            entry = {
+                "session_id": sid,
+                "record_count": 0,
+                "routes_set": set(),
+                "auth_hint": _describe_auth_hint(wire_h, req_h),
+                "first_seen_at": created_at,
+                "last_seen_at": created_at,
+            }
+            sessions_map[sid] = entry
+        entry["record_count"] += 1
+        entry["routes_set"].add((str(row["method"] or "GET"), str(row["path_template"] or "/")))
+        if created_at and (not entry["first_seen_at"] or created_at < entry["first_seen_at"]):
+            entry["first_seen_at"] = created_at
+        if created_at and created_at > entry["last_seen_at"]:
+            entry["last_seen_at"] = created_at
+
+    out = [
+        {
+            "session_id": e["session_id"],
+            "record_count": e["record_count"],
+            "route_count": len(e["routes_set"]),
+            "auth_hint": e["auth_hint"],
+            "first_seen_at": e["first_seen_at"],
+            "last_seen_at": e["last_seen_at"],
+        }
+        for e in sessions_map.values()
+    ]
+    out.sort(key=lambda item: item["last_seen_at"], reverse=True)
+    return out
+
+
+def compare_site_sessions(
+    conn: sqlite3.Connection,
+    site_id: str,
+    session_a: str,
+    session_b: str,
+) -> dict[str, Any]:
+    rows = conn.execute(
+        """
+        SELECT session_id, seq, method, path_template, url, status, response_body, created_at
+        FROM chrome_records
+        WHERE site_id = ? AND session_id IN (?, ?)
+        ORDER BY seq DESC, created_at DESC
+        """,
+        (site_id, session_a, session_b),
+    ).fetchall()
+
+    def _agg_session(target_sid: str) -> dict[tuple[str, str], dict[str, Any]]:
+        bucket: dict[tuple[str, str], dict[str, Any]] = {}
+        for rec in rows:
+            if str(rec["session_id"] or "") != target_sid:
+                continue
+            method = str(rec["method"] or "GET").upper()
+            ptpl = str(rec["path_template"] or "/")
+            key = (method, ptpl)
+            body_len = len(str(rec["response_body"] or ""))
+            status = int(rec["status"]) if rec["status"] is not None else None
+            seq = int(rec["seq"] or 0)
+            cur = bucket.get(key)
+            if cur is None:
+                bucket[key] = {
+                    "hit_count": 1,
+                    "latest_seq": seq,
+                    "status": status,
+                    "body_len": body_len,
+                    "url": str(rec["url"] or ""),
+                }
+            else:
+                cur["hit_count"] += 1
+                if seq > cur["latest_seq"]:
+                    cur["latest_seq"] = seq
+                    cur["status"] = status
+                    cur["body_len"] = body_len
+                    cur["url"] = str(rec["url"] or "")
+        return bucket
+
+    map_a = _agg_session(session_a)
+    map_b = _agg_session(session_b)
+
+    route_rows = conn.execute(
+        """
+        SELECT
+            r.*,
+            rev.status AS review_status,
+            rev.priority AS review_priority,
+            rev.note AS review_note,
+            (SELECT COUNT(*) FROM chrome_locations loc WHERE loc.route_id = r.id) AS location_count,
+            0 AS vendor_only
+        FROM chrome_routes r
+        LEFT JOIN chrome_reviews rev ON rev.route_id = r.id
+        WHERE r.site_id = ?
+        """,
+        (site_id,),
+    ).fetchall()
+    route_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for rr in route_rows:
+        fmt = _format_route_row(rr)
+        route_by_key[(fmt["method"], fmt["path_template"])] = fmt
+
+    def _is_2xx(st: int | None) -> bool:
+        return st is not None and 200 <= st < 300
+
+    def _is_denied(st: int | None) -> bool:
+        return st in (302, 401, 403)
+
+    all_keys = sorted(set(map_a.keys()) | set(map_b.keys()), key=lambda k: (k[1], k[0]))
+    items: list[dict[str, Any]] = []
+    counts = {"total": 0, "only_a": 0, "only_b": 0, "status_diff": 0, "same_access": 0, "suspect_count": 0}
+
+    for method, ptpl in all_keys:
+        a = map_a.get((method, ptpl))
+        b = map_b.get((method, ptpl))
+        rmeta = route_by_key.get((method, ptpl))
+        auto_tags = list(rmeta["auto_tags"]) if rmeta else []
+        triage_score = int(rmeta["triage_score"]) if rmeta else 0
+        route_id = str(rmeta["id"]) if rmeta else ""
+
+        st_a = a["status"] if a else None
+        st_b = b["status"] if b else None
+
+        suspect = False
+        suspect_reason = ""
+        if a and not b:
+            diff_kind = "only_a"
+            counts["only_a"] += 1
+            if _is_2xx(st_a):
+                suspect = True
+                suspect_reason = f"세션 A만 2xx({st_a}) 호출 — 권한 분리·강제 브라우징 점검"
+        elif b and not a:
+            diff_kind = "only_b"
+            counts["only_b"] += 1
+            if _is_2xx(st_b):
+                suspect = True
+                suspect_reason = f"세션 B만 2xx({st_b}) 호출 — 역방향 권한 점검"
+        elif st_a != st_b:
+            diff_kind = "status_diff"
+            counts["status_diff"] += 1
+            if (_is_2xx(st_a) and _is_denied(st_b)) or (_is_2xx(st_b) and _is_denied(st_a)):
+                suspect = True
+                suspect_reason = f"접근 제어 상태 불일치 ({st_a} vs {st_b})"
+            else:
+                suspect = True
+                suspect_reason = f"응답 상태 차이 ({st_a} vs {st_b})"
+        else:
+            diff_kind = "same_access"
+            counts["same_access"] += 1
+            len_a = a["body_len"] if a else 0
+            len_b = b["body_len"] if b else 0
+            max_len = max(len_a, len_b)
+            if _is_2xx(st_a):
+                if any(t in ("ADMIN", "IDOR", "FILE") for t in auto_tags) or method in ("POST", "PUT", "PATCH", "DELETE"):
+                    suspect = True
+                    suspect_reason = "양쪽 모두 2xx — 민감·상태변경 API 인가 재검증 권장"
+                elif max_len > 0 and abs(len_a - len_b) >= 100 and (abs(len_a - len_b) / max_len) >= 0.35:
+                    suspect = True
+                    suspect_reason = f"동일 상태({st_a})이나 본문 크기 차이 ({len_a}B vs {len_b}B)"
+
+        if suspect:
+            counts["suspect_count"] += 1
+        counts["total"] += 1
+
+        items.append(
+            {
+                "route_id": route_id,
+                "method": method,
+                "path_template": ptpl,
+                "diff_kind": diff_kind,
+                "suspect": suspect,
+                "suspect_reason": suspect_reason,
+                "triage_score": triage_score,
+                "auto_tags": auto_tags,
+                "session_a_status": st_a,
+                "session_a_hits": a["hit_count"] if a else 0,
+                "session_a_body_len": a["body_len"] if a else 0,
+                "session_b_status": st_b,
+                "session_b_hits": b["hit_count"] if b else 0,
+                "session_b_body_len": b["body_len"] if b else 0,
+            }
+        )
+
+    diff_rank = {"status_diff": 0, "only_a": 1, "only_b": 2, "same_access": 3}
+    items.sort(
+        key=lambda x: (
+            0 if x["suspect"] else 1,
+            diff_rank.get(x["diff_kind"], 4),
+            -x["triage_score"],
+            x["path_template"],
+            x["method"],
+        )
+    )
+    return {
+        "site_id": site_id,
+        "session_a": session_a,
+        "session_b": session_b,
+        "summary": counts,
+        "items": items,
+    }
 
 
 def export_routes(conn: sqlite3.Connection, site_id: str | None = None) -> list[dict[str, Any]]:

@@ -197,16 +197,24 @@ def generate_markdown_report(
     audit_findings: list[dict[str, Any]] = []
     audit_sev_totals: dict[str, int] = {k: 0 for k in SEVERITY_ORDER}
     audit_cat_totals: dict[str, int] = {}
+    audit_ignored_total = 0
+    audit_confirmed_total = 0
     if include_audit:
         for s in target_sites:
-            audit_findings.extend(list_findings(conn, s["id"], include_vendor=include_vendor, limit=500))
-            summ = summarize_findings(conn, s["id"], include_vendor=include_vendor)
+            audit_findings.extend(
+                list_findings(conn, s["id"], include_vendor=include_vendor, include_ignored=False, limit=500)
+            )
+            summ = summarize_findings(conn, s["id"], include_vendor=include_vendor, include_ignored=False)
             for sev_k, cnt in summ.get("by_severity", {}).items():
                 audit_sev_totals[sev_k] = audit_sev_totals.get(sev_k, 0) + int(cnt)
             for cat_k, cnt in summ.get("by_category", {}).items():
                 audit_cat_totals[cat_k] = audit_cat_totals.get(cat_k, 0) + int(cnt)
+            by_tri = summ.get("by_triage", {})
+            audit_ignored_total += int(by_tri.get("ignored", 0))
+            audit_confirmed_total += int(by_tri.get("confirmed", 0))
         audit_findings.sort(
             key=lambda f: (
+                0 if f.get("triage_status") == "confirmed" else 1,
                 SEVERITY_ORDER.get(str(f.get("severity") or "info").lower(), 4),
                 str(f.get("category") or ""),
                 str(f.get("target_url") or ""),
@@ -380,7 +388,8 @@ def generate_markdown_report(
             lines.append("")
 
     if include_audit:
-        lines.extend(["---", "", f"## 4. 패시브 보안 감사 결과 ({len(audit_findings)}건)", ""])
+        ignored_note = f" · 오탐 무시 {audit_ignored_total}건 제외" if audit_ignored_total > 0 else ""
+        lines.extend(["---", "", f"## 4. 패시브 보안 감사 결과 ({len(audit_findings)}건{ignored_note})", ""])
         if not audit_findings:
             lines.append("_저장된 패시브 보안 감사 탐지 결과가 없습니다._")
         else:
@@ -391,9 +400,11 @@ def generate_markdown_report(
                 ]
             )
             for f in audit_findings[:100]:
+                conf_mark = " (확정)" if f.get("triage_status") == "confirmed" else ""
                 lines.append(
-                    "| `{sev}` | `{cat}` | `{rule}` | {target} | L{line}:{col} |".format(
+                    "| `{sev}`{conf} | `{cat}` | `{rule}` | {target} | L{line}:{col} |".format(
                         sev=str(f.get("severity") or "info").upper(),
+                        conf=conf_mark,
                         cat=safe_md_cell(f.get("category"), 24),
                         rule=safe_md_cell(f.get("rule_id"), 48),
                         target=safe_md_cell(f.get("target_url"), 90),
@@ -404,11 +415,14 @@ def generate_markdown_report(
             lines.append("")
             for f_idx, f in enumerate(audit_findings[:60], start=1):
                 sev_u = str(f.get("severity") or "info").upper()
-                lines.append(f"### 4.{f_idx}. [{sev_u}] {f.get('title')}")
+                conf_prefix = "[확정] " if f.get("triage_status") == "confirmed" else ""
+                lines.append(f"### 4.{f_idx}. {conf_prefix}[{sev_u}] {f.get('title')}")
                 lines.append("")
                 lines.append(
                     f"- **규칙 / 엔진**: `{f.get('rule_id')}` (`{f.get('engine')}`) · **대상**: `{f.get('target_url')}` (L{f.get('line')}:{f.get('col')})"
                 )
+                if f.get("triage_note"):
+                    lines.append(f"> **분석 메모**: {f['triage_note']}")
                 if f.get("masked_value"):
                     lines.append(f"- **식별값(마스킹)**: `{f['masked_value']}`")
                 if f.get("detail"):
@@ -438,6 +452,8 @@ def generate_markdown_report(
             "routes_included": len(selected_routes),
             "uninvoked_count": uninvoked_count,
             "audit_total": len(audit_findings),
+            "audit_confirmed_total": audit_confirmed_total,
+            "audit_ignored_total": audit_ignored_total,
             "audit_by_severity": audit_sev_totals,
             "scope": norm_scope,
             "mask_sensitive": mask_sensitive,

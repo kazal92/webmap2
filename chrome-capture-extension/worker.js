@@ -2,6 +2,7 @@
 
 const UPLOAD_CONCURRENCY = 4;
 const RECORD_TIMEOUT_MS = 30000;
+const DEFAULT_SERVER_URL = "http://127.0.0.1:9000";
 const PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 function validateProjectId(raw) {
@@ -306,12 +307,13 @@ function createUploadQueue({
   let completed = 0;
   let failed = 0;
   const idleWaiters = [];
+  const activeControllers = new Set();
 
   function notifyIfIdle() {
     if (active === 0 && pending.length === 0) {
       while (idleWaiters.length > 0) {
         const resolve = idleWaiters.shift();
-        resolve();
+        resolve({ timedOut: false });
       }
     }
   }
@@ -321,6 +323,7 @@ function createUploadQueue({
       const task = pending.shift();
       active += 1;
       const controller = new AbortController();
+      activeControllers.add(controller);
       const timer = setTimeout(() => controller.abort(new Error("Upload timeout")), timeoutMs);
 
       Promise.resolve()
@@ -335,11 +338,24 @@ function createUploadQueue({
         })
         .finally(() => {
           clearTimeout(timer);
+          activeControllers.delete(controller);
           active -= 1;
           pump();
           notifyIfIdle();
         });
     }
+  }
+
+  function cancelAll(reason = new Error("Upload canceled")) {
+    while (pending.length > 0) {
+      const task = pending.shift();
+      failed += 1;
+      task.reject(reason);
+    }
+    for (const controller of activeControllers) {
+      controller.abort(reason);
+    }
+    notifyIfIdle();
   }
 
   return {
@@ -349,9 +365,30 @@ function createUploadQueue({
         pump();
       });
     },
-    drain() {
-      if (active === 0 && pending.length === 0) return Promise.resolve();
-      return new Promise((resolve) => idleWaiters.push(resolve));
+    cancelAll,
+    drain(options = {}) {
+      const { maxWaitMs = 0, abortOnTimeout = false } = options || {};
+      if (active === 0 && pending.length === 0) {
+        return Promise.resolve({ timedOut: false });
+      }
+      return new Promise((resolve) => {
+        let timer = null;
+        const onIdle = (res) => {
+          if (timer) clearTimeout(timer);
+          resolve(res || { timedOut: false });
+        };
+        idleWaiters.push(onIdle);
+        if (maxWaitMs > 0) {
+          timer = setTimeout(() => {
+            const idx = idleWaiters.indexOf(onIdle);
+            if (idx >= 0) idleWaiters.splice(idx, 1);
+            if (abortOnTimeout) {
+              cancelAll(new Error("Stop drain timeout"));
+            }
+            resolve({ timedOut: true });
+          }, maxWaitMs);
+        }
+      });
     },
     stats() {
       return {
@@ -362,6 +399,74 @@ function createUploadQueue({
       };
     },
   };
+}
+
+async function stopCaptureSession({
+  state,
+  detachDebugger,
+  uploadQueue,
+  stopRemoteSession,
+  clearLocalContext,
+  saveState,
+  drainMaxWaitMs = 2000,
+}) {
+  const prevTabId = state.tabId;
+  const prevSessionId = state.sessionId;
+  let drainTimedOut = false;
+  let remoteStopError = "";
+
+  state.status = "stopping";
+  state.tabId = null;
+
+  if (typeof clearLocalContext === "function") {
+    clearLocalContext();
+  }
+
+  if (prevTabId != null && typeof detachDebugger === "function") {
+    try {
+      await detachDebugger(prevTabId);
+    } catch {
+      // Already detached or tab closed
+    }
+  }
+
+  if (uploadQueue && typeof uploadQueue.drain === "function") {
+    const drainRes = await uploadQueue.drain({
+      maxWaitMs: drainMaxWaitMs,
+      abortOnTimeout: true,
+    });
+    drainTimedOut = Boolean(drainRes && drainRes.timedOut);
+  }
+
+  state.sessionId = null;
+  state.browserToken = null;
+  state.status = "stopped";
+
+  if (prevSessionId && typeof stopRemoteSession === "function") {
+    try {
+      await stopRemoteSession(prevSessionId);
+    } catch (err) {
+      remoteStopError = String((err && err.message) || err || "연결 실패");
+    }
+  }
+
+  if (remoteStopError) {
+    state.lastError = `서버 연결이 끊겨 로컬 캡처만 중지했습니다 (${remoteStopError})`;
+  } else if (drainTimedOut) {
+    state.lastError = "일부 대기 업로드를 취소하고 로컬 캡처를 중지했습니다.";
+  } else {
+    state.lastError = "";
+  }
+
+  if (typeof saveState === "function") {
+    try {
+      await saveState();
+    } catch {
+      // ignore storage error on stop
+    }
+  }
+
+  return { ok: true, state, remoteStopError, drainTimedOut };
 }
 
 class RequestTracker {
@@ -546,7 +651,7 @@ class WebSocketTracker {
 // Chrome MV3 Service Worker wiring
 if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
   const runtimeState = {
-    serverUrl: "http://127.0.0.1:8765",
+    serverUrl: DEFAULT_SERVER_URL,
     projectId: "default",
     scopeOrigin: "",
     includeSubdomains: true,
@@ -644,8 +749,10 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         },
       })
       .catch((err) => {
-        runtimeState.errors += 1;
-        runtimeState.lastError = String(err.message || err);
+        if (runtimeState.status === "active" || runtimeState.status === "paused") {
+          runtimeState.errors += 1;
+          runtimeState.lastError = String(err.message || err);
+        }
       });
   }
 
@@ -893,8 +1000,10 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
       return;
     }
     uploadQueue.enqueue({ kind: "ws", data: frame }).catch((err) => {
-      runtimeState.errors += 1;
-      runtimeState.lastError = String(err.message || err);
+      if (runtimeState.status === "active" || runtimeState.status === "paused") {
+        runtimeState.errors += 1;
+        runtimeState.lastError = String(err.message || err);
+      }
     });
   }
 
@@ -1029,8 +1138,10 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
       const record = tracker.consumeRecord(params.requestId, bodyText);
       if (record) {
         uploadQueue.enqueue(record).catch((err) => {
-          runtimeState.errors += 1;
-          runtimeState.lastError = String(err.message || err);
+          if (runtimeState.status === "active" || runtimeState.status === "paused") {
+            runtimeState.errors += 1;
+            runtimeState.lastError = String(err.message || err);
+          }
         });
       }
     } else if (method === "Network.loadingFailed") {
@@ -1048,18 +1159,27 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     }
   });
 
-  async function apiRequest(method, path, body, serverUrlOverride) {
-    const base = String(serverUrlOverride || runtimeState.serverUrl || "http://127.0.0.1:8765").replace(/\/+$/, "");
+  async function apiRequest(method, path, body, serverUrlOverride, options = {}) {
+    const base = String(serverUrlOverride || runtimeState.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, "");
     const headers = {};
     if (method !== "GET") {
       headers["Content-Type"] = "application/json";
       headers["x-webmap-action"] = "sync";
     }
-    const resp = await fetch(`${base}${path}`, {
-      method,
-      headers,
-      body: method === "GET" ? undefined : body ? JSON.stringify(body) : "{}",
-    });
+    const timeoutMs = Number(options && options.timeoutMs) > 0 ? Number(options.timeoutMs) : 8000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("요청 시간 초과")), timeoutMs);
+    let resp;
+    try {
+      resp = await fetch(`${base}${path}`, {
+        method,
+        headers,
+        body: method === "GET" ? undefined : body ? JSON.stringify(body) : "{}",
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!resp.ok) {
       let detail = "";
       try {
@@ -1080,12 +1200,12 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     return resp.json();
   }
 
-  function apiGet(path, serverUrlOverride) {
-    return apiRequest("GET", path, null, serverUrlOverride);
+  function apiGet(path, serverUrlOverride, options) {
+    return apiRequest("GET", path, null, serverUrlOverride, options);
   }
 
-  function apiPost(path, body, serverUrlOverride) {
-    return apiRequest("POST", path, body, serverUrlOverride);
+  function apiPost(path, body, serverUrlOverride, options) {
+    return apiRequest("POST", path, body, serverUrlOverride, options);
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -1122,7 +1242,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
       if (msg.type === "START") {
         const check = validateProjectId(msg.projectId);
         if (!check.ok) throw new Error("유효한 프로젝트를 선택하세요.");
-        runtimeState.serverUrl = msg.serverUrl || "http://127.0.0.1:8765";
+        runtimeState.serverUrl = msg.serverUrl || DEFAULT_SERVER_URL;
         runtimeState.projectId = check.id;
         runtimeState.scopeOrigin = msg.scopeOrigin;
         runtimeState.includeSubdomains = Boolean(msg.includeSubdomains);
@@ -1135,34 +1255,63 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
           scope_origin: runtimeState.scopeOrigin,
           include_subdomains: runtimeState.includeSubdomains,
         });
-        runtimeState.sessionId = data.session.id;
-        runtimeState.browserToken = data.session.browser_token;
-        runtimeState.status = "active";
+        const createdSessionId = data.session.id;
+        let attachedTabId = null;
+        try {
+          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+          if (!tab || !tab.id) throw new Error("No active tab found");
+          await chrome.debugger.attach({ tabId: tab.id }, "1.3");
+          attachedTabId = tab.id;
+          await chrome.debugger.sendCommand({ tabId: tab.id }, "Network.enable");
 
-        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (!tab || !tab.id) throw new Error("No active tab found");
-        runtimeState.tabId = tab.id;
-        await chrome.debugger.attach({ tabId: tab.id }, "1.3");
-        await chrome.debugger.sendCommand({ tabId: tab.id }, "Network.enable");
-        clearSnapTimers();
-        mainFrameId = null;
-        lastSyncedMetaSig = "";
-        pendingNavVisitKey = "";
-        const tabUrl = tab.url || "";
-        latestPageCtx = {
-          page_url: tabUrl,
-          page_path: pagePathFromUrl(tabUrl),
-          page_key: normalizePageKey(tabUrl),
-          page_title: "",
-          heading: "",
-          active_nav: "",
-          breadcrumb: [],
-          menu_name: "",
-        };
-        latestTriggerCtx = null;
-        await installPageContextHooks(tab.id);
-        await saveState();
-        sendResponse({ ok: true, state: runtimeState });
+          runtimeState.sessionId = createdSessionId;
+          runtimeState.browserToken = data.session.browser_token;
+          runtimeState.tabId = tab.id;
+          runtimeState.status = "active";
+
+          clearSnapTimers();
+          mainFrameId = null;
+          lastSyncedMetaSig = "";
+          pendingNavVisitKey = "";
+          const tabUrl = tab.url || "";
+          latestPageCtx = {
+            page_url: tabUrl,
+            page_path: pagePathFromUrl(tabUrl),
+            page_key: normalizePageKey(tabUrl),
+            page_title: "",
+            heading: "",
+            active_nav: "",
+            breadcrumb: [],
+            menu_name: "",
+          };
+          latestTriggerCtx = null;
+          await installPageContextHooks(tab.id);
+          await saveState();
+          sendResponse({ ok: true, state: runtimeState });
+        } catch (err) {
+          if (attachedTabId != null) {
+            try {
+              await chrome.debugger.detach({ tabId: attachedTabId });
+            } catch {
+              // Ignore cleanup detach failure
+            }
+          }
+          runtimeState.tabId = null;
+          runtimeState.sessionId = null;
+          runtimeState.browserToken = null;
+          runtimeState.status = "stopped";
+          if (createdSessionId) {
+            apiPost(`/api/v1/chrome/sessions/${createdSessionId}/stop`, null, null, { timeoutMs: 2500 }).catch(
+              () => {}
+            );
+          }
+          try {
+            await saveState();
+          } catch {
+            // ignore storage error
+          }
+          throw err;
+        }
         return;
       }
       if (msg.type === "PAUSE" && runtimeState.sessionId) {
@@ -1180,25 +1329,23 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         return;
       }
       if (msg.type === "STOP") {
-        clearSnapTimers();
-        mainFrameId = null;
-        lastSyncedMetaSig = "";
-        pendingNavVisitKey = "";
-        if (runtimeState.tabId) {
-          try {
-            await chrome.debugger.detach({ tabId: runtimeState.tabId });
-          } catch {
-            // Already detached
-          }
-          runtimeState.tabId = null;
-        }
-        await uploadQueue.drain();
-        if (runtimeState.sessionId) {
-          await apiPost(`/api/v1/chrome/sessions/${runtimeState.sessionId}/stop`);
-        }
-        runtimeState.status = "stopped";
-        await saveState();
-        sendResponse({ ok: true, state: runtimeState });
+        await stopCaptureSession({
+          state: runtimeState,
+          clearLocalContext: () => {
+            clearSnapTimers();
+            mainFrameId = null;
+            lastSyncedMetaSig = "";
+            pendingNavVisitKey = "";
+            tracker.entries.clear();
+            wsTracker.connections.clear();
+          },
+          detachDebugger: (tabId) => chrome.debugger.detach({ tabId }),
+          uploadQueue,
+          stopRemoteSession: (sid) =>
+            apiPost(`/api/v1/chrome/sessions/${sid}/stop`, null, null, { timeoutMs: 2500 }),
+          saveState,
+        });
+        sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
         return;
       }
       sendResponse({ ok: false, error: "Unknown command" });
@@ -1214,6 +1361,7 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     UPLOAD_CONCURRENCY,
     RECORD_TIMEOUT_MS,
+    DEFAULT_SERVER_URL,
     PROJECT_ID_RE,
     TWO_LEVEL_SUFFIXES,
     validateProjectId,
@@ -1231,6 +1379,7 @@ if (typeof module !== "undefined" && module.exports) {
     siteDomain,
     inCaptureScope,
     createUploadQueue,
+    stopCaptureSession,
     RequestTracker,
     WebSocketTracker,
   };

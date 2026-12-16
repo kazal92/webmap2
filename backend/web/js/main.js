@@ -11,6 +11,9 @@ import {
   buildSitesSignature,
   buildSourcemapsSignature,
   buildWsSignature,
+  buildHashRoute,
+  groupSitesForSelect,
+  parseHashRoute,
 } from "./format.js";
 import { initGraph } from "./graph.js";
 import { initInspector } from "./inspector.js";
@@ -36,6 +39,9 @@ const projectModalError = document.getElementById("projectModalError");
 const btnProjectModalCancel = document.getElementById("btnProjectModalCancel");
 const btnProjectModalSubmit = document.getElementById("btnProjectModalSubmit");
 const siteSelect = document.getElementById("siteSelect");
+const btnToggleSiteHidden = document.getElementById("btnToggleSiteHidden");
+const btnDeleteSite = document.getElementById("btnDeleteSite");
+const btnShowHiddenSites = document.getElementById("btnShowHiddenSites");
 const sessionPill = document.getElementById("sessionStatusPill");
 const toastEl = document.getElementById("toastBanner");
 const workspaceEl = document.getElementById("workspace");
@@ -98,22 +104,124 @@ function showToast(msg, isError = false) {
   toastTimer = setTimeout(() => toastEl.classList.add("hidden"), 3200);
 }
 
-function switchTab(tabName) {
-  state.activeTab = tabName;
+const TAB_ORDER = ["inspector", "pages", "scripts", "captures", "ws", "audit", "graph", "report"];
+const UI_STATE_STORAGE_KEY = "webmap2_ui_view";
+
+function saveUiSessionState() {
+  try {
+    sessionStorage.setItem(
+      UI_STATE_STORAGE_KEY,
+      JSON.stringify({
+        projectId: state.projectId || "",
+        siteId: state.siteId || "",
+        activeTab: state.activeTab || "inspector",
+        routeViewMode: state.routeViewMode || "list",
+      })
+    );
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function loadUiSessionState() {
+  try {
+    const raw = sessionStorage.getItem(UI_STATE_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function setTabCountBadge(elId, count, isAlert = false) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const n = Number(count || 0);
+  if (n <= 0) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    el.classList.remove("has-alert");
+    return;
+  }
+  el.textContent = String(n);
+  el.classList.remove("hidden");
+  el.classList.toggle("has-alert", Boolean(isAlert));
+}
+
+function updateTabBadges() {
+  setTabCountBadge("tabCountPages", (state.pages || []).length, false);
+  setTabCountBadge("tabCountScripts", (state.scripts || []).length, false);
+  setTabCountBadge("tabCountCaptures", (state.records || []).length, false);
+  setTabCountBadge("tabCountWs", (state.wsFrames || []).length, false);
+  const sevCounts = state.auditSummary?.by_severity || {};
+  const hasHighAudit = Number(sevCounts.critical || 0) + Number(sevCounts.high || 0) > 0;
+  setTabCountBadge("tabCountAudit", state.auditSummary?.total ?? (state.auditFindings || []).length, hasHighAudit);
+}
+
+let isRestoringHistory = false;
+
+function makeHistorySnapshot(tabName = state.activeTab) {
+  return {
+    projectId: state.projectId || "",
+    siteId: state.siteId || "",
+    tab: TAB_ORDER.includes(tabName) ? tabName : "inspector",
+    selectedRouteId: state.selectedRouteId || "",
+    selectedScriptId: state.selectedScriptId || "",
+    selectedPageId: state.selectedPageId || "",
+    selectedAuditId: state.selectedAuditId || "",
+  };
+}
+
+function isSameHistorySnapshot(a, b) {
+  if (!a || !b) return false;
+  return (
+    (a.projectId || "") === (b.projectId || "") &&
+    (a.siteId || "") === (b.siteId || "") &&
+    (a.tab || "") === (b.tab || "") &&
+    (a.selectedRouteId || "") === (b.selectedRouteId || "") &&
+    (a.selectedScriptId || "") === (b.selectedScriptId || "") &&
+    (a.selectedPageId || "") === (b.selectedPageId || "") &&
+    (a.selectedAuditId || "") === (b.selectedAuditId || "")
+  );
+}
+
+function syncBrowserHistory(tabName, { mode = "push" } = {}) {
+  if (mode === "none" || isRestoringHistory || typeof history === "undefined") return;
+  const nextHash = buildHashRoute(tabName, {}, TAB_ORDER);
+  const snap = makeHistorySnapshot(tabName);
+  try {
+    if (mode === "push" && window.location.hash === nextHash && isSameHistorySnapshot(history.state, snap)) {
+      history.replaceState(snap, "", nextHash);
+      return;
+    }
+    if (mode === "replace") {
+      history.replaceState(snap, "", nextHash);
+    } else {
+      history.pushState(snap, "", nextHash);
+    }
+  } catch {
+    // ignore history API errors
+  }
+}
+
+function switchTab(tabName, { historyMode = "push" } = {}) {
+  const safeTab = TAB_ORDER.includes(tabName) ? tabName : "inspector";
+  state.activeTab = safeTab;
   for (const btn of document.querySelectorAll(".tab-btn")) {
-    const active = btn.dataset.tab === tabName;
+    const active = btn.dataset.tab === safeTab;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
   }
-  document.getElementById("tabInspector").classList.toggle("active", tabName === "inspector");
-  document.getElementById("tabPages").classList.toggle("active", tabName === "pages");
-  document.getElementById("tabScripts").classList.toggle("active", tabName === "scripts");
-  document.getElementById("tabCaptures").classList.toggle("active", tabName === "captures");
-  document.getElementById("tabWs").classList.toggle("active", tabName === "ws");
-  document.getElementById("tabAudit").classList.toggle("active", tabName === "audit");
-  document.getElementById("tabGraph").classList.toggle("active", tabName === "graph");
-  document.getElementById("tabReport").classList.toggle("active", tabName === "report");
-  setLeftPaneOpen(tabName === "inspector");
+  document.getElementById("tabInspector").classList.toggle("active", safeTab === "inspector");
+  document.getElementById("tabPages").classList.toggle("active", safeTab === "pages");
+  document.getElementById("tabScripts").classList.toggle("active", safeTab === "scripts");
+  document.getElementById("tabCaptures").classList.toggle("active", safeTab === "captures");
+  document.getElementById("tabWs").classList.toggle("active", safeTab === "ws");
+  document.getElementById("tabAudit").classList.toggle("active", safeTab === "audit");
+  document.getElementById("tabGraph").classList.toggle("active", safeTab === "graph");
+  document.getElementById("tabReport").classList.toggle("active", safeTab === "report");
+  setLeftPaneOpen(safeTab === "inspector");
+  saveUiSessionState();
+  syncBrowserHistory(safeTab, { mode: historyMode });
 }
 
 const tree = initTree({
@@ -152,6 +260,7 @@ const inspector = initInspector({
   onJumpToScript: async (loc) => {
     state.scriptsSubTab = "docs";
     state.showFullScript = false;
+    state.selectedScriptId = loc.script_id;
     state.jumpTarget = {
       scriptId: loc.script_id,
       line: loc.line,
@@ -255,12 +364,55 @@ const scriptsView = initScripts({
   onToast: showToast,
 });
 
+async function runSiteAuditFlow() {
+  if (!state.siteId || state.auditRunning) return;
+  state.auditRunning = true;
+  auditView.render();
+  captureList.render();
+  try {
+    const res = await apiJson(
+      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/audit/run?project_id=${encodeURIComponent(state.projectId)}`,
+      { method: "POST", action: "sync" }
+    );
+    await loadAuditFindings();
+    showToast(`패시브 감사 완료: 총 ${res.summary.total}건 탐지`);
+  } catch (err) {
+    showToast(`감사 실패: ${err.message}`, true);
+  } finally {
+    state.auditRunning = false;
+    auditView.render();
+    captureList.render();
+  }
+}
+
 const captureList = initCaptureList({
   onSelectRoute: async (routeId) => {
     state.selectedRouteId = routeId;
     tree.render();
     await loadRouteDetail(routeId);
     switchTab("inspector");
+  },
+  onOpenScript: async (scriptId) => {
+    if (!scriptId) return;
+    state.scriptsSubTab = "docs";
+    state.showFullScript = false;
+    state.selectedScriptId = scriptId;
+    state.jumpTarget = null;
+    switchTab("scripts");
+    await loadScriptDetail(scriptId);
+  },
+  onRunAudit: runSiteAuditFlow,
+  onOpenAudit: ({ findingId = "", severity = "" } = {}) => {
+    if (findingId) state.selectedAuditId = findingId;
+    if (severity) state.auditFilters.severity = severity;
+    switchTab("audit");
+    auditView.render();
+  },
+  onLoadCaptureSessions: async () => {
+    await loadCaptureDiffSessions();
+  },
+  onRunSessionDiff: async (sessionA, sessionB) => {
+    await runCaptureSessionDiff(sessionA, sessionB);
   },
 });
 
@@ -272,31 +424,34 @@ const wsView = initWsFrames({
 });
 
 const auditView = initAudit({
-  onRunAudit: async () => {
-    if (!state.siteId || state.auditRunning) return;
-    state.auditRunning = true;
-    auditView.render();
-    try {
-      const res = await apiJson(
-        `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/audit/run?project_id=${encodeURIComponent(state.projectId)}`,
-        { method: "POST", action: "sync" }
-      );
-      await loadAuditFindings();
-      showToast(`패시브 감사 완료: 총 ${res.summary.total}건 탐지`);
-    } catch (err) {
-      showToast(`감사 실패: ${err.message}`, true);
-    } finally {
-      state.auditRunning = false;
-      auditView.render();
-    }
-  },
+  onRunAudit: runSiteAuditFlow,
   onReloadAudit: async () => {
     await loadAuditFindings();
+  },
+  onUpdateAuditTriage: async (findingId, status, note) => {
+    if (!state.siteId || !findingId) return;
+    try {
+      await apiJson(
+        `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/audit/${encodeURIComponent(findingId)}/triage?project_id=${encodeURIComponent(state.projectId)}&include_vendor=${state.auditFilters.includeVendor ? "true" : "false"}`,
+        {
+          method: "PUT",
+          action: "review",
+          body: JSON.stringify({ status, note }),
+        }
+      );
+      state.reportPreview = null;
+      await loadAuditFindings();
+      const label = status === "confirmed" ? "확정" : status === "ignored" ? "오탐 무시" : "미분류";
+      showToast(`감사 항목 상태를 '${label}'(으)로 저장했습니다.`);
+    } catch (err) {
+      showToast(`트리아지 저장 실패: ${err.message}`, true);
+    }
   },
   onJumpFromAudit: async (finding) => {
     if (finding.target_kind === "script" && finding.target_id) {
       state.scriptsSubTab = "docs";
       state.showFullScript = false;
+      state.selectedScriptId = finding.target_id;
       state.jumpTarget = {
         scriptId: finding.target_id,
         line: finding.line,
@@ -415,6 +570,7 @@ const graphView = initGraph({
   onOpenScript: async (nodeData) => {
     state.scriptsSubTab = "docs";
     state.showFullScript = false;
+    state.selectedScriptId = nodeData.script_id || "";
     state.jumpTarget = null;
     switchTab("scripts");
     await loadScriptDetail(nodeData.script_id);
@@ -450,6 +606,8 @@ subscribe(() => {
 function resetProjectDependentState() {
   state.siteId = "";
   state.sites = [];
+  state.hiddenSiteCount = 0;
+  state.includeHiddenSites = false;
   state.routes = [];
   state.selectedRouteId = "";
   state.routeDetail = null;
@@ -465,6 +623,11 @@ function resetProjectDependentState() {
   state.sourcemapSearchResults = null;
   state.records = [];
   state.recordsAnalysisSummary = null;
+  state.captureDiffSessions = [];
+  state.captureDiffSessionA = "";
+  state.captureDiffSessionB = "";
+  state.captureDiffData = null;
+  state.captureDiffLoading = false;
   state.wsConnections = [];
   state.wsFrames = [];
   state.auditFindings = [];
@@ -493,6 +656,8 @@ function clearProjectWorkspace() {
   sessionPill.textContent = "세션 없음";
   lastSignatures.session = null;
   resetViewSignatures();
+  syncSiteControls();
+  updateTabBadges();
   renderAll();
 }
 
@@ -521,11 +686,37 @@ async function loadProjects() {
   }
 }
 
+function syncSiteControls() {
+  const cur = (state.sites || []).find((s) => s.id === state.siteId) || null;
+  if (btnToggleSiteHidden) {
+    btnToggleSiteHidden.disabled = !cur;
+    btnToggleSiteHidden.textContent = cur && cur.hidden ? "복원" : "숨김";
+    btnToggleSiteHidden.title =
+      cur && cur.hidden
+        ? "숨긴 Origin 복원"
+        : "현재 Origin 숨김 (재분석 후에도 유지)";
+  }
+  if (btnDeleteSite) {
+    btnDeleteSite.disabled = !cur;
+  }
+  if (btnShowHiddenSites) {
+    const cnt = Number(state.hiddenSiteCount || 0);
+    const showBtn = cnt > 0 || Boolean(state.includeHiddenSites);
+    btnShowHiddenSites.classList.toggle("hidden", !showBtn);
+    btnShowHiddenSites.classList.toggle("active", Boolean(state.includeHiddenSites));
+    btnShowHiddenSites.textContent = state.includeHiddenSites ? `숨김 포함 (${cnt})` : `숨김 ${cnt}`;
+  }
+}
+
 async function loadSites({ fromPolling = false } = {}) {
   if (!state.projectId) return;
-  const data = await apiJson(`/api/v1/chrome/sites?project_id=${encodeURIComponent(state.projectId)}`);
+  const incHidden = state.includeHiddenSites ? "true" : "false";
+  const data = await apiJson(
+    `/api/v1/chrome/sites?project_id=${encodeURIComponent(state.projectId)}&include_hidden=${incHidden}`
+  );
   state.sites = data.sites || [];
-  const nextSitesSig = buildSitesSignature(state.sites);
+  state.hiddenSiteCount = Number(data.hidden_site_count || 0);
+  const nextSitesSig = `${incHidden}|${state.hiddenSiteCount}|${buildSitesSignature(state.sites)}`;
   if (state.sites.length === 0) {
     state.siteId = "";
     state.routes = [];
@@ -548,6 +739,8 @@ async function loadSites({ fromPolling = false } = {}) {
     siteSelect.textContent = "";
     resetViewSignatures();
     lastSignatures.sites = nextSitesSig;
+    syncSiteControls();
+    updateTabBadges();
     if (shouldRender) renderAll();
     return;
   }
@@ -564,15 +757,38 @@ async function loadSites({ fromPolling = false } = {}) {
     document.activeElement !== siteSelect;
   if (shouldRebuildSelect) {
     siteSelect.textContent = "";
-    for (const s of state.sites) {
-      const opt = document.createElement("option");
-      opt.value = s.id;
-      opt.textContent = `${s.origin} (경로 ${s.route_count})`;
-      if (s.id === state.siteId) opt.selected = true;
-      siteSelect.appendChild(opt);
-    }
+    const { activeTraffic, staticOnly, hidden } = groupSitesForSelect(state.sites);
+    const appendGroup = (label, items, formatter) => {
+      if (!items.length) return;
+      const og = document.createElement("optgroup");
+      og.label = label;
+      for (const s of items) {
+        const opt = document.createElement("option");
+        opt.value = s.id;
+        opt.textContent = formatter(s);
+        if (s.id === state.siteId) opt.selected = true;
+        og.appendChild(opt);
+      }
+      siteSelect.appendChild(og);
+    };
+    appendGroup(
+      "실제 통신 확인됨 (HTTP)",
+      activeTraffic,
+      (s) => `${s.origin} (경로 ${s.route_count})`
+    );
+    appendGroup(
+      "JS 발견 · 미확인 (정적 참조만)",
+      staticOnly,
+      (s) => `${s.origin} (JS ${s.route_count})`
+    );
+    appendGroup(
+      "숨긴 Origin",
+      hidden,
+      (s) => `[숨김] ${s.origin} (경로 ${s.route_count})`
+    );
     lastSignatures.sites = nextSitesSig;
   }
+  syncSiteControls();
   await Promise.all([
     loadRoutes({ fromPolling }),
     loadPages({ fromPolling }),
@@ -611,6 +827,7 @@ async function loadPages({ fromPolling = false } = {}) {
   }
   lastSignatures.pages = sig;
   pagesView.render();
+  updateTabBadges();
 }
 
 async function loadRouteDetail(routeId) {
@@ -632,6 +849,7 @@ async function loadScripts({ fromPolling = false } = {}) {
   if (fromPolling && sig === lastSignatures.scripts) return;
   lastSignatures.scripts = sig;
   scriptsView.render({ preserveScroll: fromPolling });
+  updateTabBadges();
 }
 
 async function loadScriptDetail(scriptId) {
@@ -673,6 +891,60 @@ async function loadRecords({ fromPolling = false } = {}) {
   if (fromPolling && sig === lastSignatures.records) return;
   lastSignatures.records = sig;
   captureList.render();
+  updateTabBadges();
+}
+
+async function loadCaptureDiffSessions() {
+  if (!state.siteId) return;
+  try {
+    const data = await apiJson(
+      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/sessions?project_id=${encodeURIComponent(state.projectId)}`
+    );
+    const list = data.sessions || [];
+    state.captureDiffSessions = list;
+    if (list.length >= 2) {
+      if (!list.some((s) => s.session_id === state.captureDiffSessionA)) {
+        state.captureDiffSessionA = list[0].session_id;
+      }
+      if (
+        !list.some((s) => s.session_id === state.captureDiffSessionB) ||
+        state.captureDiffSessionB === state.captureDiffSessionA
+      ) {
+        const alt = list.find((s) => s.session_id !== state.captureDiffSessionA) || list[1];
+        state.captureDiffSessionB = alt.session_id;
+      }
+      if (!state.captureDiffData) {
+        await runCaptureSessionDiff(state.captureDiffSessionA, state.captureDiffSessionB);
+        return;
+      }
+    }
+    captureList.render();
+  } catch (err) {
+    showToast(`세션 목록 로드 실패: ${err.message}`, true);
+  }
+}
+
+async function runCaptureSessionDiff(sessionA, sessionB) {
+  if (!state.siteId || !sessionA || !sessionB) return;
+  state.captureDiffSessionA = sessionA;
+  state.captureDiffSessionB = sessionB;
+  state.captureDiffLoading = true;
+  captureList.render();
+  try {
+    const qs = new URLSearchParams({
+      project_id: state.projectId,
+      session_a: sessionA,
+      session_b: sessionB,
+    });
+    state.captureDiffData = await apiJson(
+      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/sessions/diff?${qs.toString()}`
+    );
+  } catch (err) {
+    showToast(`세션 비교 실패: ${err.message}`, true);
+  } finally {
+    state.captureDiffLoading = false;
+    captureList.render();
+  }
 }
 
 async function loadSourcemaps({ fromPolling = false } = {}) {
@@ -767,6 +1039,7 @@ async function loadWsFrames({ fromPolling = false, skipRenderIfTyping = false } 
   if (typingInWs && prevLen === state.wsFrames.length) return;
   lastSignatures.ws = sig;
   wsView.render();
+  updateTabBadges();
 }
 
 async function loadAuditFindings({ fromPolling = false } = {}) {
@@ -774,6 +1047,7 @@ async function loadAuditFindings({ fromPolling = false } = {}) {
   const qs = new URLSearchParams({
     project_id: state.projectId,
     include_vendor: state.auditFilters.includeVendor ? "true" : "false",
+    include_ignored: "true",
   });
   const data = await apiJson(
     `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/audit?${qs.toString()}`
@@ -789,6 +1063,8 @@ async function loadAuditFindings({ fromPolling = false } = {}) {
   }
   lastSignatures.audit = sig;
   auditView.render();
+  captureList.render();
+  updateTabBadges();
 }
 
 async function loadReportPreview() {
@@ -834,7 +1110,7 @@ async function loadGraphData() {
     state.graphLoading = false;
     graphView.render();
     if (state.activeTab === "graph") {
-      requestAnimationFrame(() => graphView.resize());
+      requestAnimationFrame(() => graphView.resize({ fit: true }));
     }
   }
 }
@@ -911,6 +1187,11 @@ projectSelect.addEventListener("change", async () => {
   state.selectedSourceId = "";
   state.selectedSource = null;
   state.sourcemapSearchResults = null;
+  state.captureDiffSessions = [];
+  state.captureDiffSessionA = "";
+  state.captureDiffSessionB = "";
+  state.captureDiffData = null;
+  state.captureDiffLoading = false;
   state.graphData = null;
   state.graphSelectedNode = null;
   state.reportPreview = null;
@@ -918,12 +1199,15 @@ projectSelect.addEventListener("change", async () => {
   resetViewSignatures();
   await loadSites();
   await pollSessions({ skipRefresh: true });
+  saveUiSessionState();
   if (state.activeTab === "graph") await loadGraphData();
   if (state.activeTab === "report") await loadReportPreview();
 });
 
 siteSelect.addEventListener("change", async () => {
   state.siteId = siteSelect.value;
+  saveUiSessionState();
+  syncSiteControls();
   state.selectedRouteId = "";
   state.routeDetail = null;
   state.selectedScriptId = "";
@@ -932,6 +1216,11 @@ siteSelect.addEventListener("change", async () => {
   state.selectedSourceId = "";
   state.selectedSource = null;
   state.sourcemapSearchResults = null;
+  state.captureDiffSessions = [];
+  state.captureDiffSessionA = "";
+  state.captureDiffSessionB = "";
+  state.captureDiffData = null;
+  state.captureDiffLoading = false;
   state.graphData = null;
   state.graphSelectedNode = null;
   state.reportPreview = null;
@@ -948,9 +1237,107 @@ siteSelect.addEventListener("change", async () => {
   inspector.render();
   graphView.render();
   reportView.render();
+  if (state.activeTab === "captures" && state.captureViewMode === "diff") {
+    await loadCaptureDiffSessions();
+  }
   if (state.activeTab === "graph") await loadGraphData();
   if (state.activeTab === "report") await loadReportPreview();
 });
+
+if (btnToggleSiteHidden) {
+  btnToggleSiteHidden.addEventListener("click", async () => {
+    const cur = (state.sites || []).find((s) => s.id === state.siteId);
+    if (!cur) return;
+    const nextHidden = !Boolean(cur.hidden);
+    btnToggleSiteHidden.disabled = true;
+    try {
+      await apiJson(
+        `/api/v1/chrome/sites/${encodeURIComponent(cur.id)}/hidden?project_id=${encodeURIComponent(state.projectId)}`,
+        {
+          method: "PATCH",
+          action: "review",
+          body: JSON.stringify({ hidden: nextHidden }),
+        }
+      );
+      if (nextHidden) {
+        state.selectedRouteId = "";
+        state.routeDetail = null;
+      }
+      state.graphData = null;
+      state.reportPreview = null;
+      lastSignatures.sites = null;
+      resetViewSignatures();
+      await loadSites();
+      if (!state.siteId) {
+        renderAll();
+      } else {
+        inspector.render();
+        graphView.render();
+        reportView.render();
+        if (state.activeTab === "graph") await loadGraphData();
+        if (state.activeTab === "report") await loadReportPreview();
+      }
+      showToast(
+        nextHidden
+          ? `'${cur.origin}' Origin을 숨겼습니다 (재분석 후에도 유지)`
+          : `'${cur.origin}' Origin을 복원했습니다.`
+      );
+    } catch (err) {
+      showToast(`Origin 상태 변경 실패: ${err.message}`, true);
+    } finally {
+      syncSiteControls();
+    }
+  });
+}
+
+if (btnDeleteSite) {
+  btnDeleteSite.addEventListener("click", async () => {
+    const cur = (state.sites || []).find((s) => s.id === state.siteId);
+    if (!cur) return;
+    const msg =
+      `Origin '${cur.origin}' 및 하위 데이터(경로 ${cur.route_count ?? 0}건)를 프로젝트에서 영구 삭제할까요?\n` +
+      `(보존한 채 화면에서만 가리려면 취소 후 '숨김'을 사용하세요.)`;
+    if (!confirm(msg)) return;
+    btnDeleteSite.disabled = true;
+    try {
+      await apiJson(
+        `/api/v1/chrome/sites/${encodeURIComponent(cur.id)}?project_id=${encodeURIComponent(state.projectId)}`,
+        { method: "DELETE", action: "review" }
+      );
+      state.siteId = "";
+      state.selectedRouteId = "";
+      state.routeDetail = null;
+      state.graphData = null;
+      state.reportPreview = null;
+      lastSignatures.sites = null;
+      resetViewSignatures();
+      await loadSites();
+      if (state.siteId) {
+        inspector.render();
+        graphView.render();
+        reportView.render();
+        if (state.activeTab === "graph") await loadGraphData();
+        if (state.activeTab === "report") await loadReportPreview();
+      }
+      showToast(`'${cur.origin}' 삭제 완료`);
+    } catch (err) {
+      showToast(`Origin 삭제 실패: ${err.message}`, true);
+    } finally {
+      syncSiteControls();
+    }
+  });
+}
+
+if (btnShowHiddenSites) {
+  btnShowHiddenSites.addEventListener("click", async () => {
+    state.includeHiddenSites = !Boolean(state.includeHiddenSites);
+    lastSignatures.sites = null;
+    await loadSites();
+    showToast(
+      state.includeHiddenSites ? "숨긴 Origin도 목록에 표시합니다." : "숨긴 Origin을 목록에서 감춥니다."
+    );
+  });
+}
 
 // Project create / edit modal
 let projectModalMode = "create";
@@ -1182,39 +1569,201 @@ document.getElementById("btnExportJson").addEventListener("click", () => {
 
 for (const btn of document.querySelectorAll(".tab-btn")) {
   btn.addEventListener("click", () => {
-    switchTab(btn.dataset.tab);
-    if (btn.dataset.tab === "captures") {
-      loadRecords({ fromPolling: true }).catch(() => {});
+    activateTabByName(btn.dataset.tab, { historyMode: "push" });
+  });
+}
+
+// Resizable splitter (pointer capture + keyboard + persisted width)
+const LEFT_WIDTH_KEY = "webmap2_left_width";
+function applyLeftPaneWidth(px, { persist = false } = {}) {
+  if (!leftPane) return;
+  const maxPx = Math.max(
+    240,
+    Math.floor((workspaceEl?.getBoundingClientRect().width || window.innerWidth) * 0.75)
+  );
+  const w = Math.round(Math.max(240, Math.min(maxPx, Number(px) || 400)));
+  leftPane.style.width = `${w}px`;
+  leftPane.style.flexBasis = `${w}px`;
+  if (persist) {
+    try {
+      localStorage.setItem(LEFT_WIDTH_KEY, String(w));
+    } catch {
+      // ignore storage errors
     }
-    if (btn.dataset.tab === "graph") {
-      if (!state.graphData) loadGraphData();
-      else requestAnimationFrame(() => graphView.resize());
+  }
+  if (state.activeTab === "graph") {
+    requestAnimationFrame(() => graphView.resize());
+  }
+}
+
+try {
+  const savedWidth = Number(localStorage.getItem(LEFT_WIDTH_KEY));
+  if (Number.isFinite(savedWidth) && savedWidth >= 240) {
+    applyLeftPaneWidth(savedWidth);
+  }
+} catch {
+  // ignore storage errors
+}
+
+if (splitter && leftPane) {
+  let activePointerId = null;
+
+  const finishDrag = () => {
+    if (activePointerId === null) return;
+    activePointerId = null;
+    splitter.classList.remove("dragging");
+    document.body.classList.remove("is-resizing");
+    applyLeftPaneWidth(leftPane.getBoundingClientRect().width, { persist: true });
+  };
+
+  splitter.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    activePointerId = ev.pointerId;
+    try {
+      splitter.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // ignore capture errors
     }
-    if (btn.dataset.tab === "report" && !state.reportPreview) {
-      loadReportPreview();
+    splitter.classList.add("dragging");
+    document.body.classList.add("is-resizing");
+  });
+
+  splitter.addEventListener("pointermove", (ev) => {
+    if (activePointerId !== ev.pointerId) return;
+    const wsLeft = workspaceEl ? workspaceEl.getBoundingClientRect().left : 0;
+    applyLeftPaneWidth(ev.clientX - wsLeft);
+  });
+
+  splitter.addEventListener("pointerup", finishDrag);
+  splitter.addEventListener("pointercancel", finishDrag);
+  splitter.addEventListener("lostpointercapture", finishDrag);
+
+  splitter.addEventListener("dblclick", () => {
+    applyLeftPaneWidth(400, { persist: true });
+  });
+
+  splitter.addEventListener("keydown", (ev) => {
+    const cur = leftPane.getBoundingClientRect().width;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      applyLeftPaneWidth(cur - 24, { persist: true });
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      applyLeftPaneWidth(cur + 24, { persist: true });
     }
   });
 }
 
-// Resizable splitter (mouse + keyboard)
-let dragging = false;
-splitter.addEventListener("mousedown", () => {
-  dragging = true;
+function focusSearchForActiveTab() {
+  const searchSelectors = {
+    inspector: "#routeSearch",
+    pages: "#pagesSearchInput",
+    scripts: "#scriptFindInput, #scriptListSearchInput",
+    captures: "#captureSearchInput",
+    graph: "#graphSearchInput",
+  };
+  const sel = searchSelectors[state.activeTab] || "#routeSearch";
+  const target = document.querySelector(sel) || document.getElementById("routeSearch");
+  if (target) {
+    target.focus();
+    target.select?.();
+  }
+}
+
+function activateTabByName(tabName, { historyMode = "push" } = {}) {
+  switchTab(tabName, { historyMode });
+  if (tabName === "captures") {
+    loadRecords({ fromPolling: true }).catch(() => {});
+    if (state.captureViewMode === "diff") {
+      loadCaptureDiffSessions().catch(() => {});
+    }
+  } else if (tabName === "graph") {
+    if (!state.graphData) loadGraphData();
+    else requestAnimationFrame(() => graphView.resize({ fit: true }));
+  } else if (tabName === "report" && !state.reportPreview) {
+    loadReportPreview();
+  }
+}
+
+async function restoreFromHistory(snap, hashStr) {
+  isRestoringHistory = true;
+  try {
+    const parsed = parseHashRoute(hashStr, TAB_ORDER);
+    const targetTab =
+      snap && TAB_ORDER.includes(snap.tab) ? snap.tab : parsed.tab || "inspector";
+
+    if (
+      snap &&
+      snap.projectId &&
+      snap.projectId !== state.projectId &&
+      state.projects.some((p) => p.id === snap.projectId)
+    ) {
+      state.projectId = snap.projectId;
+      projectSelect.value = snap.projectId;
+      resetProjectDependentState();
+      lastSignatures.sites = null;
+      await loadSites();
+    } else if (
+      snap &&
+      snap.siteId &&
+      snap.siteId !== state.siteId &&
+      state.sites.some((s) => s.id === snap.siteId)
+    ) {
+      state.siteId = snap.siteId;
+      siteSelect.value = snap.siteId;
+      syncSiteControls();
+      resetViewSignatures();
+      await Promise.all([
+        loadRoutes(),
+        loadPages(),
+        loadScripts(),
+        loadSourcemaps(),
+        loadRecords(),
+        loadWsFrames(),
+        loadAuditFindings(),
+      ]);
+    }
+
+    activateTabByName(targetTab, { historyMode: "none" });
+
+    if (targetTab === "inspector") {
+      if (snap && snap.selectedRouteId && snap.selectedRouteId !== state.selectedRouteId) {
+        state.selectedRouteId = snap.selectedRouteId;
+        tree.render();
+        await loadRouteDetail(snap.selectedRouteId);
+      } else {
+        inspector.render();
+      }
+    } else if (targetTab === "scripts") {
+      if (snap && snap.selectedScriptId && snap.selectedScriptId !== state.selectedScriptId) {
+        await loadScriptDetail(snap.selectedScriptId);
+      }
+    } else if (targetTab === "pages") {
+      if (snap && snap.selectedPageId) {
+        state.selectedPageId = snap.selectedPageId;
+      }
+      pagesView.render();
+    } else if (targetTab === "audit") {
+      if (snap && snap.selectedAuditId) {
+        state.selectedAuditId = snap.selectedAuditId;
+      }
+      auditView.render();
+    }
+  } finally {
+    isRestoringHistory = false;
+  }
+}
+
+window.addEventListener("popstate", (ev) => {
+  restoreFromHistory(ev.state, window.location.hash).catch(() => {});
 });
-window.addEventListener("mouseup", () => {
-  dragging = false;
-});
-window.addEventListener("mousemove", (ev) => {
-  if (!dragging) return;
-  const width = Math.max(260, Math.min(window.innerWidth * 0.68, ev.clientX));
-  leftPane.style.width = `${width}px`;
-});
-splitter.addEventListener("keydown", (ev) => {
-  const cur = leftPane.getBoundingClientRect().width;
-  if (ev.key === "ArrowLeft") {
-    leftPane.style.width = `${Math.max(260, cur - 24)}px`;
-  } else if (ev.key === "ArrowRight") {
-    leftPane.style.width = `${Math.min(window.innerWidth * 0.68, cur + 24)}px`;
+
+window.addEventListener("hashchange", () => {
+  if (isRestoringHistory) return;
+  const parsed = parseHashRoute(window.location.hash, TAB_ORDER);
+  if (parsed.tab && parsed.tab !== state.activeTab) {
+    activateTabByName(parsed.tab, { historyMode: "replace" });
   }
 });
 
@@ -1233,12 +1782,20 @@ window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") document.activeElement.blur();
     return;
   }
+  if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key >= "1" && ev.key <= "8") {
+    const targetTab = TAB_ORDER[Number(ev.key) - 1];
+    if (targetTab) {
+      ev.preventDefault();
+      activateTabByName(targetTab);
+    }
+    return;
+  }
   if (ev.key === "[") {
     ev.preventDefault();
     setLeftPaneOpen(!leftPaneOpen);
   } else if (ev.key === "/") {
     ev.preventDefault();
-    document.getElementById("routeSearch").focus();
+    focusSearchForActiveTab();
   } else if (ev.key === "j" || ev.key === "ArrowDown") {
     ev.preventDefault();
     tree.moveSelection(1);
@@ -1280,9 +1837,20 @@ if (themeBtn) {
 }
 
 async function bootstrap() {
+  const hashRoute = parseHashRoute(window.location.hash, TAB_ORDER);
+  const saved = loadUiSessionState();
+  if (saved && saved.projectId) state.projectId = String(saved.projectId);
+  if (saved && saved.siteId) state.siteId = String(saved.siteId);
+  if (saved && (saved.routeViewMode === "tree" || saved.routeViewMode === "list")) {
+    state.routeViewMode = saved.routeViewMode;
+  }
   await loadProjects();
   await loadSites();
   await pollSessions({ skipRefresh: true });
+  const initialTab =
+    hashRoute.tab || (saved && TAB_ORDER.includes(saved.activeTab) ? saved.activeTab : "inspector");
+  activateTabByName(initialTab, { historyMode: "replace" });
+  saveUiSessionState();
   setInterval(() => pollSessions(), 3000);
 }
 

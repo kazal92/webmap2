@@ -230,6 +230,7 @@ def compute_route_triage(
     has_template: bool,
     has_form: bool,
     has_string: bool = False,
+    has_page: bool = False,
     last_status: int | None = None,
     params: dict[str, Any] | None = None,
 ) -> tuple[list[str], int]:
@@ -259,8 +260,13 @@ def compute_route_triage(
 
     tags: list[str] = []
 
-    # 1. UNINVOKED: static JS/HTML route reference (call, template, form, or non-asset string) without observed HTTP traffic
-    if not is_static_asset_get and not has_http and (has_call or has_template or has_form or has_string):
+    # 1. UNINVOKED: static JS/HTML route reference (call, template, form, or non-asset string) without observed HTTP or visited SPA page
+    if (
+        not is_static_asset_get
+        and not has_http
+        and not has_page
+        and (has_call or has_template or has_form or has_string)
+    ):
         tags.append("UNINVOKED")
 
     if not is_static_asset_get:
@@ -282,7 +288,9 @@ def compute_route_triage(
         # 5. IDOR: templated object ID or ownership parameter keys (skip bare root "/")
         is_idor = False
         if path_raw and path_raw != "/":
-            if _PATH_ID_PLACEHOLDER_RE.search(base_path):
+            if _PATH_ID_PLACEHOLDER_RE.search(base_path) or (
+                gql_op.startswith("/") and _PATH_ID_PLACEHOLDER_RE.search(gql_op)
+            ):
                 is_idor = True
             elif any((pk.lower() in _IDOR_PARAM_KEYS) or pk.lower().endswith(_IDOR_PARAM_SUFFIXES) for pk in param_keys):
                 is_idor = True

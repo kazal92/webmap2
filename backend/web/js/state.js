@@ -6,6 +6,8 @@ export const state = {
   projects: [],
   projectId: "default",
   sites: [],
+  includeHiddenSites: false,
+  hiddenSiteCount: 0,
   siteId: "",
   sessions: [],
   routes: [],
@@ -15,7 +17,13 @@ export const state = {
   selectedPageId: "",
   pageSearch: "",
   pagesAllSites: false,
+  pageHideCommonApis: false,
+  pageOnlyWithApis: false,
   scripts: [],
+  scriptFilters: {
+    search: "",
+    hideVendor: true,
+  },
   selectedScriptId: "",
   selectedScript: null,
   jumpTarget: null, // { scriptId, line, col, startOffset, endOffset }
@@ -31,6 +39,19 @@ export const state = {
   includeNodeModules: false,
   records: [],
   recordsAnalysisSummary: null,
+  captureViewMode: "list", // "list" | "tree" | "diff"
+  captureFilters: {
+    type: "all", // "all" | "api" | "script" | "errors" | "analyzing"
+    search: "",
+    sortKey: "seq", // "seq" | "method" | "status" | "path" | "mime" | "analysis" | "duration" | "time"
+    order: "desc", // "desc" | "asc"
+  },
+  captureDiffSessions: [],
+  captureDiffSessionA: "",
+  captureDiffSessionB: "",
+  captureDiffData: null,
+  captureDiffLoading: false,
+  captureDiffFilter: "all", // "all" | "suspect" | "only_a" | "status_diff" | "only_b" | "same_access"
   wsConnections: [],
   wsFrames: [],
   selectedWsFrameId: "",
@@ -48,11 +69,12 @@ export const state = {
   auditFilters: {
     category: "all",
     severity: "all",
+    triageStatus: "active", // "active" | "confirmed" | "open" | "ignored" | "all"
     search: "",
     includeVendor: false,
   },
   activeTab: "inspector",
-  routeViewMode: "tree", // "tree" | "list"
+  routeViewMode: "list", // "list" | "tree"
   filters: {
     source: "all",
     method: "ALL",
@@ -61,8 +83,8 @@ export const state = {
     includeHidden: false,
     triageTag: "all",
     reviewStatus: "all",
-    sortBy: "triage",
-    showRouteBadges: false,
+    sortBy: "path",
+    showRouteBadges: true,
   },
   reportOptions: {
     allSites: true,
@@ -74,6 +96,7 @@ export const state = {
   },
   reportPreview: null,
   reportLoading: false,
+  reportViewMode: "rendered", // "rendered" | "raw"
   graphData: null,
   graphLoading: false,
   graphSelectedNode: null,

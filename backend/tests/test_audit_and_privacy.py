@@ -14,7 +14,12 @@ from backend.app.analyzers.betterleaks import scan_secrets, verify_binary_sha256
 from backend.app.analyzers.http_audit import audit_http_record, decode_jwt, split_set_cookie_values
 from backend.app.analyzers.http_privacy import scan_pii
 from backend.app.store.sqlite_base import open_db
-from backend.tests.conftest import UI_SYNC_HEADERS, create_session, post_capture_record
+from backend.tests.conftest import (
+    UI_REVIEW_HEADERS,
+    UI_SYNC_HEADERS,
+    create_session,
+    post_capture_record,
+)
 
 
 def _make_jwt(header: dict, payload: dict, sig: str = "sig123") -> str:
@@ -469,3 +474,96 @@ def test_audit_run_backfills_legacy_script_sast_once(client: TestClient) -> None
     assert run2.status_code == 200
     assert run2.json()["summary"]["total"] == total1
 
+
+
+def test_audit_triage_persistence_and_report_exclusion(client: TestClient) -> None:
+    sess = create_session(client, scope_origin="https://triage-audit.example.co.kr")
+    res = post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 1,
+            "url": "https://triage-audit.example.co.kr/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": (
+                "function bad1(el, a) { el.innerHTML = a; }\n"
+                "function bad2(s) { return eval(s); }\n"
+            ),
+        },
+    )
+    assert res.status_code == 200
+    site_id = res.json()["site_id"]
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    run1 = client.post(
+        f"/api/v1/chrome/sites/{site_id}/audit/run?project_id=default",
+        headers=UI_SYNC_HEADERS,
+    )
+    assert run1.status_code == 200
+    findings = client.get(
+        f"/api/v1/chrome/sites/{site_id}/audit?project_id=default&category=sast"
+    ).json()["findings"]
+    assert len(findings) >= 2
+    xss_f = next(f for f in findings if f["rule_id"] == "dom_xss_sink")
+    eval_f = next(f for f in findings if f["rule_id"] == "code_eval_sink")
+
+    # Confirm one finding with note, ignore the other
+    c_resp = client.put(
+        f"/api/v1/chrome/sites/{site_id}/audit/{xss_f['id']}/triage?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"status": "confirmed", "note": "Verified unsanitized prop"},
+    )
+    assert c_resp.status_code == 200
+    assert c_resp.json()["triage"]["triage_status"] == "confirmed"
+
+    i_resp = client.put(
+        f"/api/v1/chrome/sites/{site_id}/audit/{eval_f['id']}/triage?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"status": "ignored", "note": "Dead legacy helper"},
+    )
+    assert i_resp.status_code == 200
+    assert i_resp.json()["summary"]["by_triage"]["confirmed"] == 1
+    assert i_resp.json()["summary"]["by_triage"]["ignored"] == 1
+
+    # Default GET /audit excludes ignored; include_ignored=true returns all
+    active_list = client.get(
+        f"/api/v1/chrome/sites/{site_id}/audit?project_id=default&category=sast"
+    ).json()["findings"]
+    assert any(f["id"] == xss_f["id"] and f["triage_status"] == "confirmed" for f in active_list)
+    assert all(f["id"] != eval_f["id"] for f in active_list)
+
+    all_list = client.get(
+        f"/api/v1/chrome/sites/{site_id}/audit?project_id=default&category=sast&include_ignored=true"
+    ).json()["findings"]
+    assert any(f["id"] == eval_f["id"] and f["triage_status"] == "ignored" for f in all_list)
+
+    # Re-running audit must preserve triage statuses & notes via fingerprint
+    run2 = client.post(
+        f"/api/v1/chrome/sites/{site_id}/audit/run?project_id=default",
+        headers=UI_SYNC_HEADERS,
+    )
+    assert run2.status_code == 200
+    after_rerun = client.get(
+        f"/api/v1/chrome/sites/{site_id}/audit?project_id=default&category=sast&include_ignored=true"
+    ).json()["findings"]
+    rerun_xss = next(f for f in after_rerun if f["rule_id"] == "dom_xss_sink")
+    rerun_eval = next(f for f in after_rerun if f["rule_id"] == "code_eval_sink")
+    assert rerun_xss["triage_status"] == "confirmed"
+    assert rerun_xss["triage_note"] == "Verified unsanitized prop"
+    assert rerun_eval["triage_status"] == "ignored"
+
+    # Markdown report must exclude ignored findings and annotate confirmed finding + note
+    rep = client.get(
+        f"/api/v1/projects/default/report/preview?site_id={site_id}&include_audit=true"
+    )
+    assert rep.status_code == 200
+    rep_json = rep.json()
+    assert rep_json["stats"]["audit_ignored_total"] == 1
+    assert rep_json["stats"]["audit_confirmed_total"] == 1
+    md = rep_json["markdown"]
+    assert "오탐 무시 1건 제외" in md
+    assert "[확정]" in md
+    assert "Verified unsanitized prop" in md
+    assert "code_eval_sink" not in md

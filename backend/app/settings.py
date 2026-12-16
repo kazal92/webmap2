@@ -183,8 +183,35 @@ def in_capture_scope(
     return target_host == scope_dom or target_host.endswith(f".{scope_dom}")
 
 
-def valid_host_header(host_header: str | None, *, allow_test_host: bool = False) -> bool:
-    """Validate HTTP Host header against loopback names to mitigate DNS rebinding."""
+def _is_private_or_link_local_ip(host: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(_strip_brackets(host))
+        return bool((addr.is_private or addr.is_link_local) and not addr.is_unspecified and not addr.is_multicast)
+    except ValueError:
+        return False
+
+
+def is_lan_bind_host(bind_host: str | None) -> bool:
+    """Return True when server bind host explicitly exposes the app beyond loopback."""
+    clean = _strip_brackets(bind_host or "")
+    if not clean or clean in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    if clean in {"0.0.0.0", "::"}:
+        return True
+    try:
+        addr = ipaddress.ip_address(clean)
+        return not addr.is_loopback and not addr.is_multicast
+    except ValueError:
+        return True
+
+
+def valid_host_header(
+    host_header: str | None,
+    *,
+    allow_test_host: bool = False,
+    bind_host: str = "127.0.0.1",
+) -> bool:
+    """Validate HTTP Host header against allowed local or configured LAN hosts."""
     if not host_header:
         return False
     match = _HOST_HEADER_RE.match(host_header.strip())
@@ -200,7 +227,15 @@ def valid_host_header(host_header: str | None, *, allow_test_host: bool = False)
     allowed = {"127.0.0.1", "localhost", "::1"}
     if allow_test_host:
         allowed.add("testserver")
-    return raw_host in allowed
+    if raw_host in allowed:
+        return True
+
+    norm_bind = _strip_brackets(bind_host or "")
+    if norm_bind in {"0.0.0.0", "::"}:
+        return _is_private_or_link_local_ip(raw_host)
+    if norm_bind and norm_bind not in {"127.0.0.1", "localhost", "::1"}:
+        return raw_host == norm_bind
+    return False
 
 
 def is_loopback_client(client_host: str | None) -> bool:
@@ -214,6 +249,15 @@ def is_loopback_client(client_host: str | None) -> bool:
         return ipaddress.ip_address(clean).is_loopback
     except ValueError:
         return False
+
+
+def is_allowed_client(client_host: str | None, *, bind_host: str = "127.0.0.1") -> bool:
+    """Allow loopback clients always, plus private/link-local LAN clients when LAN-bound."""
+    if is_loopback_client(client_host):
+        return True
+    if not client_host or not is_lan_bind_host(bind_host):
+        return False
+    return _is_private_or_link_local_ip(client_host)
 
 
 def is_valid_extension_origin(origin: str | None) -> bool:

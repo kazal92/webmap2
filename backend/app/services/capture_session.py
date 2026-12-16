@@ -332,6 +332,14 @@ class CaptureSessionManager:
                         breadcrumb=page_breadcrumb,
                         increment_visit=is_doc_visit,
                     )
+                    upsert_route(
+                        conn,
+                        site_id=page_site["id"],
+                        path_template=page_path,
+                        method="GET",
+                        source_flag="PAGE",
+                        increment_hit=False,
+                    )
 
             targets: list[tuple[str, dict[str, list[str]], list[str], str]] = []
             if gql_ops:
@@ -346,7 +354,7 @@ class CaptureSessionManager:
 
             for idx, (tpl, t_params, t_tags, op_label) in enumerate(targets):
                 dedupe_raw = (
-                    f"{method}|{target_origin}{tpl}|{','.join(query_keys)}|"
+                    f"{sess.id}|{method}|{target_origin}{tpl}|{','.join(query_keys)}|"
                     f"{status_int}|{req_body_hash}|{op_label}"
                 )
                 dedupe_key = hashlib.sha256(dedupe_raw.encode("utf-8")).hexdigest()[:32]
@@ -526,6 +534,14 @@ class CaptureSessionManager:
                 heading=heading,
                 breadcrumb=breadcrumb,
                 increment_visit=is_navigation,
+            )
+            upsert_route(
+                conn,
+                site_id=page_site["id"],
+                path_template=page_path,
+                method="GET",
+                source_flag="PAGE",
+                increment_hit=False,
             )
 
         return {

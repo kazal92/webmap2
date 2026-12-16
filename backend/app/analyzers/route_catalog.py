@@ -36,6 +36,7 @@ _NUM_RE = re.compile(r"^\d+$")
 _TEMPLATE_EXPR_RE = re.compile(r"^\$\{([^}]+)\}$")
 _COLON_PARAM_RE = re.compile(r"^:([A-Za-z_][A-Za-z0-9_]*)$")
 _BRACED_PARAM_RE = re.compile(r"^\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+_NEXT_BRACKET_PARAM_RE = re.compile(r"^\[{1,2}(?:\.\.\.)?([A-Za-z_][A-Za-z0-9_]*)\]{1,2}$")
 
 _NOISE_EXACT = frozenset(
     {
@@ -49,6 +50,9 @@ _NOISE_EXACT = frozenset(
         "/@vite/client",
         "/@react-refresh",
         "/sockjs-node",
+        "/_app",
+        "/_error",
+        "/_document",
     }
 )
 
@@ -101,7 +105,7 @@ def is_noise_target(raw_target: str, *, has_base_url: bool = False, ref_kind: st
         return False
     # Reject bare strings without slash or extension unless query/relative endpoint
     if not (
-        lower.startswith(("http://", "https://", "//", "/", "./", "../"))
+        lower.startswith(("http://", "https://", "ws://", "wss://", "//", "/", "./", "../"))
         or ".do" in lower
         or ".jsp" in lower
         or ".aspx" in lower
@@ -122,7 +126,7 @@ def resolve_target_url(
     s = (raw_target or "").strip()
     if not s:
         return ""
-    if s.startswith(("http://", "https://")):
+    if s.startswith(("http://", "https://", "ws://", "wss://")):
         return s
 
     effective_base = (base_url or "").strip()
@@ -213,6 +217,10 @@ def normalize_path_template(path: str) -> str:
         braced_m = _BRACED_PARAM_RE.match(seg)
         if braced_m:
             out.append("{" + braced_m.group(1) + "}")
+            continue
+        next_m = _NEXT_BRACKET_PARAM_RE.match(seg)
+        if next_m:
+            out.append("{" + next_m.group(1) + "}")
             continue
         if _NUM_RE.match(seg):
             out.append("{id}")
