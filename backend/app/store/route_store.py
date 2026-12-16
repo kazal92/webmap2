@@ -12,6 +12,7 @@ from typing import Any
 
 from ..analyzers.triage import AUTO_TRIAGE_TAG_CODES, compute_route_triage, sanitize_manual_tags
 from ..settings import origin_of, site_domain
+from .page_store import find_related_routes_by_params, list_pages_for_route
 from .sqlite_base import utc_now_iso
 
 
@@ -115,6 +116,9 @@ def insert_record(
     started_at: str,
     duration_ms: float,
     dedupe_key: str,
+    page_url: str = "",
+    menu_name: str = "",
+    trigger_label: str = "",
 ) -> tuple[str, bool]:
     existing = conn.execute(
         "SELECT id FROM chrome_records WHERE site_id = ? AND dedupe_key = ?",
@@ -131,8 +135,9 @@ def insert_record(
             id, site_id, session_id, seq, method, url, path, path_template, query_string,
             status, mime_type, resource_type, request_headers_json, wire_request_headers_json,
             request_body, response_headers_json, response_body, body_truncated,
-            redirect_chain_json, initiator_url, started_at, duration_ms, dedupe_key, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            redirect_chain_json, initiator_url, page_url, menu_name, trigger_label,
+            started_at, duration_ms, dedupe_key, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             rec_id,
@@ -155,6 +160,9 @@ def insert_record(
             1 if body_truncated else 0,
             json.dumps(redirect_chain, ensure_ascii=False),
             initiator_url,
+            page_url or "",
+            menu_name or "",
+            trigger_label or "",
             started_at or now,
             float(duration_ms or 0.0),
             dedupe_key,
@@ -577,6 +585,9 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
                 "body_truncated": bool(rec["body_truncated"]),
                 "redirect_chain": _json_loads(rec["redirect_chain_json"], []),
                 "initiator_url": rec["initiator_url"],
+                "page_url": rec["page_url"] if "page_url" in rec.keys() else "",
+                "menu_name": rec["menu_name"] if "menu_name" in rec.keys() else "",
+                "trigger_label": rec["trigger_label"] if "trigger_label" in rec.keys() else "",
                 "started_at": rec["started_at"],
                 "duration_ms": rec["duration_ms"],
                 "created_at": rec["created_at"],
@@ -638,6 +649,8 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
         "route": route,
         "records": records,
         "locations": locations,
+        "related_routes": find_related_routes_by_params(conn, route_id),
+        "pages": list_pages_for_route(conn, route_id),
         "review": {
             "route_id": route_id,
             "status": route["review_status"],

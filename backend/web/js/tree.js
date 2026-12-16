@@ -23,11 +23,40 @@ export function initTree({ onSelectRoute, onToast }) {
   const searchEl = document.getElementById("routeSearch");
   const methodEl = document.getElementById("methodFilter");
   const chipsEl = document.getElementById("sourceFilterChips");
+  const secondaryChipsEl = document.getElementById("secondarySourceChips");
   const triageChipsEl = document.getElementById("triageFilterChips");
   const hideVendorEl = document.getElementById("chkHideVendor");
   const includeHiddenEl = document.getElementById("chkIncludeHidden");
   const reviewStatusEl = document.getElementById("reviewStatusFilter");
   const sortSelectEl = document.getElementById("routeSortSelect");
+  const toggleFiltersBtn = document.getElementById("btnToggleRouteFilters");
+  const advFiltersBox = document.getElementById("routeAdvancedFilters");
+
+  function syncFilterChipsUI() {
+    for (const c of document.querySelectorAll("[data-source]")) {
+      c.classList.toggle("active", c.dataset.source === state.filters.source);
+    }
+    for (const c of document.querySelectorAll("[data-quick-tag]")) {
+      c.classList.toggle("active", c.dataset.quickTag === state.filters.triageTag);
+    }
+    if (triageChipsEl) {
+      for (const c of triageChipsEl.querySelectorAll(".chip")) {
+        c.classList.toggle("active", (c.dataset.tag || "all") === state.filters.triageTag);
+      }
+    }
+    if (toggleFiltersBtn) {
+      let activeAdv = 0;
+      if (state.filters.method !== "ALL") activeAdv += 1;
+      if (["js_refs", "js_only", "gql_only"].includes(state.filters.source)) activeAdv += 1;
+      if (state.filters.triageTag !== "all") activeAdv += 1;
+      if (state.filters.reviewStatus !== "all") activeAdv += 1;
+      if (state.filters.includeHidden) activeAdv += 1;
+      if (!state.filters.hideVendor) activeAdv += 1;
+      const open = advFiltersBox && !advFiltersBox.classList.contains("hidden");
+      toggleFiltersBtn.textContent = `${activeAdv > 0 ? `필터 (${activeAdv})` : "필터"} ${open ? "▴" : "▾"}`;
+      toggleFiltersBtn.classList.toggle("active", activeAdv > 0 || Boolean(open));
+    }
+  }
 
   function currentSiteOrigin() {
     const site = state.sites.find((s) => s.id === state.siteId);
@@ -55,6 +84,7 @@ export function initTree({ onSelectRoute, onToast }) {
 
   function render() {
     const prevScrollTop = container.scrollTop;
+    syncFilterChipsUI();
     container.textContent = "";
     const filtered = filterRoutes(state.routes, state.filters);
     countBadge.textContent = `${filtered.length}건`;
@@ -97,14 +127,7 @@ export function initTree({ onSelectRoute, onToast }) {
           methodEl.value = "ALL";
           includeHiddenEl.checked = false;
           if (reviewStatusEl) reviewStatusEl.value = "all";
-          for (const c of chipsEl.querySelectorAll(".chip")) {
-            c.classList.toggle("active", c.dataset.source === "all");
-          }
-          if (triageChipsEl) {
-            for (const c of triageChipsEl.querySelectorAll(".chip")) {
-              c.classList.toggle("active", c.dataset.tag === "all");
-            }
-          }
+          syncFilterChipsUI();
           emit("filters");
         });
         box.appendChild(resetBtn);
@@ -196,14 +219,15 @@ export function initTree({ onSelectRoute, onToast }) {
       if (r.has_string) meta.appendChild(makeBadge("STRING", "src-STRING"));
       if (r.vendor_only) meta.appendChild(makeBadge("VENDOR", "src-VENDOR"));
       if (r.param_count > 0) meta.appendChild(makeBadge(`P:${r.param_count}`, "src-STRING"));
-      for (const t of r.auto_tags || []) {
+      const shownTags = (r.auto_tags || []).filter((t) => t !== "UNINVOKED").slice(0, 2);
+      if ((r.auto_tags || []).includes("UNINVOKED")) {
+        meta.appendChild(makeBadge(TRIAGE_TAG_LABELS.UNINVOKED || "미호출 API", "tag-UNINVOKED"));
+      }
+      for (const t of shownTags) {
         meta.appendChild(makeBadge(TRIAGE_TAG_LABELS[t] || t, `tag-${t}`));
       }
       for (const mt of r.manual_tags || []) {
         meta.appendChild(makeBadge(`#${mt}`, "tag-manual"));
-      }
-      if ((r.triage_score || 0) >= 20) {
-        meta.appendChild(makeBadge(`S:${r.triage_score}`, "tag-score"));
       }
       if (r.review_status && r.review_status !== "todo") {
         meta.appendChild(makeBadge(r.review_status === "done" ? "검토완료" : "점검중", "st-3xx"));
@@ -218,6 +242,7 @@ export function initTree({ onSelectRoute, onToast }) {
     }
     container.appendChild(frag);
     container.scrollTop = prevScrollTop;
+    syncFilterChipsUI();
   }
 
   searchEl.addEventListener("input", () => {
@@ -225,20 +250,39 @@ export function initTree({ onSelectRoute, onToast }) {
     render();
   });
 
+  if (toggleFiltersBtn && advFiltersBox) {
+    toggleFiltersBtn.addEventListener("click", () => {
+      advFiltersBox.classList.toggle("hidden");
+      syncFilterChipsUI();
+    });
+  }
+
   methodEl.addEventListener("change", () => {
     state.filters.method = methodEl.value;
     render();
   });
 
-  chipsEl.addEventListener("click", (ev) => {
+  const handleChipGroupClick = (ev) => {
     const btn = ev.target.closest(".chip");
     if (!btn) return;
-    state.filters.source = btn.dataset.source;
-    for (const c of chipsEl.querySelectorAll(".chip")) {
-      c.classList.toggle("active", c === btn);
+    if (btn.dataset.quickTag) {
+      const qTag = btn.dataset.quickTag;
+      state.filters.triageTag = state.filters.triageTag === qTag ? "all" : qTag;
+      syncFilterChipsUI();
+      render();
+      return;
     }
-    render();
-  });
+    if (btn.dataset.source) {
+      state.filters.source = btn.dataset.source;
+      syncFilterChipsUI();
+      render();
+    }
+  };
+
+  chipsEl.addEventListener("click", handleChipGroupClick);
+  if (secondaryChipsEl) {
+    secondaryChipsEl.addEventListener("click", handleChipGroupClick);
+  }
 
   hideVendorEl.addEventListener("change", () => {
     state.filters.hideVendor = hideVendorEl.checked;
@@ -255,9 +299,7 @@ export function initTree({ onSelectRoute, onToast }) {
       const btn = ev.target.closest(".chip");
       if (!btn) return;
       state.filters.triageTag = btn.dataset.tag || "all";
-      for (const c of triageChipsEl.querySelectorAll(".chip")) {
-        c.classList.toggle("active", c === btn);
-      }
+      syncFilterChipsUI();
       render();
     });
   }

@@ -20,6 +20,7 @@ from ..analyzers.route_catalog import (
 from ..analyzers.sourcemap import extract_inline_sourcemap, parse_sourcemap_json
 from ..launcher_config import AnalysisConfig
 from ..settings import http_origin_of, in_capture_scope, normalize_origin, origin_of
+from ..store.page_store import link_page_route, normalize_page_path, upsert_page
 from ..store.project_store import ProjectStore
 from ..store.route_store import ensure_site, insert_record, upsert_route
 from ..store.script_store import upsert_sourcemap, upsert_script
@@ -282,6 +283,25 @@ class CaptureSessionManager:
         req_ct = self._header_value(wire_headers, "content-type") or self._header_value(
             req_headers, "content-type"
         )
+        resource_type = str(payload.get("resource_type") or "")
+        page_ctx = payload.get("page_context") if isinstance(payload.get("page_context"), dict) else {}
+        raw_page_url = str(page_ctx.get("page_url") or "").strip()
+        if not raw_page_url:
+            if resource_type in {"XHR", "Fetch"}:
+                ref_hdr = self._header_value(wire_headers, "referer") or self._header_value(req_headers, "referer")
+                if ref_hdr and in_capture_scope(ref_hdr, sess.scope_origin, sess.include_subdomains):
+                    raw_page_url = ref_hdr
+            elif doc_kind == "html" or resource_type == "Document":
+                raw_page_url = raw_url
+        if raw_page_url and not in_capture_scope(raw_page_url, sess.scope_origin, sess.include_subdomains):
+            raw_page_url = ""
+        page_menu_name = str(page_ctx.get("menu_name") or "").strip()
+        page_title = str(page_ctx.get("page_title") or "").strip()
+        page_heading = str(page_ctx.get("heading") or "").strip()
+        page_breadcrumb = page_ctx.get("breadcrumb") if isinstance(page_ctx.get("breadcrumb"), list) else []
+        trigger_label = str(page_ctx.get("trigger_label") or "").strip()
+        trigger_kind = str(page_ctx.get("trigger_kind") or "load").strip()
+
         http_params = extract_http_params(raw_url, req_ct, req_body)
         gql_ops = extract_graphql_operations(raw_url, req_ct, req_body, method=method)
 
@@ -293,6 +313,25 @@ class CaptureSessionManager:
         with db_session(db_path) as conn:
             site = ensure_site(conn, target_origin)
             site_id = site["id"]
+
+            page_id_for_record: str | None = None
+            if raw_page_url and doc_kind != "js" and resource_type != "Script":
+                page_origin = origin_of(raw_page_url)
+                if page_origin:
+                    page_site = ensure_site(conn, page_origin)
+                    page_path = normalize_page_path(raw_page_url)
+                    is_doc_visit = (resource_type == "Document") or (doc_kind == "html")
+                    page_id_for_record = upsert_page(
+                        conn,
+                        site_id=page_site["id"],
+                        page_path=page_path,
+                        sample_url=raw_page_url,
+                        menu_name=page_menu_name,
+                        page_title=page_title,
+                        heading=page_heading,
+                        breadcrumb=page_breadcrumb,
+                        increment_visit=is_doc_visit,
+                    )
 
             targets: list[tuple[str, dict[str, list[str]], list[str], str]] = []
             if gql_ops:
@@ -324,7 +363,7 @@ class CaptureSessionManager:
                     query_string=parsed.query or "",
                     status=status_int,
                     mime_type=mime_type,
-                    resource_type=str(payload.get("resource_type") or ""),
+                    resource_type=resource_type,
                     request_headers=req_headers if isinstance(req_headers, dict) else {},
                     wire_request_headers=wire_headers if isinstance(wire_headers, dict) else {},
                     request_body=req_body,
@@ -336,6 +375,9 @@ class CaptureSessionManager:
                     started_at=str(payload.get("started_at") or utc_now_iso()),
                     duration_ms=float(payload.get("duration_ms") or 0.0),
                     dedupe_key=dedupe_key,
+                    page_url=raw_page_url,
+                    menu_name=page_menu_name,
+                    trigger_label=trigger_label,
                 )
                 route_id = upsert_route(
                     conn,
@@ -348,6 +390,23 @@ class CaptureSessionManager:
                     tags=t_tags,
                     increment_hit=not was_deduped,
                 )
+                if page_id_for_record:
+                    should_link = (
+                        (raw_url.split("#", 1)[0] != raw_page_url.split("#", 1)[0])
+                        or (method != "GET")
+                        or (resource_type in {"XHR", "Fetch"})
+                    )
+                    if should_link:
+                        link_page_route(
+                            conn,
+                            page_id=page_id_for_record,
+                            route_id=route_id,
+                            route_site_id=site_id,
+                            trigger_label=trigger_label,
+                            trigger_kind=trigger_kind,
+                            source_kind="RUNTIME",
+                            status=status_int,
+                        )
                 if idx == 0:
                     first_rec_id = rec_id
                     first_route_id = route_id

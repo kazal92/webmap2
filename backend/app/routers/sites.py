@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from ..services.reanalyze import reanalyze_project_or_site_sync
+from ..store.page_store import list_pages_with_routes, update_page_menu_name
 from ..store.route_store import (
     build_attack_surface_graph,
     get_route_detail,
@@ -45,6 +46,10 @@ class ReviewBody(BaseModel):
 
 class ManualTagsBody(BaseModel):
     manual_tags: list[str] = []
+
+
+class UpdatePageMenuBody(BaseModel):
+    custom_menu_name: str = ""
 
 
 def _resolve_db_path(request: Request, project_id: str):
@@ -355,3 +360,34 @@ def get_site_graph(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"site_id": site_id, **graph}
+
+
+@router.get("/sites/{site_id}/pages")
+def get_site_pages(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    all_sites: bool = Query(True),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        pages = list_pages_with_routes(conn, site_id=site_id, all_sites=all_sites)
+    return {"site_id": site_id, "pages": pages}
+
+
+@router.patch("/pages/{page_id}")
+def patch_page_menu_name(
+    request: Request,
+    page_id: str,
+    body: UpdatePageMenuBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        updated = update_page_menu_name(conn, page_id, body.custom_menu_name)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Page not found")
+    return {"page": updated}

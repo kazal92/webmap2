@@ -33,6 +33,58 @@ function pickSelectedProjectId(projects, preferredId) {
   return list.length > 0 && list[0] && list[0].id ? String(list[0].id) : "";
 }
 
+function sanitizeTriggerLabel(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\s+/g, " ").trim().slice(0, 60);
+}
+
+function deriveMenuName({ breadcrumb, activeNav, heading, title, pagePath } = {}) {
+  if (Array.isArray(breadcrumb)) {
+    const cleanBc = breadcrumb.map((x) => sanitizeTriggerLabel(String(x || ""))).filter(Boolean);
+    if (cleanBc.length > 0) {
+      return cleanBc.slice(0, 4).join(" > ").slice(0, 80);
+    }
+  }
+  for (const cand of [activeNav, heading, title, pagePath]) {
+    const clean = sanitizeTriggerLabel(String(cand || ""));
+    if (clean) return clean.slice(0, 80);
+  }
+  return "/";
+}
+
+function resolvePageContextForRequest(pageCtx, triggerCtx, nowMs, { windowMs = 3000, resourceType = "" } = {}) {
+  const base = pageCtx && typeof pageCtx === "object" ? pageCtx : {};
+  const pageUrl = typeof base.page_url === "string" ? base.page_url.trim() : "";
+  const pageTitle = sanitizeTriggerLabel(base.page_title || "");
+  const heading = sanitizeTriggerLabel(base.heading || "");
+  const breadcrumb = Array.isArray(base.breadcrumb)
+    ? base.breadcrumb.map((x) => sanitizeTriggerLabel(String(x || ""))).filter(Boolean).slice(0, 6)
+    : [];
+  const menuName = sanitizeTriggerLabel(base.menu_name || "") || deriveMenuName({
+    breadcrumb,
+    activeNav: base.active_nav || "",
+    heading,
+    title: pageTitle,
+    pagePath: base.page_path || "/",
+  });
+
+  const isDoc = String(resourceType || "") === "Document";
+  const trig = triggerCtx && typeof triggerCtx === "object" ? triggerCtx : null;
+  const fresh = trig && typeof trig.ts === "number" && Number(nowMs || 0) - trig.ts <= windowMs;
+  const trigLabel = !isDoc && fresh ? sanitizeTriggerLabel(trig.label || "") : "";
+  const trigKind = !isDoc && fresh && trigLabel ? String(trig.kind || "click") : "load";
+
+  return {
+    page_url: pageUrl,
+    page_title: pageTitle,
+    menu_name: menuName,
+    heading,
+    breadcrumb,
+    trigger_label: trigLabel || "페이지 로드",
+    trigger_kind: trigKind,
+  };
+}
+
 const TWO_LEVEL_SUFFIXES = new Set([
   "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr", "re.kr", "pe.kr", "mil.kr",
   "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
@@ -190,7 +242,7 @@ class RequestTracker {
     this.entries = new Map();
   }
 
-  onRequestWillBeSent(params) {
+  onRequestWillBeSent(params, pageContext = null) {
     const id = params.requestId;
     if (!id || !params.request) return;
     const prev = this.entries.get(id);
@@ -208,6 +260,13 @@ class RequestTracker {
       });
     }
 
+    const effPageCtx =
+      pageContext && pageContext.page_url
+        ? pageContext
+        : prev && prev.pageContext
+          ? prev.pageContext
+          : null;
+
     this.entries.set(id, {
       requestId: id,
       url: params.request.url,
@@ -220,6 +279,7 @@ class RequestTracker {
       startTs: prev ? prev.startTs : Number(params.timestamp || 0),
       startedAt: prev ? prev.startedAt : new Date().toISOString(),
       redirectChain,
+      pageContext: effPageCtx,
       status: null,
       mimeType: "",
       responseHeaders: {},
@@ -291,6 +351,7 @@ class RequestTracker {
       response_body: responseBody || "",
       redirect_chain: entry.redirectChain,
       initiator_url: entry.initiatorUrl,
+      page_context: entry.pageContext || undefined,
       started_at: entry.startedAt,
       duration_ms: entry.durationMs,
     };
@@ -373,6 +434,111 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
 
   const tracker = new RequestTracker();
   const wsTracker = new WebSocketTracker();
+  let latestPageCtx = {
+    page_url: "",
+    page_path: "/",
+    page_title: "",
+    heading: "",
+    active_nav: "",
+    breadcrumb: [],
+    menu_name: "",
+  };
+  let latestTriggerCtx = null;
+
+  const CONTEXT_TRACKER_SCRIPT = `(() => {
+    const send = (payload) => {
+      try {
+        if (typeof window.__webmap2Ctx === "function") {
+          window.__webmap2Ctx(JSON.stringify(payload));
+        }
+      } catch {}
+    };
+    const clean = (s) => String(s || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+    const snap = () => {
+      try {
+        const bc = Array.from(document.querySelectorAll('nav[aria-label*="breadcrumb" i] li, .breadcrumb li, [class*="breadcrumb"] li, .breadcrumb a'))
+          .map((el) => clean(el.innerText || el.textContent))
+          .filter(Boolean)
+          .slice(0, 5);
+        const navEl = document.querySelector('[aria-current="page"], nav .active, nav a.selected, .sidebar .active, .menu .active');
+        const hEl = document.querySelector("main h1, h1, main h2, h2");
+        send({
+          kind: "page",
+          page_url: location.href,
+          page_path: location.pathname || "/",
+          page_title: clean(document.title),
+          heading: hEl ? clean(hEl.innerText || hEl.textContent) : "",
+          active_nav: navEl ? clean(navEl.innerText || navEl.textContent) : "",
+          breadcrumb: bc
+        });
+      } catch {}
+    };
+    if (window.__webmap2TrackerInstalled) {
+      snap();
+      return;
+    }
+    window.__webmap2TrackerInstalled = true;
+    const labelFor = (el) => {
+      if (!el || !el.tagName) return "";
+      const tag = el.tagName.toLowerCase();
+      if (tag === "input") {
+        const tp = String(el.type || "").toLowerCase();
+        if (tp === "submit" || tp === "button" || tp === "reset") return clean(el.value || el.getAttribute("aria-label"));
+        return "";
+      }
+      return clean(el.getAttribute("aria-label") || el.innerText || el.textContent || el.getAttribute("title"));
+    };
+    document.addEventListener("click", (ev) => {
+      try {
+        const target = ev.target && ev.target.closest
+          ? ev.target.closest('button, a, [role="button"], [role="menuitem"], [role="tab"], input[type="submit"], input[type="button"]')
+          : null;
+        if (!target) return;
+        const lbl = labelFor(target);
+        if (!lbl) return;
+        const role = String(target.getAttribute("role") || "").toLowerCase();
+        const tag = target.tagName.toLowerCase();
+        const kind = role === "tab" ? "tab" : (tag === "a" || role === "menuitem" ? "nav" : "click");
+        snap();
+        send({ kind: "trigger", label: lbl, trigger_kind: kind, page_url: location.href });
+      } catch {}
+    }, true);
+    document.addEventListener("submit", (ev) => {
+      try {
+        const form = ev.target;
+        if (!form || !form.querySelector) return;
+        const subBtn = form.querySelector('button[type="submit"], button:not([type]), input[type="submit"]');
+        const lbl = labelFor(subBtn) || "폼 제출";
+        snap();
+        send({ kind: "trigger", label: lbl, trigger_kind: "submit", page_url: location.href });
+      } catch {}
+    }, true);
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", snap, { once: true });
+    } else {
+      snap();
+    }
+    window.addEventListener("popstate", () => setTimeout(snap, 60));
+    window.addEventListener("hashchange", () => setTimeout(snap, 60));
+  })();`;
+
+  async function installPageContextHooks(tabId) {
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+    } catch {}
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
+      await chrome.debugger.sendCommand({ tabId }, "Runtime.addBinding", { name: "__webmap2Ctx" });
+      await chrome.debugger.sendCommand({ tabId }, "Page.addScriptToEvaluateOnNewDocument", {
+        source: CONTEXT_TRACKER_SCRIPT,
+      });
+      await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+        expression: CONTEXT_TRACKER_SCRIPT,
+      });
+    } catch {
+      // Ignore pages that disallow script evaluation
+    }
+  }
   const uploadQueue = createUploadQueue({
     concurrency: UPLOAD_CONCURRENCY,
     timeoutMs: RECORD_TIMEOUT_MS,
@@ -418,8 +584,61 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     if (!runtimeState.tabId || source.tabId !== runtimeState.tabId) return;
     if (runtimeState.status !== "active") return;
 
+    if (method === "Runtime.bindingCalled" && params && params.name === "__webmap2Ctx") {
+      try {
+        const info = JSON.parse(params.payload || "{}");
+        if (info.kind === "trigger" && info.label) {
+          latestTriggerCtx = {
+            label: sanitizeTriggerLabel(info.label),
+            kind: String(info.trigger_kind || "click"),
+            ts: Date.now(),
+          };
+          if (info.page_url) latestPageCtx.page_url = String(info.page_url);
+        } else if (info.kind === "page") {
+          latestPageCtx = {
+            page_url: String(info.page_url || latestPageCtx.page_url || ""),
+            page_path: String(info.page_path || "/"),
+            page_title: String(info.page_title || ""),
+            heading: String(info.heading || ""),
+            active_nav: String(info.active_nav || ""),
+            breadcrumb: Array.isArray(info.breadcrumb) ? info.breadcrumb : [],
+            menu_name: deriveMenuName({
+              breadcrumb: info.breadcrumb,
+              activeNav: info.active_nav,
+              heading: info.heading,
+              title: info.page_title,
+              pagePath: info.page_path,
+            }),
+          };
+        }
+      } catch {
+        // ignore malformed binding payload
+      }
+      return;
+    }
+
+    if (method === "Page.navigatedWithinDocument" && params && params.url) {
+      latestPageCtx.page_url = String(params.url);
+      setTimeout(() => {
+        if (runtimeState.tabId === source.tabId && runtimeState.status === "active") {
+          chrome.debugger.sendCommand(
+            { tabId: source.tabId },
+            "Runtime.evaluate",
+            { expression: CONTEXT_TRACKER_SCRIPT }
+          ).catch(() => {});
+        }
+      }, 120);
+      return;
+    }
+
     if (method === "Network.requestWillBeSent") {
-      tracker.onRequestWillBeSent(params);
+      if (params && params.type === "Document" && params.request && params.request.url) {
+        latestPageCtx.page_url = String(params.request.url);
+      }
+      const pageCtx = resolvePageContextForRequest(latestPageCtx, latestTriggerCtx, Date.now(), {
+        resourceType: params && params.type ? params.type : "",
+      });
+      tracker.onRequestWillBeSent(params, pageCtx);
     } else if (method === "Network.requestWillBeSentExtraInfo") {
       tracker.onRequestWillBeSentExtraInfo(params);
     } else if (method === "Network.responseReceived") {
@@ -572,6 +791,17 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         runtimeState.tabId = tab.id;
         await chrome.debugger.attach({ tabId: tab.id }, "1.3");
         await chrome.debugger.sendCommand({ tabId: tab.id }, "Network.enable");
+        latestPageCtx = {
+          page_url: tab.url || "",
+          page_path: "/",
+          page_title: tab.title || "",
+          heading: "",
+          active_nav: "",
+          breadcrumb: [],
+          menu_name: tab.title || "",
+        };
+        latestTriggerCtx = null;
+        await installPageContextHooks(tab.id);
         await saveState();
         sendResponse({ ok: true, state: runtimeState });
         return;
@@ -626,6 +856,9 @@ if (typeof module !== "undefined" && module.exports) {
     validateProjectId,
     formatProjectOptionLabel,
     pickSelectedProjectId,
+    sanitizeTriggerLabel,
+    deriveMenuName,
+    resolvePageContextForRequest,
     originOf,
     httpOriginOf,
     siteDomain,

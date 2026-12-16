@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend.app.analyzers.triage import compute_route_triage, sanitize_manual_tags
 from backend.app.services.report_service import fenced_code_block, mask_header_value, safe_md_cell
-from backend.app.store.sqlite_base import open_db
+from backend.app.store.sqlite_base import SCHEMA_VERSION, open_db
 from backend.tests.conftest import UI_REVIEW_HEADERS, UI_SYNC_HEADERS, create_session, post_capture_record
 
 
@@ -53,7 +53,7 @@ def test_schema_v3_migrates_to_v4_with_manual_tags_column(isolated_projects_dir:
         cols = {str(r[1]) for r in migrated.execute("PRAGMA table_info(chrome_routes)").fetchall()}
         assert "manual_tags_json" in cols
         ver = migrated.execute("SELECT value FROM project_meta WHERE key='schema_version'").fetchone()[0]
-        assert ver == "4"
+        assert ver == str(SCHEMA_VERSION)
     finally:
         migrated.close()
 

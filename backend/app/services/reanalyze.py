@@ -13,6 +13,7 @@ from ..analyzers.route_catalog import is_noise_target, normalize_path_template, 
 from ..launcher_config import AnalysisConfig
 from ..settings import host_of, in_capture_scope, origin_of, site_domain
 from ..store.audit_store import clear_target_findings, upsert_finding
+from ..store.page_store import link_page_route, normalize_page_path, upsert_page
 from ..store.project_store import ProjectStore
 from ..store.route_store import add_location, ensure_site, upsert_route
 from ..store.script_store import (
@@ -107,6 +108,22 @@ def persist_analysis_output(
     affected_sites = set(clear_script_locations(conn, script_id))
     affected_sites.add(source_site_id)
 
+    html_page_id: str | None = None
+    if script.get("source_kind") == "html":
+        page_meta = analysis_res.get("page_meta") or {}
+        html_title = str(page_meta.get("title") or "").strip()
+        html_heading = str(page_meta.get("heading") or "").strip()
+        html_page_id = upsert_page(
+            conn,
+            site_id=source_site_id,
+            page_path=normalize_page_path(page_url),
+            sample_url=page_url,
+            menu_name=html_heading or html_title,
+            page_title=html_title,
+            heading=html_heading,
+            increment_visit=False,
+        )
+
     all_items = list(analysis_res.get("refs", [])) + list(analysis_res.get("strings", []))
     for item in all_items:
         raw_target = (item.get("raw_target") or "").strip()
@@ -174,6 +191,16 @@ def persist_analysis_output(
             query_fields=query_fields,
             confidence=str(item.get("confidence", "medium")),
         )
+        if html_page_id and ref_kind == "FORM":
+            link_page_route(
+                conn,
+                page_id=html_page_id,
+                route_id=route_id,
+                route_site_id=target_site_id,
+                trigger_label=str(item.get("submit_label") or "폼 제출"),
+                trigger_kind="form_static",
+                source_kind="STATIC",
+            )
         if ref_kind == "STRING":
             strings_added += 1
         else:

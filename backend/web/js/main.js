@@ -3,6 +3,7 @@ import { initAudit } from "./audit.js";
 import { initCaptureList } from "./capture_list.js";
 import {
   buildAuditSignature,
+  buildPagesSignature,
   buildRecordsSignature,
   buildRoutesSignature,
   buildScriptsSignature,
@@ -13,6 +14,7 @@ import {
 } from "./format.js";
 import { initGraph } from "./graph.js";
 import { initInspector } from "./inspector.js";
+import { initPages } from "./pages.js";
 import { initReport } from "./report.js";
 import { initScripts } from "./scripts.js";
 import { state, subscribe } from "./state.js";
@@ -23,6 +25,8 @@ const projectSelect = document.getElementById("projectSelect");
 const btnEditProject = document.getElementById("btnEditProject");
 const btnDeleteProject = document.getElementById("btnDeleteProject");
 const btnReanalyze = document.getElementById("btnReanalyze");
+const btnExportMenu = document.getElementById("btnExportMenu");
+const exportDropdown = document.getElementById("exportDropdown");
 const projectModalBackdrop = document.getElementById("projectModalBackdrop");
 const projectModalTitle = document.getElementById("projectModalTitle");
 const projectModalForm = document.getElementById("projectModalForm");
@@ -43,6 +47,7 @@ const lastSignatures = {
   session: null,
   sites: null,
   routes: null,
+  pages: null,
   scripts: null,
   sourcemaps: null,
   records: null,
@@ -53,6 +58,7 @@ const lastSignatures = {
 function resetViewSignatures() {
   lastSignatures.sites = null;
   lastSignatures.routes = null;
+  lastSignatures.pages = null;
   lastSignatures.scripts = null;
   lastSignatures.sourcemaps = null;
   lastSignatures.records = null;
@@ -77,6 +83,7 @@ function switchTab(tabName) {
     btn.setAttribute("aria-selected", active ? "true" : "false");
   }
   document.getElementById("tabInspector").classList.toggle("active", tabName === "inspector");
+  document.getElementById("tabPages").classList.toggle("active", tabName === "pages");
   document.getElementById("tabScripts").classList.toggle("active", tabName === "scripts");
   document.getElementById("tabCaptures").classList.toggle("active", tabName === "captures");
   document.getElementById("tabWs").classList.toggle("active", tabName === "ws");
@@ -95,6 +102,28 @@ const tree = initTree({
   onToast: showToast,
 });
 
+async function openRouteInInspector({ route_id, site_id }) {
+  if (!route_id) return;
+  if (site_id && site_id !== state.siteId) {
+    state.siteId = site_id;
+    siteSelect.value = site_id;
+    resetViewSignatures();
+    await Promise.all([
+      loadRoutes(),
+      loadPages(),
+      loadScripts(),
+      loadSourcemaps(),
+      loadRecords(),
+      loadWsFrames(),
+      loadAuditFindings(),
+    ]);
+  }
+  state.selectedRouteId = route_id;
+  tree.render();
+  await loadRouteDetail(route_id);
+  switchTab("inspector");
+}
+
 const inspector = initInspector({
   onJumpToScript: async (loc) => {
     state.scriptsSubTab = "docs";
@@ -109,10 +138,51 @@ const inspector = initInspector({
     switchTab("scripts");
     await loadScriptDetail(loc.script_id);
   },
+  onSelectRelatedRoute: async (rel) => {
+    await openRouteInInspector(rel);
+  },
+  onOpenPage: (pageId) => {
+    if (pageId) state.selectedPageId = pageId;
+    switchTab("pages");
+    pagesView.render();
+  },
   onToast: showToast,
   onReviewSaved: async () => {
-    await loadRoutes();
+    await Promise.all([loadRoutes(), loadPages()]);
     if (state.selectedRouteId) await loadRouteDetail(state.selectedRouteId);
+  },
+});
+
+const pagesView = initPages({
+  onOpenRoute: async (target) => {
+    await openRouteInInspector(target);
+  },
+  onRenamePage: async (pageId, customMenuName) => {
+    try {
+      await apiJson(
+        `/api/v1/chrome/pages/${encodeURIComponent(pageId)}?project_id=${encodeURIComponent(state.projectId)}`,
+        {
+          method: "PATCH",
+          action: "review",
+          body: JSON.stringify({ custom_menu_name: customMenuName }),
+        }
+      );
+      await loadPages();
+      if (state.selectedRouteId) await loadRouteDetail(state.selectedRouteId);
+      showToast("메뉴 이름을 저장했습니다.");
+    } catch (err) {
+      showToast(`메뉴명 저장 실패: ${err.message}`, true);
+    }
+  },
+  onExportMenuCsv: () => {
+    if (!state.projectId) {
+      showToast("먼저 프로젝트를 생성하세요.", true);
+      return;
+    }
+    window.open(
+      `/api/v1/projects/${encodeURIComponent(state.projectId)}/export?format=menu_csv`,
+      "_blank"
+    );
   },
 });
 
@@ -330,6 +400,8 @@ function resetProjectDependentState() {
   state.routes = [];
   state.selectedRouteId = "";
   state.routeDetail = null;
+  state.pages = [];
+  state.selectedPageId = "";
   state.scripts = [];
   state.selectedScriptId = "";
   state.selectedScript = null;
@@ -405,6 +477,8 @@ async function loadSites({ fromPolling = false } = {}) {
     state.routes = [];
     state.selectedRouteId = "";
     state.routeDetail = null;
+    state.pages = [];
+    state.selectedPageId = "";
     state.scripts = [];
     state.selectedScript = null;
     state.sourcemaps = [];
@@ -447,6 +521,7 @@ async function loadSites({ fromPolling = false } = {}) {
   }
   await Promise.all([
     loadRoutes({ fromPolling }),
+    loadPages({ fromPolling }),
     loadScripts({ fromPolling }),
     loadSourcemaps({ fromPolling }),
     loadRecords({ fromPolling }),
@@ -465,6 +540,22 @@ async function loadRoutes({ fromPolling = false } = {}) {
   if (fromPolling && sig === lastSignatures.routes) return;
   lastSignatures.routes = sig;
   tree.render();
+}
+
+async function loadPages({ fromPolling = false } = {}) {
+  if (!state.siteId) return;
+  const data = await apiJson(
+    `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/pages?project_id=${encodeURIComponent(state.projectId)}&all_sites=true`
+  );
+  state.pages = data.pages || [];
+  const sig = `${state.siteId}|${buildPagesSignature(state.pages)}`;
+  if (fromPolling && sig === lastSignatures.pages) return;
+  const activeEl = document.activeElement;
+  if (fromPolling && activeEl && activeEl.closest("#tabPages") && activeEl.matches("input, select, textarea")) {
+    return;
+  }
+  lastSignatures.pages = sig;
+  pagesView.render();
 }
 
 async function loadRouteDetail(routeId) {
@@ -722,6 +813,7 @@ async function pollSessions({ skipRefresh = false } = {}) {
 function renderAll() {
   tree.render();
   inspector.render();
+  pagesView.render();
   scriptsView.render();
   captureList.render();
   wsView.render();
@@ -769,6 +861,7 @@ siteSelect.addEventListener("change", async () => {
   resetViewSignatures();
   await Promise.all([
     loadRoutes(),
+    loadPages(),
     loadScripts(),
     loadSourcemaps(),
     loadRecords(),
@@ -940,11 +1033,32 @@ document.getElementById("btnReanalyze").addEventListener("click", async () => {
     showToast(`재분석 실패: ${err.message}`, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = "저장된 JS 다시 분석";
+    btn.textContent = "재분석";
   }
 });
 
+function closeExportMenu() {
+  if (!exportDropdown) return;
+  exportDropdown.classList.add("hidden");
+  if (btnExportMenu) btnExportMenu.setAttribute("aria-expanded", "false");
+}
+
+if (btnExportMenu && exportDropdown) {
+  btnExportMenu.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const opening = exportDropdown.classList.contains("hidden");
+    exportDropdown.classList.toggle("hidden", !opening);
+    btnExportMenu.setAttribute("aria-expanded", opening ? "true" : "false");
+  });
+  document.addEventListener("click", (ev) => {
+    if (!exportDropdown.contains(ev.target) && ev.target !== btnExportMenu) {
+      closeExportMenu();
+    }
+  });
+}
+
 document.getElementById("btnExportMd").addEventListener("click", () => {
+  closeExportMenu();
   if (!state.projectId) {
     showToast("먼저 프로젝트를 생성하세요.", true);
     return;
@@ -953,7 +1067,20 @@ document.getElementById("btnExportMd").addEventListener("click", () => {
   loadReportPreview();
 });
 
+document.getElementById("btnExportMenuCsv").addEventListener("click", () => {
+  closeExportMenu();
+  if (!state.projectId) {
+    showToast("먼저 프로젝트를 생성하세요.", true);
+    return;
+  }
+  window.open(
+    `/api/v1/projects/${encodeURIComponent(state.projectId)}/export?format=menu_csv`,
+    "_blank"
+  );
+});
+
 document.getElementById("btnExportCsv").addEventListener("click", () => {
+  closeExportMenu();
   if (!state.projectId) {
     showToast("먼저 프로젝트를 생성하세요.", true);
     return;
@@ -965,6 +1092,7 @@ document.getElementById("btnExportCsv").addEventListener("click", () => {
 });
 
 document.getElementById("btnExportJson").addEventListener("click", () => {
+  closeExportMenu();
   if (!state.projectId) {
     showToast("먼저 프로젝트를 생성하세요.", true);
     return;
@@ -1012,6 +1140,7 @@ splitter.addEventListener("keydown", (ev) => {
 
 // Global keyboard shortcuts
 window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") closeExportMenu();
   if (!projectModalBackdrop.classList.contains("hidden")) {
     if (ev.key === "Escape") {
       ev.preventDefault();

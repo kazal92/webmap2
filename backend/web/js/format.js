@@ -635,3 +635,11 @@ export function buildAuditSignature(findings, summary) {
   );
   return `${Number(summary?.total || 0)}|${sevPart}||${listSig}`;
 }
+
+export function buildPagesSignature(pages) {
+  return buildCollectionSignature(
+    pages,
+    (p) =>
+      `${p?.id || ""}:${p?.display_name || ""}:${p?.visit_count ?? 0}:${p?.route_count ?? 0}:${p?.high_risk_count ?? 0}:${p?.last_seen_at || ""}`
+  );
+}

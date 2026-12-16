@@ -7,6 +7,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from ..services.report_service import generate_markdown_report
+from ..store.page_store import export_menu_map_csv
 from ..store.route_store import export_routes, export_routes_csv
 from ..store.sqlite_base import db_session
 
@@ -96,7 +97,7 @@ def delete_project(request: Request, project_id: str) -> dict:
 def export_project_routes(
     request: Request,
     project_id: str,
-    format: str = Query("json", pattern="^(json|csv|md)$"),
+    format: str = Query("json", pattern="^(json|csv|md|menu_csv)$"),
     site_id: str | None = Query(None),
     scope: str = Query("all", pattern="^(all|priority|reviewed)$"),
     include_audit: bool = Query(True),
@@ -113,6 +114,13 @@ def export_project_routes(
         raise HTTPException(status_code=404, detail="Project not found")
 
     with db_session(db_path) as conn:
+        if format == "menu_csv":
+            menu_csv = export_menu_map_csv(conn, site_id=site_id)
+            return PlainTextResponse(
+                menu_csv,
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{project_id}-menu-map.csv"'},
+            )
         if format == "csv":
             csv_text = export_routes_csv(conn, site_id=site_id)
             return PlainTextResponse(

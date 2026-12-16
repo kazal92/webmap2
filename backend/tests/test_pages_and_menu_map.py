@@ -1,0 +1,298 @@
+"""Tests for v5 schema migration, Screen/Menu -> API mapping, shared-param links, and menu_csv."""
+
+from __future__ import annotations
+
+import csv
+import io
+import sqlite3
+
+from fastapi.testclient import TestClient
+
+from backend.app.store.sqlite_base import SCHEMA_VERSION, open_db
+from backend.tests.conftest import (
+    UI_REVIEW_HEADERS,
+    create_session,
+    post_capture_record,
+)
+
+
+def test_v4_to_v5_schema_migration(tmp_path) -> None:
+    db_file = tmp_path / "legacy_v4.sqlite3"
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO project_meta(key, value) VALUES ('schema_version', '4');
+        CREATE TABLE chrome_sites (
+            id TEXT PRIMARY KEY,
+            origin TEXT UNIQUE NOT NULL,
+            site_domain TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE chrome_routes (
+            id TEXT PRIMARY KEY,
+            site_id TEXT NOT NULL,
+            path_template TEXT NOT NULL,
+            method TEXT NOT NULL,
+            has_http INTEGER NOT NULL DEFAULT 0,
+            has_call INTEGER NOT NULL DEFAULT 0,
+            has_template INTEGER NOT NULL DEFAULT 0,
+            has_form INTEGER NOT NULL DEFAULT 0,
+            has_string INTEGER NOT NULL DEFAULT 0,
+            last_status INTEGER,
+            hit_count INTEGER NOT NULL DEFAULT 0,
+            params_json TEXT NOT NULL DEFAULT '{}',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            hidden INTEGER NOT NULL DEFAULT 0,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL
+        );
+        CREATE TABLE chrome_records (
+            id TEXT PRIMARY KEY,
+            site_id TEXT NOT NULL,
+            session_id TEXT,
+            seq INTEGER NOT NULL DEFAULT 0,
+            method TEXT NOT NULL,
+            url TEXT NOT NULL,
+            path TEXT NOT NULL,
+            path_template TEXT NOT NULL,
+            query_string TEXT NOT NULL DEFAULT '',
+            status INTEGER,
+            mime_type TEXT NOT NULL DEFAULT '',
+            resource_type TEXT NOT NULL DEFAULT '',
+            request_headers_json TEXT NOT NULL DEFAULT '{}',
+            wire_request_headers_json TEXT NOT NULL DEFAULT '{}',
+            request_body TEXT NOT NULL DEFAULT '',
+            response_headers_json TEXT NOT NULL DEFAULT '{}',
+            response_body TEXT NOT NULL DEFAULT '',
+            body_truncated INTEGER NOT NULL DEFAULT 0,
+            redirect_chain_json TEXT NOT NULL DEFAULT '[]',
+            initiator_url TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL,
+            duration_ms REAL NOT NULL DEFAULT 0,
+            dedupe_key TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    migrated = open_db(db_file)
+    try:
+        tables = {
+            r[0]
+            for r in migrated.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "chrome_pages" in tables
+        assert "chrome_page_routes" in tables
+        rec_cols = {
+            str(r[1])
+            for r in migrated.execute("PRAGMA table_info(chrome_records)").fetchall()
+        }
+        assert {"page_url", "menu_name", "trigger_label"}.issubset(rec_cols)
+        ver = migrated.execute(
+            "SELECT value FROM project_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        assert int(ver["value"]) == SCHEMA_VERSION
+    finally:
+        migrated.close()
+
+
+def test_spa_menu_mapping_shared_params_and_menu_csv(client: TestClient) -> None:
+    sess = create_session(
+        client,
+        scope_origin="https://www.example.co.kr",
+        include_subdomains=True,
+    )
+
+    # 1. User visits SPA page /ko/apply -> triggers POST to api.example.co.kr with fileId & generic page
+    r_doc1 = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://www.example.co.kr/ko/apply",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "resource_type": "Document",
+            "response_body": "<html><head><title>환급 신청</title></head><body><div id='app'></div></body></html>",
+            "page_context": {
+                "page_url": "https://www.example.co.kr/ko/apply",
+                "page_title": "환급 신청",
+                "menu_name": "여행객 > 환급 신청",
+                "trigger_label": "페이지 로드",
+                "trigger_kind": "load",
+            },
+        },
+    )
+    assert r_doc1.status_code == 200
+
+    r_api1 = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://api.example.co.kr/v1/apply?page=1&size=20",
+            "method": "POST",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "XHR",
+            "request_headers": {"Content-Type": "application/json"},
+            "request_body": '{"fileId": 4092, "voucherNo": "KR-100"}',
+            "response_body": '{"ok": true}',
+            "page_context": {
+                "page_url": "https://www.example.co.kr/ko/apply",
+                "page_title": "환급 신청",
+                "menu_name": "여행객 > 환급 신청",
+                "trigger_label": "신청하기",
+                "trigger_kind": "submit",
+            },
+        },
+    )
+    assert r_api1.status_code == 200
+    api_site_id = r_api1.json()["site_id"]
+    apply_route_id = r_api1.json()["route_id"]
+
+    # 2. Second screen calls shared /v1/file/info with same fileId (and shares /v1/menu across pages)
+    r_api2 = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://api.example.co.kr/v1/file/info?fileId=4092&page=2",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "Fetch",
+            "response_body": '{"name": "receipt.pdf"}',
+            "page_context": {
+                "page_url": "https://www.example.co.kr/ko/notices/55",
+                "page_title": "공지사항",
+                "menu_name": "가맹점 > 공지사항",
+                "trigger_label": "첨부파일 보기",
+                "trigger_kind": "click",
+            },
+        },
+    )
+    assert r_api2.status_code == 200
+    file_route_id = r_api2.json()["route_id"]
+
+    # Both screens call shared menu endpoint
+    for p_url, m_name in (
+        ("https://www.example.co.kr/ko/apply", "여행객 > 환급 신청"),
+        ("https://www.example.co.kr/ko/notices/55", "가맹점 > 공지사항"),
+    ):
+        assert (
+            post_capture_record(
+                client,
+                sess,
+                {
+                    "url": "https://api.example.co.kr/v1/menu",
+                    "method": "GET",
+                    "status": 200,
+                    "mime_type": "application/json",
+                    "resource_type": "XHR",
+                    "page_context": {
+                        "page_url": p_url,
+                        "menu_name": m_name,
+                        "trigger_label": "페이지 로드",
+                        "trigger_kind": "load",
+                    },
+                },
+            ).status_code
+            == 200
+        )
+
+    # Flush background tasks
+    assert client.post(f"/api/v1/chrome/sessions/{sess['id']}/stop", headers=UI_REVIEW_HEADERS).status_code == 200
+
+    # Check pages endpoint from API origin (all_sites=true includes www pages calling api routes!)
+    pages_resp = client.get(f"/api/v1/chrome/sites/{api_site_id}/pages?project_id=default&all_sites=true")
+    assert pages_resp.status_code == 200
+    pages = pages_resp.json()["pages"]
+    assert len(pages) == 2
+
+    apply_page = next(p for p in pages if p["page_path"] == "/ko/apply")
+    assert apply_page["display_name"] == "여행객 > 환급 신청"
+    apply_link = next(r for r in apply_page["routes"] if r["route_id"] == apply_route_id)
+    assert apply_link["trigger_label"] == "신청하기"
+    assert any(rel["param"] == "fileId" and rel["route_id"] == file_route_id for rel in apply_link["related_params"])
+
+    menu_link = next(r for r in apply_page["routes"] if r["path_template"] == "/v1/menu")
+    assert menu_link["shared_page_count"] == 2
+
+    # Numeric notice path normalized
+    notice_page = next(p for p in pages if p["page_path"] == "/ko/notices/{id}")
+    assert notice_page["display_name"] == "가맹점 > 공지사항"
+
+    # Route detail exposes related_routes (without generic 'page') and pages
+    detail = client.get(
+        f"/api/v1/chrome/sites/{api_site_id}/routes/{apply_route_id}?project_id=default"
+    ).json()
+    assert any(rel["param"] == "fileId" and rel["route_id"] == file_route_id for rel in detail["related_routes"])
+    assert all(rel["param"].lower() != "page" for rel in detail["related_routes"])
+    assert len(detail["pages"]) == 1
+    assert detail["pages"][0]["trigger_label"] == "신청하기"
+
+    # Custom menu name edit persists
+    patch_resp = client.patch(
+        f"/api/v1/chrome/pages/{apply_page['id']}?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"custom_menu_name": "여행객 > 세금환급 신청(수정)"},
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["page"]["display_name"] == "여행객 > 세금환급 신청(수정)"
+
+    # Export menu_csv
+    csv_resp = client.get("/api/v1/projects/default/export?format=menu_csv")
+    assert csv_resp.status_code == 200
+    rows = list(csv.reader(io.StringIO(csv_resp.text)))
+    assert rows[0][:6] == ["메뉴명", "화면 Origin", "화면 경로", "트리거", "구분", "메서드"]
+    assert any(r[0] == "여행객 > 세금환급 신청(수정)" and r[3] == "신청하기" and r[7] == "/v1/apply" for r in rows[1:])
+
+
+def test_legacy_ssr_html_form_populates_static_page_menu_map(client: TestClient) -> None:
+    sess = create_session(client, scope_origin="https://legacy.example.co.kr", include_subdomains=False)
+    html_doc = """
+    <html>
+      <head><title>주문 관리 - 레거시 시스템</title></head>
+      <body>
+        <h1>신규 주문 등록</h1>
+        <form action="/order/save.do" method="post">
+          <input type="text" name="orderNo" />
+          <input type="text" name="amount" />
+          <button type="submit">주문 저장</button>
+        </form>
+      </body>
+    </html>
+    """
+    resp = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://legacy.example.co.kr/order/form.do",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "resource_type": "Document",
+            "response_body": html_doc,
+        },
+    )
+    assert resp.status_code == 200
+    site_id = resp.json()["site_id"]
+
+    # Wait for background HTML analysis task
+    assert client.post(f"/api/v1/chrome/sessions/{sess['id']}/stop", headers=UI_REVIEW_HEADERS).status_code == 200
+
+    pages = client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"]
+    assert len(pages) == 1
+    pg = pages[0]
+    assert pg["page_path"] == "/order/form.do"
+    assert pg["display_name"] == "신규 주문 등록"
+    assert len(pg["routes"]) == 1
+    assert pg["routes"][0]["method"] == "POST"
+    assert pg["routes"][0]["path_template"] == "/order/save.do"
+    assert pg["routes"][0]["trigger_label"] == "주문 저장"
+    assert pg["routes"][0]["source_kind"] == "STATIC"

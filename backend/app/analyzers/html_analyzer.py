@@ -52,7 +52,16 @@ class _WebMapHtmlParser(HTMLParser):
         self.inline_scripts: list[dict[str, Any]] = []
         self.sast_hints: list[dict[str, Any]] = []
         self.external_inputs: list[tuple[str, str]] = []  # (form_id, field_name)
+        self.page_title: str = ""
+        self.page_heading: str = ""
         self._form_stack: list[dict[str, Any]] = []
+        self._in_title = False
+        self._title_buf: list[str] = []
+        self._in_heading = False
+        self._heading_buf: list[str] = []
+        self._in_button = False
+        self._button_buf: list[str] = []
+        self._button_form_entry: dict[str, Any] | None = None
         self._in_script = False
         self._script_is_js = False
         self._script_has_src = False
@@ -90,6 +99,16 @@ class _WebMapHtmlParser(HTMLParser):
                 }
             )
 
+        if t == "title" and not self.page_title:
+            self._in_title = True
+            self._title_buf = []
+            return
+
+        if t in {"h1", "h2"} and not self.page_heading:
+            self._in_heading = True
+            self._heading_buf = []
+            return
+
         if t == "form":
             form_entry = {
                 "id": attr_map.get("id", "").strip(),
@@ -97,6 +116,7 @@ class _WebMapHtmlParser(HTMLParser):
                 "method": (attr_map.get("method", "GET") or "GET").strip().upper(),
                 "enctype": attr_map.get("enctype", "").strip().lower(),
                 "fields": [],
+                "submit_label": "",
                 "line": line,
                 "col": col,
                 "start_offset": start_off,
@@ -110,6 +130,10 @@ class _WebMapHtmlParser(HTMLParser):
         if t in {"input", "select", "textarea", "button"}:
             name = attr_map.get("name", "").strip()
             input_type = attr_map.get("type", "").strip().lower()
+            if t == "input" and input_type == "submit" and self._form_stack:
+                val = attr_map.get("value", "").strip()
+                if val and not self._form_stack[-1]["submit_label"]:
+                    self._form_stack[-1]["submit_label"] = " ".join(val.split())[:60]
             if name and input_type not in {"submit", "reset", "button", "image"}:
                 form_ref = attr_map.get("form", "").strip()
                 if form_ref:
@@ -118,23 +142,31 @@ class _WebMapHtmlParser(HTMLParser):
                     self._form_stack[-1]["fields"].append(name)
             # Support HTML5 <button formaction="..." formmethod="...">
             formaction = attr_map.get("formaction", "").strip()
+            target_form_for_btn = self._form_stack[-1] if self._form_stack else None
             if formaction:
                 form_method = (attr_map.get("formmethod", "") or "POST").strip().upper()
                 parent_fields = list(self._form_stack[-1]["fields"]) if self._form_stack else []
-                self.forms.append(
-                    {
-                        "id": "",
-                        "action": formaction,
-                        "method": form_method,
-                        "enctype": attr_map.get("formenctype", "").strip().lower(),
-                        "fields": parent_fields,
-                        "line": line,
-                        "col": col,
-                        "start_offset": start_off,
-                        "end_offset": end_off,
-                        "snippet": tag_text.strip()[:240],
-                    }
-                )
+                fa_entry = {
+                    "id": "",
+                    "action": formaction,
+                    "method": form_method,
+                    "enctype": attr_map.get("formenctype", "").strip().lower(),
+                    "fields": parent_fields,
+                    "submit_label": "",
+                    "line": line,
+                    "col": col,
+                    "start_offset": start_off,
+                    "end_offset": end_off,
+                    "snippet": tag_text.strip()[:240],
+                }
+                self.forms.append(fa_entry)
+                target_form_for_btn = fa_entry
+            if t == "button":
+                btype = input_type or "submit"
+                if btype == "submit" and target_form_for_btn is not None:
+                    self._in_button = True
+                    self._button_buf = []
+                    self._button_form_entry = target_form_for_btn
             return
 
         if t == "a":
@@ -207,6 +239,28 @@ class _WebMapHtmlParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if t == "title" and self._in_title:
+            txt = " ".join("".join(self._title_buf).split())
+            if txt and not self.page_title:
+                self.page_title = txt[:160]
+            self._in_title = False
+            self._title_buf = []
+            return
+        if t in {"h1", "h2"} and self._in_heading:
+            txt = " ".join("".join(self._heading_buf).split())
+            if txt and not self.page_heading:
+                self.page_heading = txt[:160]
+            self._in_heading = False
+            self._heading_buf = []
+            return
+        if t == "button" and self._in_button:
+            txt = " ".join("".join(self._button_buf).split())
+            if txt and self._button_form_entry is not None and not self._button_form_entry.get("submit_label"):
+                self._button_form_entry["submit_label"] = txt[:60]
+            self._in_button = False
+            self._button_buf = []
+            self._button_form_entry = None
+            return
         if t == "form" and self._form_stack:
             self._form_stack.pop()
             return
@@ -233,6 +287,12 @@ class _WebMapHtmlParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_script:
             self._script_buf.append(data)
+        if self._in_title:
+            self._title_buf.append(data)
+        if self._in_heading:
+            self._heading_buf.append(data)
+        if self._in_button:
+            self._button_buf.append(data)
 
 
 def analyze_html_document(
@@ -249,6 +309,7 @@ def analyze_html_document(
             "refs": [],
             "strings": [],
             "sast_hints": [],
+            "page_meta": {"title": "", "heading": ""},
             "stats": {"form_count": 0, "inline_scripts": 0, "limited": False},
         }
 
@@ -281,6 +342,7 @@ def analyze_html_document(
                 "base_url": page_url,
                 "fields": fields if method != "GET" else [],
                 "query_fields": fields if method == "GET" else [],
+                "submit_label": form.get("submit_label", ""),
                 "callee": f"form[{form['enctype'] or 'urlencoded'}]",
                 "confidence": "high",
                 "line": form["line"],
@@ -350,6 +412,10 @@ def analyze_html_document(
         "refs": refs,
         "strings": strings,
         "sast_hints": sast_hints,
+        "page_meta": {
+            "title": parser.page_title,
+            "heading": parser.page_heading,
+        },
         "stats": {
             "form_count": len(parser.forms),
             "inline_scripts": len(parser.inline_scripts),

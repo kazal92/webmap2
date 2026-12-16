@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS chrome_records (
     body_truncated INTEGER NOT NULL DEFAULT 0,
     redirect_chain_json TEXT NOT NULL DEFAULT '[]',
     initiator_url TEXT NOT NULL DEFAULT '',
+    page_url TEXT NOT NULL DEFAULT '',
+    menu_name TEXT NOT NULL DEFAULT '',
+    trigger_label TEXT NOT NULL DEFAULT '',
     started_at TEXT NOT NULL,
     duration_ms REAL NOT NULL DEFAULT 0,
     dedupe_key TEXT NOT NULL,
@@ -192,6 +195,37 @@ CREATE TABLE IF NOT EXISTS chrome_audit_findings (
     UNIQUE(site_id, fingerprint)
 );
 
+CREATE TABLE IF NOT EXISTS chrome_pages (
+    id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    page_path TEXT NOT NULL,
+    sample_url TEXT NOT NULL DEFAULT '',
+    menu_name TEXT NOT NULL DEFAULT '',
+    custom_menu_name TEXT NOT NULL DEFAULT '',
+    page_title TEXT NOT NULL DEFAULT '',
+    heading TEXT NOT NULL DEFAULT '',
+    breadcrumb_json TEXT NOT NULL DEFAULT '[]',
+    visit_count INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(site_id, page_path)
+);
+
+CREATE TABLE IF NOT EXISTS chrome_page_routes (
+    id TEXT PRIMARY KEY,
+    page_id TEXT NOT NULL REFERENCES chrome_pages(id) ON DELETE CASCADE,
+    route_id TEXT NOT NULL REFERENCES chrome_routes(id) ON DELETE CASCADE,
+    route_site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
+    trigger_label TEXT NOT NULL DEFAULT '',
+    trigger_kind TEXT NOT NULL DEFAULT 'load',
+    source_kind TEXT NOT NULL DEFAULT 'RUNTIME',
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    last_status INTEGER,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(page_id, route_id, trigger_label)
+);
+
 CREATE INDEX IF NOT EXISTS idx_records_site_created
     ON chrome_records(site_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_records_site_dedupe
@@ -216,6 +250,12 @@ CREATE INDEX IF NOT EXISTS idx_audit_site_cat_sev
     ON chrome_audit_findings(site_id, category, severity);
 CREATE INDEX IF NOT EXISTS idx_audit_site_target
     ON chrome_audit_findings(site_id, target_kind, target_id);
+CREATE INDEX IF NOT EXISTS idx_pages_site_path
+    ON chrome_pages(site_id, page_path);
+CREATE INDEX IF NOT EXISTS idx_page_routes_page
+    ON chrome_page_routes(page_id);
+CREATE INDEX IF NOT EXISTS idx_page_routes_route
+    ON chrome_page_routes(route_id);
 """
 
 
@@ -230,6 +270,10 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_routes)").fetchall()}
     if "manual_tags_json" not in cols:
         conn.execute("ALTER TABLE chrome_routes ADD COLUMN manual_tags_json TEXT NOT NULL DEFAULT '[]'")
+    rec_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_records)").fetchall()}
+    for col_name in ("page_url", "menu_name", "trigger_label"):
+        if col_name not in rec_cols:
+            conn.execute(f"ALTER TABLE chrome_records ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
     conn.execute(
         "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('schema_version', ?)",
         (str(SCHEMA_VERSION),),

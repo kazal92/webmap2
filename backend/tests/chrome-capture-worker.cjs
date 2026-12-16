@@ -9,6 +9,9 @@ const {
   validateProjectId,
   formatProjectOptionLabel,
   pickSelectedProjectId,
+  sanitizeTriggerLabel,
+  deriveMenuName,
+  resolvePageContextForRequest,
   siteDomain,
   inCaptureScope,
   createUploadQueue,
@@ -208,4 +211,50 @@ test("project dropdown helpers: validateProjectId, formatProjectOptionLabel, pic
   assert.equal(pickSelectedProjectId(projects, "cuberefund"), "cuberefund");
   assert.equal(pickSelectedProjectId(projects, "deleted-id"), "default");
   assert.equal(pickSelectedProjectId([], "default"), "");
+});
+
+test("page context helpers: deriveMenuName and 3s trigger attribution window", () => {
+  assert.equal(sanitizeTriggerLabel("  환급   신청하기 \n "), "환급 신청하기");
+  assert.equal(
+    deriveMenuName({
+      breadcrumb: ["홈", "여행객", "환급 신청"],
+      activeNav: "안내",
+      heading: "제목",
+      title: "타이틀",
+      pagePath: "/ko/apply",
+    }),
+    "홈 > 여행객 > 환급 신청"
+  );
+  assert.equal(
+    deriveMenuName({
+      breadcrumb: [],
+      activeNav: "",
+      heading: "신규 주문 등록",
+      title: "시스템",
+      pagePath: "/order/form.do",
+    }),
+    "신규 주문 등록"
+  );
+
+  const pageCtx = {
+    page_url: "https://www.example.co.kr/ko/apply",
+    page_path: "/ko/apply",
+    page_title: "환급 신청",
+    heading: "환급 신청",
+    breadcrumb: ["여행객", "환급 신청"],
+  };
+  const freshTrig = { label: "신청하기", kind: "submit", ts: 10000 };
+  const xhrRes = resolvePageContextForRequest(pageCtx, freshTrig, 11500, { resourceType: "XHR" });
+  assert.equal(xhrRes.menu_name, "여행객 > 환급 신청");
+  assert.equal(xhrRes.trigger_label, "신청하기");
+  assert.equal(xhrRes.trigger_kind, "submit");
+
+  // Expired trigger (>3000ms) falls back to 페이지 로드
+  const expiredRes = resolvePageContextForRequest(pageCtx, freshTrig, 14500, { resourceType: "XHR" });
+  assert.equal(expiredRes.trigger_label, "페이지 로드");
+  assert.equal(expiredRes.trigger_kind, "load");
+
+  // Document navigation resets trigger to 페이지 로드
+  const docRes = resolvePageContextForRequest(pageCtx, freshTrig, 10500, { resourceType: "Document" });
+  assert.equal(docRes.trigger_label, "페이지 로드");
 });

@@ -31,15 +31,22 @@
 
     <div class="toolbar-actions">
       <button id="btnThemeToggle" class="btn btn-ghost" title="밝은/어두운 테마 전환">☀ 라이트</button>
-      <button id="btnReanalyze" class="btn btn-secondary" title="저장된 JS/HTML 전체 재분석">저장된 JS 다시 분석</button>
-      <button id="btnExportMd" class="btn btn-secondary" title="Markdown 증적 리포트 보기/내보내기">MD 리포트</button>
-      <button id="btnExportCsv" class="btn btn-ghost" title="라우트 CSV 내보내기">CSV</button>
-      <button id="btnExportJson" class="btn btn-ghost" title="라우트 JSON 내보내기">JSON</button>
+      <button id="btnReanalyze" class="btn btn-secondary" title="저장된 JS/HTML 전체 재분석">재분석</button>
+      <div class="export-dropdown-wrap">
+        <button id="btnExportMenu" type="button" class="btn btn-secondary" aria-haspopup="true" aria-expanded="false">내보내기 ▾</button>
+        <div id="exportDropdown" class="dropdown-menu hidden" role="menu">
+          <button id="btnExportMd" type="button" class="dropdown-item" role="menuitem">MD 증적 리포트</button>
+          <button id="btnExportMenuCsv" type="button" class="dropdown-item" role="menuitem">메뉴구조도 CSV</button>
+          <button id="btnExportCsv" type="button" class="dropdown-item" role="menuitem">라우트 목록 CSV</button>
+          <button id="btnExportJson" type="button" class="dropdown-item" role="menuitem">라우트 JSON</button>
+        </div>
+      </div>
     </div>
   </header>
 
   <nav class="subnav" role="tablist">
     <button class="tab-btn active" data-tab="inspector" role="tab" aria-selected="true">인스펙터</button>
+    <button class="tab-btn" data-tab="pages" role="tab" aria-selected="false">메뉴 · 화면맵</button>
     <button class="tab-btn" data-tab="scripts" role="tab" aria-selected="false">JS · HTML 원문</button>
     <button class="tab-btn" data-tab="captures" role="tab" aria-selected="false">캡처 목록</button>
     <button class="tab-btn" data-tab="ws" role="tab" aria-selected="false">WS · SSE 프레임</button>
@@ -97,50 +104,57 @@
     <aside class="left-pane" id="leftPane">
       <div class="pane-header">
         <input id="routeSearch" class="search-input" type="search" placeholder="경로, 파라미터, 메모 검색 (/)" />
-        <select id="methodFilter" class="select select-sm" title="HTTP 메서드 필터">
-          <option value="ALL">전체 메서드</option>
-          <option value="GET">GET</option>
-          <option value="POST">POST</option>
-          <option value="PUT">PUT</option>
-          <option value="PATCH">PATCH</option>
-          <option value="DELETE">DELETE</option>
-        </select>
+        <button id="btnToggleRouteFilters" type="button" class="btn btn-ghost btn-sm" title="세부 필터 펼치기/접기">필터 ▾</button>
       </div>
 
-      <div class="filter-chips" id="sourceFilterChips">
+      <div class="filter-chips filter-chips-primary" id="sourceFilterChips">
         <button class="chip active" data-source="all">전체</button>
-        <button class="chip" data-source="http_only">HTTP만</button>
-        <button class="chip" data-source="js_refs">JS 참조도</button>
-        <button class="chip" data-source="js_call_only">JS 호출식만</button>
-        <button class="chip" data-source="js_only">JS 참조만</button>
-        <button class="chip" data-source="gql_only">GQL만</button>
-      </div>
-
-      <div class="filter-chips" id="triageFilterChips">
-        <button class="chip active" data-tag="all">전체 태그</button>
-        <button class="chip" data-tag="UNINVOKED">미호출 API</button>
-        <button class="chip" data-tag="ADMIN">관리자</button>
-        <button class="chip" data-tag="AUTH">인증</button>
-        <button class="chip" data-tag="FILE">파일</button>
-        <button class="chip" data-tag="IDOR">IDOR 후보</button>
-        <button class="chip" data-tag="AUTHZ_DENIED">401/403</button>
-      </div>
-
-      <div class="filter-toggles">
-        <label class="toggle-label"><input type="checkbox" id="chkHideVendor" checked /> 벤더 제외</label>
-        <label class="toggle-label"><input type="checkbox" id="chkIncludeHidden" /> 숨김 포함</label>
-        <select id="reviewStatusFilter" class="select select-sm" title="검토 상태 필터">
-          <option value="all">전체 상태</option>
-          <option value="todo">확인 필요</option>
-          <option value="investigating">점검 중</option>
-          <option value="done">검토 완료</option>
-          <option value="has_note">메모 있음</option>
-        </select>
-        <select id="routeSortSelect" class="select select-sm" title="정렬 기준">
-          <option value="triage">위험도순</option>
-          <option value="path">경로순</option>
-        </select>
+        <button class="chip" data-source="http_only">HTTP</button>
+        <button class="chip" data-source="js_call_only">JS 호출식</button>
+        <button class="chip" data-quick-tag="UNINVOKED">미호출</button>
         <span id="routeCountBadge" class="count-badge">0건</span>
+      </div>
+
+      <div id="routeAdvancedFilters" class="route-advanced-filters hidden">
+        <div class="filter-chips" id="secondarySourceChips">
+          <button class="chip" data-source="js_refs">JS 참조도</button>
+          <button class="chip" data-source="js_only">JS 참조만</button>
+          <button class="chip" data-source="gql_only">GQL만</button>
+        </div>
+
+        <div class="filter-chips" id="triageFilterChips">
+          <button class="chip active" data-tag="all">전체 태그</button>
+          <button class="chip" data-tag="UNINVOKED">미호출 API</button>
+          <button class="chip" data-tag="ADMIN">관리자</button>
+          <button class="chip" data-tag="AUTH">인증</button>
+          <button class="chip" data-tag="FILE">파일</button>
+          <button class="chip" data-tag="IDOR">IDOR 후보</button>
+          <button class="chip" data-tag="AUTHZ_DENIED">401/403</button>
+        </div>
+
+        <div class="filter-toggles">
+          <select id="methodFilter" class="select select-sm" title="HTTP 메서드 필터">
+            <option value="ALL">전체 메서드</option>
+            <option value="GET">GET</option>
+            <option value="POST">POST</option>
+            <option value="PUT">PUT</option>
+            <option value="PATCH">PATCH</option>
+            <option value="DELETE">DELETE</option>
+          </select>
+          <select id="reviewStatusFilter" class="select select-sm" title="검토 상태 필터">
+            <option value="all">전체 상태</option>
+            <option value="todo">확인 필요</option>
+            <option value="investigating">점검 중</option>
+            <option value="done">검토 완료</option>
+            <option value="has_note">메모 있음</option>
+          </select>
+          <select id="routeSortSelect" class="select select-sm" title="정렬 기준">
+            <option value="triage">위험도순</option>
+            <option value="path">경로순</option>
+          </select>
+          <label class="toggle-label"><input type="checkbox" id="chkHideVendor" checked /> 벤더 제외</label>
+          <label class="toggle-label"><input type="checkbox" id="chkIncludeHidden" /> 숨김 포함</label>
+        </div>
       </div>
 
       <div id="routeListContainer" class="route-list" tabindex="0"></div>
@@ -157,6 +171,7 @@
 
     <main class="right-pane" id="rightPane">
       <section id="tabInspector" class="tab-panel active"></section>
+      <section id="tabPages" class="tab-panel"></section>
       <section id="tabScripts" class="tab-panel"></section>
       <section id="tabCaptures" class="tab-panel"></section>
       <section id="tabWs" class="tab-panel"></section>

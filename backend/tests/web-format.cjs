@@ -419,4 +419,14 @@ test("Polling signatures: detect changes without false positives on identical sn
       { total: 2, by_severity: { high: 1, medium: 1 } }
     )
   );
+
+  const { buildPagesSignature } = await loadFormatModule();
+  const pages = [
+    { id: "p1", display_name: "환급 신청", visit_count: 1, route_count: 2, high_risk_count: 1, last_seen_at: "t1" },
+  ];
+  assert.equal(buildPagesSignature(pages), buildPagesSignature([{ ...pages[0] }]));
+  assert.notEqual(
+    buildPagesSignature(pages),
+    buildPagesSignature([{ ...pages[0], display_name: "세금 환급 신청" }])
+  );
 });
