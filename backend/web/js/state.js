@@ -30,6 +30,7 @@ export const state = {
   sourcemapSearchResults: null,
   includeNodeModules: false,
   records: [],
+  recordsAnalysisSummary: null,
   wsConnections: [],
   wsFrames: [],
   selectedWsFrameId: "",
@@ -61,6 +62,7 @@ export const state = {
     triageTag: "all",
     reviewStatus: "all",
     sortBy: "triage",
+    showRouteBadges: false,
   },
   reportOptions: {
     allSites: true,

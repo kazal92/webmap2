@@ -426,3 +426,97 @@ def test_project_update_rename_and_delete_lifecycle(client: TestClient, isolated
 
     assert not (isolated_projects_dir / "default.sqlite3").exists()
     assert client.get("/api/v1/projects").json()["projects"] == []
+
+
+def test_routes_include_menu_name_and_records_include_analysis_progress(client: TestClient) -> None:
+    from backend.app.services.reanalyze import _set_script_progress, get_script_progress
+
+    # Unit check on smooth asymptotic progress helper
+    _set_script_progress(
+        "default",
+        "sc-progress-test",
+        status="running",
+        stage="parsing",
+        progress=15,
+        size_bytes=900_000,
+    )
+    snap_running = get_script_progress("default", "sc-progress-test")
+    assert snap_running is not None
+    assert snap_running["status"] == "running"
+    assert snap_running["stage"] == "parsing"
+    assert 15 <= snap_running["progress"] < 100
+
+    _set_script_progress(
+        "default",
+        "sc-progress-test",
+        status="done",
+        stage="done",
+        progress=100,
+        size_bytes=900_000,
+    )
+    snap_done = get_script_progress("default", "sc-progress-test")
+    assert snap_done is not None and snap_done["progress"] == 100
+
+    sess = create_session(client, scope_origin="https://app.example.co.kr", include_subdomains=True)
+
+    # 1. JS bundle record (triggers static analysis)
+    r_js = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.co.kr/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "resource_type": "Script",
+            "response_body": 'fetch("/api/v1/unlinked"); fetch("/api/v1/orders");',
+        },
+    )
+    assert r_js.status_code == 200
+    site_id = r_js.json()["site_id"]
+
+    # 2. XHR call linked to a screen menu name
+    r_api = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://app.example.co.kr/api/v1/orders",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "XHR",
+            "response_body": '{"orders": []}',
+            "page_context": {
+                "page_url": "https://app.example.co.kr/orders",
+                "menu_name": "주문 관리 > 주문 목록",
+                "trigger_label": "조회",
+                "trigger_kind": "click",
+            },
+        },
+    )
+    assert r_api.status_code == 200
+    assert client.post(f"/api/v1/chrome/sessions/{sess['id']}/stop", headers=UI_SYNC_HEADERS).status_code == 200
+
+    # Routes expose primary menu_name when linked, empty string when unlinked
+    routes = client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    orders_route = next(r for r in routes if r["path_template"] == "/api/v1/orders")
+    unlinked_route = next(r for r in routes if r["path_template"] == "/api/v1/unlinked")
+    assert orders_route["menu_name"] == "주문 관리 > 주문 목록"
+    assert unlinked_route["menu_name"] == ""
+
+    # Records expose per-record analysis_status / progress / location count + site analysis_summary
+    rec_payload = client.get(f"/api/v1/chrome/sites/{site_id}/records?project_id=default").json()
+    summary = rec_payload["analysis_summary"]
+    assert summary["total_scripts"] == 1
+    assert summary["done"] == 1
+    assert summary["running"] == 0
+    assert summary["overall_percent"] == 100
+
+    records = rec_payload["records"]
+    js_rec = next(r for r in records if r["path"] == "/assets/app.js")
+    api_rec = next(r for r in records if r["path"] == "/api/v1/orders")
+    assert js_rec["analysis_status"] == "done"
+    assert js_rec["analysis_progress"] == 100
+    assert js_rec["script_location_count"] >= 2
+    assert api_rec["analysis_status"] == ""
+    assert api_rec["analysis_progress"] is None

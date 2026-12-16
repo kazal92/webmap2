@@ -464,6 +464,7 @@ function resetProjectDependentState() {
   state.selectedSource = null;
   state.sourcemapSearchResults = null;
   state.records = [];
+  state.recordsAnalysisSummary = null;
   state.wsConnections = [];
   state.wsFrames = [];
   state.auditFindings = [];
@@ -643,13 +644,32 @@ async function loadScriptDetail(scriptId) {
   scriptsView.render();
 }
 
+let recordsFastPollTimer = null;
+
+function scheduleRecordsFastPoll() {
+  if (recordsFastPollTimer) {
+    clearTimeout(recordsFastPollTimer);
+    recordsFastPollTimer = null;
+  }
+  const sum = state.recordsAnalysisSummary;
+  const active = sum && (Number(sum.running || 0) > 0 || Number(sum.pending || 0) > 0);
+  if (active && state.activeTab === "captures" && state.siteId) {
+    recordsFastPollTimer = setTimeout(() => {
+      recordsFastPollTimer = null;
+      loadRecords({ fromPolling: true }).catch(() => {});
+    }, 1500);
+  }
+}
+
 async function loadRecords({ fromPolling = false } = {}) {
   if (!state.siteId) return;
   const data = await apiJson(
     `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/records?project_id=${encodeURIComponent(state.projectId)}`
   );
   state.records = data.records || [];
-  const sig = `${state.siteId}|${buildRecordsSignature(state.records)}`;
+  state.recordsAnalysisSummary = data.analysis_summary || null;
+  scheduleRecordsFastPoll();
+  const sig = `${state.siteId}|${buildRecordsSignature(state.records, state.recordsAnalysisSummary)}`;
   if (fromPolling && sig === lastSignatures.records) return;
   lastSignatures.records = sig;
   captureList.render();
@@ -1163,6 +1183,9 @@ document.getElementById("btnExportJson").addEventListener("click", () => {
 for (const btn of document.querySelectorAll(".tab-btn")) {
   btn.addEventListener("click", () => {
     switchTab(btn.dataset.tab);
+    if (btn.dataset.tab === "captures") {
+      loadRecords({ fromPolling: true }).catch(() => {});
+    }
     if (btn.dataset.tab === "graph") {
       if (!state.graphData) loadGraphData();
       else requestAnimationFrame(() => graphView.resize());

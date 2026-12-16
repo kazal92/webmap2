@@ -531,3 +531,30 @@ test("filterGraphByCollapseAndFocus and buildCytoscapeElements support collapse 
   assert.equal(fIds.has("origin:www"), false);
   assert.equal(fIds.has("page:p2"), false);
 });
+
+test("filterRoutes searches menu_name and signature helpers detect menu_name and analysis progress changes", async () => {
+  const { filterRoutes, buildRoutesSignature, buildRecordsSignature } = await loadFormatModule();
+
+  const routes = [
+    { id: "r1", method: "GET", path_template: "/v1/counter", menu_name: "환급 창구 안내", params: {}, tags: [], has_http: true },
+    { id: "r2", method: "GET", path_template: "/v1/other", menu_name: "", params: {}, tags: [], has_http: true },
+  ];
+  const byMenu = filterRoutes(routes, { search: "환급 창구" });
+  assert.deepEqual(byMenu.map((r) => r.id), ["r1"]);
+
+  assert.notEqual(
+    buildRoutesSignature(routes),
+    buildRoutesSignature([{ ...routes[0], menu_name: "환급 절차 안내" }, routes[1]])
+  );
+
+  const recs = [{ id: "rec1", seq: 1, status: 200, analysis_status: "running", analysis_progress: 35, script_location_count: 0 }];
+  const sum1 = { total_scripts: 1, done: 0, running: 1, pending: 0, error: 0, overall_percent: 35 };
+  const sum2 = { total_scripts: 1, done: 1, running: 0, pending: 0, error: 0, overall_percent: 100 };
+  assert.notEqual(
+    buildRecordsSignature(recs, sum1),
+    buildRecordsSignature(
+      [{ ...recs[0], analysis_status: "done", analysis_progress: 100, script_location_count: 14 }],
+      sum2
+    )
+  );
+});

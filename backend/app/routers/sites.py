@@ -7,7 +7,7 @@ import asyncio
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from ..services.reanalyze import reanalyze_project_or_site_sync
+from ..services.reanalyze import get_script_progress, reanalyze_project_or_site_sync
 from ..store.page_store import list_pages_with_routes, update_page_menu_name
 from ..store.route_store import (
     build_attack_surface_graph,
@@ -173,6 +173,28 @@ def put_route_manual_tags(
     return res
 
 
+def _resolve_script_live_state(
+    project_id: str,
+    script_id: str,
+    db_status: str,
+) -> tuple[str, str, int, float | None]:
+    prog = get_script_progress(project_id, script_id)
+    if prog and not (db_status in ("done", "error") and prog["status"] not in ("done", "error")):
+        return (
+            prog["status"],
+            prog["stage"],
+            int(prog["progress"]),
+            prog["elapsed_sec"],
+        )
+    if db_status == "done":
+        return "done", "done", 100, (prog["elapsed_sec"] if prog else None)
+    if db_status == "error":
+        return "error", "error", 100, (prog["elapsed_sec"] if prog else None)
+    if db_status == "running":
+        return "running", "parsing", 25, None
+    return "pending", "pending", 5, None
+
+
 @router.get("/sites/{site_id}/records")
 def get_site_records(
     request: Request,
@@ -187,7 +209,81 @@ def get_site_records(
         if not site:
             raise HTTPException(status_code=404, detail="Site not found")
         records = list_records(conn, site_id, limit=limit, offset=offset)
-    return {"site": site, "records": records}
+        scripts = list_scripts(conn, site_id)
+
+    for rec in records:
+        sc_id = rec.get("script_id") or ""
+        db_st = rec.get("analysis_status") or ""
+        if sc_id and db_st:
+            eff_st, eff_stage, eff_pct, eff_elapsed = _resolve_script_live_state(
+                project_id, sc_id, db_st
+            )
+            rec["analysis_status"] = eff_st
+            rec["analysis_stage"] = eff_stage
+            rec["analysis_progress"] = eff_pct
+            rec["analysis_elapsed_sec"] = eff_elapsed
+        else:
+            rec["analysis_stage"] = ""
+            rec["analysis_progress"] = None
+            rec["analysis_elapsed_sec"] = None
+
+    done_cnt = 0
+    running_cnt = 0
+    pending_cnt = 0
+    error_cnt = 0
+    pct_sum = 0
+    active_items: list[dict] = []
+    for sc in scripts:
+        eff_st, eff_stage, eff_pct, eff_elapsed = _resolve_script_live_state(
+            project_id, str(sc["id"]), str(sc.get("analysis_status") or "pending")
+        )
+        pct_sum += eff_pct
+        if eff_st == "done":
+            done_cnt += 1
+        elif eff_st == "error":
+            error_cnt += 1
+        elif eff_st == "running":
+            running_cnt += 1
+            active_items.append(
+                {
+                    "script_id": sc["id"],
+                    "path": sc["path"],
+                    "url": sc["url"],
+                    "size_bytes": sc["size_bytes"],
+                    "status": eff_st,
+                    "stage": eff_stage,
+                    "progress": eff_pct,
+                    "elapsed_sec": eff_elapsed,
+                }
+            )
+        else:
+            pending_cnt += 1
+            active_items.append(
+                {
+                    "script_id": sc["id"],
+                    "path": sc["path"],
+                    "url": sc["url"],
+                    "size_bytes": sc["size_bytes"],
+                    "status": eff_st,
+                    "stage": eff_stage,
+                    "progress": eff_pct,
+                    "elapsed_sec": eff_elapsed,
+                }
+            )
+
+    active_items.sort(key=lambda item: (0 if item["status"] == "running" else 1, -int(item["size_bytes"] or 0)))
+    total_scripts = len(scripts)
+    overall_pct = int(round(pct_sum / total_scripts)) if total_scripts > 0 else 100
+    analysis_summary = {
+        "total_scripts": total_scripts,
+        "done": done_cnt,
+        "running": running_cnt,
+        "pending": pending_cnt,
+        "error": error_cnt,
+        "overall_percent": overall_pct,
+        "active_items": active_items[:5],
+    }
+    return {"site": site, "records": records, "analysis_summary": analysis_summary}
 
 
 @router.get("/sites/{site_id}/scripts")

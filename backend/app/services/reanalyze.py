@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -25,6 +28,79 @@ from ..store.script_store import (
 from ..store.sqlite_base import db_session
 
 SAST_SCHEMA_VERSION = 3
+
+_PROGRESS_LOCK = threading.Lock()
+_SCRIPT_PROGRESS: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def _set_script_progress(
+    project_id: str,
+    script_id: str,
+    *,
+    status: str,
+    stage: str,
+    progress: int,
+    size_bytes: int = 0,
+    started_ts: float | None = None,
+    error: str = "",
+    refs_added: int = 0,
+    strings_added: int = 0,
+) -> None:
+    now = time.monotonic()
+    with _PROGRESS_LOCK:
+        if len(_SCRIPT_PROGRESS) > 500:
+            oldest_keys = sorted(
+                _SCRIPT_PROGRESS.keys(),
+                key=lambda k: _SCRIPT_PROGRESS[k].get("updated_ts", 0.0),
+            )[:150]
+            for k in oldest_keys:
+                _SCRIPT_PROGRESS.pop(k, None)
+        _SCRIPT_PROGRESS[(project_id, script_id)] = {
+            "status": status,
+            "stage": stage,
+            "progress": max(0, min(100, int(progress))),
+            "size_bytes": max(0, int(size_bytes)),
+            "started_ts": started_ts if started_ts is not None else now,
+            "updated_ts": now,
+            "error": error,
+            "refs_added": refs_added,
+            "strings_added": strings_added,
+        }
+
+
+def get_script_progress(project_id: str, script_id: str) -> dict[str, Any] | None:
+    """Return live progress snapshot (0..100%) and elapsed seconds for a script analysis."""
+    if not project_id or not script_id:
+        return None
+    with _PROGRESS_LOCK:
+        entry = _SCRIPT_PROGRESS.get((project_id, script_id))
+        if not entry:
+            return None
+        snap = dict(entry)
+
+    now = time.monotonic()
+    started = float(snap.get("started_ts") or now)
+    updated = float(snap.get("updated_ts") or now)
+    if snap["status"] in ("done", "error"):
+        elapsed = max(0.0, updated - started)
+    else:
+        elapsed = max(0.0, now - started)
+
+    pct = int(snap.get("progress") or 0)
+    if snap["status"] == "running" and snap["stage"] == "parsing":
+        size_bytes = int(snap.get("size_bytes") or 0)
+        est_sec = max(1.5, min(18.0, (size_bytes / 180_000.0) + 1.2))
+        pct = min(85, int(15 + 70 * (1.0 - math.exp(-elapsed / est_sec))))
+
+    return {
+        "status": snap["status"],
+        "stage": snap["stage"],
+        "progress": pct,
+        "elapsed_sec": round(elapsed, 1),
+        "error": snap.get("error", ""),
+        "refs_added": int(snap.get("refs_added") or 0),
+        "strings_added": int(snap.get("strings_added") or 0),
+    }
 
 _NON_API_ROOT_SEGMENTS = frozenset(
     {"assets", "static", "public", "dist", "build", "img", "images", "fonts", "css", "js", "vendor", "_next"}
@@ -249,12 +325,35 @@ def analyze_single_script_sync(
 ) -> dict[str, Any]:
     """Run static analyzer on one stored script/HTML document and persist results."""
     db_path = project_store.db_path(project_id)
+    started_ts = time.monotonic()
     with db_session(db_path) as conn:
         script = get_script_in_project(conn, script_id)
         if not script:
             return {"status": "missing", "refs_added": 0, "strings_added": 0}
         eff_scope = scope_origin or script["origin"]
         known_prefixes = collect_known_http_prefixes(conn, site_domain(host_of(eff_scope)))
+        size_bytes = int(
+            script.get("size_bytes")
+            or len(str(script.get("content") or "").encode("utf-8", errors="replace"))
+        )
+        update_script_analysis(
+            conn,
+            script_id,
+            status="running",
+            limited=False,
+            analysis_data={},
+            error_text="",
+        )
+
+    _set_script_progress(
+        project_id,
+        script_id,
+        status="running",
+        stage="parsing",
+        progress=15,
+        size_bytes=size_bytes,
+        started_ts=started_ts,
+    )
 
     try:
         if script["source_kind"] == "html":
@@ -284,8 +383,27 @@ def analyze_single_script_sync(
                 analysis_data={},
                 error_text=str(exc),
             )
+        _set_script_progress(
+            project_id,
+            script_id,
+            status="error",
+            stage="error",
+            progress=100,
+            size_bytes=size_bytes,
+            started_ts=started_ts,
+            error=str(exc),
+        )
         return {"status": "error", "error": str(exc), "refs_added": 0, "strings_added": 0}
 
+    _set_script_progress(
+        project_id,
+        script_id,
+        status="running",
+        stage="persisting",
+        progress=90,
+        size_bytes=size_bytes,
+        started_ts=started_ts,
+    )
     limited = bool(res.get("stats", {}).get("limited", False))
     with db_session(db_path) as conn:
         counts = persist_analysis_output(
@@ -307,6 +425,17 @@ def analyze_single_script_sync(
             },
             error_text="",
         )
+    _set_script_progress(
+        project_id,
+        script_id,
+        status="done",
+        stage="done",
+        progress=100,
+        size_bytes=size_bytes,
+        started_ts=started_ts,
+        refs_added=counts["refs_added"],
+        strings_added=counts["strings_added"],
+    )
     return {"status": "done", "limited": limited, **counts}
 
 

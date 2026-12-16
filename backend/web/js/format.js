@@ -258,8 +258,17 @@ export function filterRoutes(routes, opts = {}) {
       const paramStr = JSON.stringify(r.params || {}).toLowerCase();
       const noteStr = (r.review_note || "").toLowerCase();
       const pathStr = (r.path_template || "").toLowerCase();
+      const menuStr = (r.menu_name || "").toLowerCase();
       const tagStr = (Array.isArray(r.tags) ? r.tags.join(" ") : "").toLowerCase();
-      if (!pathStr.includes(q) && !paramStr.includes(q) && !noteStr.includes(q) && !tagStr.includes(q)) return false;
+      if (
+        !pathStr.includes(q) &&
+        !menuStr.includes(q) &&
+        !paramStr.includes(q) &&
+        !noteStr.includes(q) &&
+        !tagStr.includes(q)
+      ) {
+        return false;
+      }
     }
     return true;
   });
@@ -721,6 +730,7 @@ export function buildRoutesSignature(routes) {
       r?.id || "",
       r?.method || "",
       r?.path_template || "",
+      r?.menu_name || "",
       r?.last_status ?? "",
       r?.hit_count ?? 0,
       flags,
@@ -757,8 +767,15 @@ export function buildSourcemapsSignature(sourcemaps, sources = []) {
   return `${smSig}||${srcSig}`;
 }
 
-export function buildRecordsSignature(records) {
-  return buildCollectionSignature(records, (r) => `${r?.id || ""}:${r?.seq ?? 0}:${r?.status ?? ""}`);
+export function buildRecordsSignature(records, analysisSummary = null) {
+  const listSig = buildCollectionSignature(
+    records,
+    (r) =>
+      `${r?.id || ""}:${r?.seq ?? 0}:${r?.status ?? ""}:${r?.analysis_status || ""}:${r?.analysis_progress ?? ""}:${r?.script_location_count ?? 0}`
+  );
+  if (!analysisSummary) return listSig;
+  const s = analysisSummary;
+  return `${s.total_scripts ?? 0}:${s.done ?? 0}:${s.running ?? 0}:${s.pending ?? 0}:${s.error ?? 0}:${s.overall_percent ?? 100}||${listSig}`;
 }
 
 export function buildWsSignature(connections, frames) {

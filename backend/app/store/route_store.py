@@ -514,6 +514,31 @@ def list_routes(
     ).fetchall()
     formatted = [_format_route_row(r) for r in rows]
 
+    if formatted:
+        menu_rows = conn.execute(
+            """
+            SELECT pr.route_id,
+                   COALESCE(NULLIF(p.custom_menu_name, ''), NULLIF(p.menu_name, ''), p.page_path) AS display_name,
+                   SUM(pr.hit_count) AS total_hits
+            FROM chrome_page_routes pr
+            JOIN chrome_pages p ON p.id = pr.page_id
+            WHERE pr.route_site_id = ?
+            GROUP BY pr.route_id, display_name
+            ORDER BY total_hits DESC, display_name ASC
+            """,
+            (site_id,),
+        ).fetchall()
+        menu_by_route: dict[str, str] = {}
+        for mr in menu_rows:
+            rid = str(mr["route_id"])
+            if rid in menu_by_route:
+                continue
+            disp = str(mr["display_name"] or "").strip()
+            if disp and not disp.startswith("/"):
+                menu_by_route[rid] = disp
+        for item in formatted:
+            item["menu_name"] = menu_by_route.get(item["id"], "")
+
     norm_tag = (tag or "").strip().lower()
     if norm_tag and norm_tag != "all":
         formatted = [
@@ -774,7 +799,54 @@ def list_records(
         """,
         (site_id, max(1, min(limit, 2000)), max(0, offset)),
     ).fetchall()
-    return [dict(r) for r in rows]
+    script_rows = conn.execute(
+        """
+        SELECT
+            sc.id, sc.url, sc.source_kind, sc.size_bytes, sc.analysis_status,
+            sc.analysis_limited, sc.error_text,
+            (SELECT COUNT(*) FROM chrome_locations loc WHERE loc.script_id = sc.id) AS location_count
+        FROM chrome_scripts sc
+        WHERE sc.site_id = ?
+        ORDER BY sc.updated_at DESC
+        """,
+        (site_id,),
+    ).fetchall()
+    script_by_url: dict[str, dict[str, Any]] = {}
+    for sr in script_rows:
+        u = str(sr["url"] or "")
+        if u and u not in script_by_url:
+            script_by_url[u] = {
+                "id": str(sr["id"]),
+                "source_kind": str(sr["source_kind"] or ""),
+                "size_bytes": int(sr["size_bytes"] or 0),
+                "analysis_status": str(sr["analysis_status"] or "pending"),
+                "analysis_limited": bool(sr["analysis_limited"]),
+                "error_text": str(sr["error_text"] or ""),
+                "location_count": int(sr["location_count"] or 0),
+            }
+
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        sc = script_by_url.get(str(item.get("url") or ""))
+        if sc:
+            item["script_id"] = sc["id"]
+            item["script_source_kind"] = sc["source_kind"]
+            item["script_size_bytes"] = sc["size_bytes"]
+            item["analysis_status"] = sc["analysis_status"]
+            item["analysis_limited"] = sc["analysis_limited"]
+            item["analysis_error"] = sc["error_text"]
+            item["script_location_count"] = sc["location_count"]
+        else:
+            item["script_id"] = ""
+            item["script_source_kind"] = ""
+            item["script_size_bytes"] = 0
+            item["analysis_status"] = ""
+            item["analysis_limited"] = False
+            item["analysis_error"] = ""
+            item["script_location_count"] = 0
+        out.append(item)
+    return out
 
 
 def export_routes(conn: sqlite3.Connection, site_id: str | None = None) -> list[dict[str, Any]]:

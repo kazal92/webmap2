@@ -55,6 +55,7 @@ export function initTree({ onSelectRoute, onToast }) {
   const triageChipsEl = document.getElementById("triageFilterChips");
   const hideVendorEl = document.getElementById("chkHideVendor");
   const includeHiddenEl = document.getElementById("chkIncludeHidden");
+  const showRouteBadgesEl = document.getElementById("chkShowRouteBadges");
   const reviewStatusEl = document.getElementById("reviewStatusFilter");
   const sortSelectEl = document.getElementById("routeSortSelect");
   const toggleFiltersBtn = document.getElementById("btnToggleRouteFilters");
@@ -138,8 +139,26 @@ export function initTree({ onSelectRoute, onToast }) {
     const pathSpan = document.createElement("span");
     pathSpan.className = "route-path";
     pathSpan.textContent = displayPath || r.path_template;
-    pathSpan.title = r.path_template;
+    pathSpan.title = r.menu_name ? `${r.path_template} · ${r.menu_name}` : r.path_template;
     top.appendChild(pathSpan);
+
+    if (r.menu_name) {
+      const menuSpan = document.createElement("span");
+      menuSpan.className = "route-menu-hint";
+      menuSpan.textContent = r.menu_name;
+      menuSpan.title = r.menu_name;
+      top.appendChild(menuSpan);
+    }
+
+    if (r.last_status) {
+      const stB = makeBadge(String(r.last_status), statusClass(r.last_status));
+      stB.style.flexShrink = "0";
+      top.appendChild(stB);
+    } else if ((r.auto_tags || []).includes("UNINVOKED")) {
+      const uB = makeBadge("미호출", "tag-UNINVOKED");
+      uB.style.flexShrink = "0";
+      top.appendChild(uB);
+    }
 
     const fullUrl = buildRouteUrl(siteOrigin, r.path_template);
     const actionsWrap = document.createElement("div");
@@ -192,37 +211,41 @@ export function initTree({ onSelectRoute, onToast }) {
     actionsWrap.append(copyBtn, openBtn, hideBtn);
     top.appendChild(actionsWrap);
 
-    const meta = document.createElement("div");
-    meta.className = "route-meta";
-    if (r.last_status) meta.appendChild(makeBadge(String(r.last_status), statusClass(r.last_status)));
-    if ((r.tags && r.tags.includes("GQL")) || (r.path_template || "").includes("#")) {
-      meta.appendChild(makeBadge("GQL", "src-GQL"));
-    }
-    if (r.has_http) meta.appendChild(makeBadge("HTTP", "src-HTTP"));
-    if (r.has_call) meta.appendChild(makeBadge("CALL", "src-CALL"));
-    if (r.has_template) meta.appendChild(makeBadge("TEMPLATE", "src-TEMPLATE"));
-    if (r.has_form) meta.appendChild(makeBadge("HTML 폼", "src-FORM"));
-    if (r.has_string) meta.appendChild(makeBadge("STRING", "src-STRING"));
-    if (r.vendor_only) meta.appendChild(makeBadge("VENDOR", "src-VENDOR"));
-    if (r.param_count > 0) meta.appendChild(makeBadge(`P:${r.param_count}`, "src-STRING"));
-    const shownTags = (r.auto_tags || []).filter((t) => t !== "UNINVOKED").slice(0, 2);
-    if ((r.auto_tags || []).includes("UNINVOKED")) {
-      meta.appendChild(makeBadge(TRIAGE_TAG_LABELS.UNINVOKED || "미호출 API", "tag-UNINVOKED"));
-    }
-    for (const t of shownTags) {
-      meta.appendChild(makeBadge(TRIAGE_TAG_LABELS[t] || t, `tag-${t}`));
-    }
-    for (const mt of r.manual_tags || []) {
-      meta.appendChild(makeBadge(`#${mt}`, "tag-manual"));
-    }
-    if (r.review_status && r.review_status !== "todo") {
-      meta.appendChild(makeBadge(r.review_status === "done" ? "검토완료" : "점검중", "st-3xx"));
-    }
-    if (r.review_note) {
-      meta.appendChild(makeBadge("메모", "st-4xx"));
+    row.appendChild(top);
+
+    if (state.filters.showRouteBadges) {
+      const meta = document.createElement("div");
+      meta.className = "route-meta";
+      if (r.last_status) meta.appendChild(makeBadge(String(r.last_status), statusClass(r.last_status)));
+      if ((r.tags && r.tags.includes("GQL")) || (r.path_template || "").includes("#")) {
+        meta.appendChild(makeBadge("GQL", "src-GQL"));
+      }
+      if (r.has_http) meta.appendChild(makeBadge("HTTP", "src-HTTP"));
+      if (r.has_call) meta.appendChild(makeBadge("CALL", "src-CALL"));
+      if (r.has_template) meta.appendChild(makeBadge("TEMPLATE", "src-TEMPLATE"));
+      if (r.has_form) meta.appendChild(makeBadge("HTML 폼", "src-FORM"));
+      if (r.has_string) meta.appendChild(makeBadge("STRING", "src-STRING"));
+      if (r.vendor_only) meta.appendChild(makeBadge("VENDOR", "src-VENDOR"));
+      if (r.param_count > 0) meta.appendChild(makeBadge(`P:${r.param_count}`, "src-STRING"));
+      const shownTags = (r.auto_tags || []).filter((t) => t !== "UNINVOKED").slice(0, 2);
+      if ((r.auto_tags || []).includes("UNINVOKED")) {
+        meta.appendChild(makeBadge(TRIAGE_TAG_LABELS.UNINVOKED || "미호출 API", "tag-UNINVOKED"));
+      }
+      for (const t of shownTags) {
+        meta.appendChild(makeBadge(TRIAGE_TAG_LABELS[t] || t, `tag-${t}`));
+      }
+      for (const mt of r.manual_tags || []) {
+        meta.appendChild(makeBadge(`#${mt}`, "tag-manual"));
+      }
+      if (r.review_status && r.review_status !== "todo") {
+        meta.appendChild(makeBadge(r.review_status === "done" ? "검토완료" : "점검중", "st-3xx"));
+      }
+      if (r.review_note) {
+        meta.appendChild(makeBadge("메모", "st-4xx"));
+      }
+      row.appendChild(meta);
     }
 
-    row.append(top, meta);
     row.addEventListener("click", () => onSelectRoute(r.id));
     return row;
   }
@@ -465,6 +488,14 @@ export function initTree({ onSelectRoute, onToast }) {
     state.filters.includeHidden = includeHiddenEl.checked;
     render();
   });
+
+  if (showRouteBadgesEl) {
+    showRouteBadgesEl.checked = Boolean(state.filters.showRouteBadges);
+    showRouteBadgesEl.addEventListener("change", () => {
+      state.filters.showRouteBadges = showRouteBadgesEl.checked;
+      render();
+    });
+  }
 
   if (triageChipsEl) {
     triageChipsEl.addEventListener("click", (ev) => {
