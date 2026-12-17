@@ -18,6 +18,9 @@ const {
   resolvePageContextForRequest,
   siteDomain,
   inCaptureScope,
+  addAttachedTabId,
+  removeAttachedTabId,
+  shouldAutoAttachNewTab,
   createUploadQueue,
   stopCaptureSession,
   RequestTracker,
@@ -503,6 +506,74 @@ test("stopCaptureSession clears lastError when remote /stop succeeds cleanly", a
 
   assert.equal(res.ok, true);
   assert.equal(stoppedSid, "sess-ok");
+  assert.equal(state.status, "stopped");
+  assert.equal(state.lastError, "");
+});
+
+test("addAttachedTabId, removeAttachedTabId, and shouldAutoAttachNewTab enforce safe multi-tab rules", () => {
+  const st = { tabId: null, attachedTabIds: [] };
+  addAttachedTabId(st, 101);
+  assert.deepEqual(st.attachedTabIds, [101]);
+  assert.equal(st.tabId, 101);
+
+  addAttachedTabId(st, 101);
+  addAttachedTabId(st, 202);
+  assert.deepEqual(st.attachedTabIds, [101, 202]);
+  assert.equal(st.tabId, 101);
+
+  removeAttachedTabId(st, 101);
+  assert.deepEqual(st.attachedTabIds, [202]);
+  assert.equal(st.tabId, 202);
+
+  removeAttachedTabId(st, 202);
+  assert.deepEqual(st.attachedTabIds, []);
+  assert.equal(st.tabId, null);
+
+  const base = {
+    status: "active",
+    autoAttachNewTabs: true,
+    tabId: 303,
+    url: "https://api.example.co.kr/v1/users",
+    isNewTab: true,
+    attachedTabIds: [101],
+    scopeOrigin: "https://www.example.co.kr",
+    includeSubdomains: true,
+  };
+  assert.equal(shouldAutoAttachNewTab(base), true);
+  assert.equal(shouldAutoAttachNewTab({ ...base, autoAttachNewTabs: false }), false);
+  assert.equal(shouldAutoAttachNewTab({ ...base, isNewTab: false }), false);
+  assert.equal(shouldAutoAttachNewTab({ ...base, status: "paused" }), false);
+  assert.equal(shouldAutoAttachNewTab({ ...base, tabId: 101 }), false);
+  assert.equal(shouldAutoAttachNewTab({ ...base, url: "https://evil.com/phish" }), false);
+  assert.equal(shouldAutoAttachNewTab({ ...base, url: "chrome://extensions/" }), false);
+});
+
+test("stopCaptureSession detaches all attached tabs even if one tab fails to detach", async () => {
+  const state = {
+    status: "active",
+    tabId: 11,
+    attachedTabIds: [11, 22, 33],
+    sessionId: "sess-multi",
+    browserToken: "tok-multi",
+    lastError: "",
+  };
+  const detached = [];
+
+  const res = await stopCaptureSession({
+    state,
+    detachDebugger: async (tid) => {
+      detached.push(tid);
+      if (tid === 22) throw new Error("Tab was closed");
+    },
+    uploadQueue: createUploadQueue({ concurrency: 1, timeoutMs: 1000, uploader: async () => ({ ok: true }) }),
+    stopRemoteSession: async () => {},
+    saveState: async () => {},
+  });
+
+  assert.equal(res.ok, true);
+  assert.deepEqual(detached, [11, 22, 33]);
+  assert.deepEqual(state.attachedTabIds, []);
+  assert.equal(state.tabId, null);
   assert.equal(state.status, "stopped");
   assert.equal(state.lastError, "");
 });

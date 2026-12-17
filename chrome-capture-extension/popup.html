@@ -67,7 +67,25 @@
       display: flex;
       gap: 6px;
     }
-    .check { display: flex; align-items: center; gap: 6px; margin: 10px 0; font-size: 12px; }
+    .tab-controls {
+      margin-top: 8px;
+      padding: 8px;
+      background: #161f2c;
+      border: 1px solid #2b3a52;
+      border-radius: 4px;
+    }
+    .tab-controls.hidden { display: none; }
+    .tab-controls-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: #94a3b8;
+      margin-bottom: 6px;
+    }
+    .tab-controls .row { margin-top: 0; }
+    .tab-controls button { padding: 5px 6px; font-size: 11px; }
+    .check { display: flex; align-items: center; gap: 6px; margin: 8px 0; font-size: 12px; }
     .row { display: flex; gap: 6px; margin-top: 10px; }
     button {
       flex: 1;
@@ -122,10 +140,25 @@
     <input id="includeSubdomains" type="checkbox" checked />
     <span>서브도메인 포함 (eTLD+1)</span>
   </div>
+  <div class="check" title="캡처 중 스코프 내 주소로 새로 열린 탭에만 자동으로 디버거를 연결합니다 (기본 OFF)">
+    <input id="autoAttachNewTabs" type="checkbox" />
+    <span>새 탭 자동 캡처 (스코프 내 · 선택)</span>
+  </div>
   <div class="row">
     <button id="btnStart">캡처 시작</button>
     <button id="btnPause" class="warn" disabled>일시중지</button>
     <button id="btnStop" class="danger" disabled>중지</button>
+  </div>
+  <div id="tabControlsBox" class="tab-controls hidden">
+    <div class="tab-controls-head">
+      <span id="currentTabHint">현재 탭: 미부착</span>
+      <span id="attachedCountHint">연결 탭 0개</span>
+    </div>
+    <div class="row">
+      <button id="btnAttachTab" type="button" class="secondary">이 탭 추가</button>
+      <button id="btnSwitchTab" type="button" class="secondary">이 탭으로 전환</button>
+      <button id="btnDetachTab" type="button" class="secondary">이 탭 해제</button>
+    </div>
   </div>
   <div id="statusBox" class="status">상태: 대기 중</div>
   <div id="errBox" class="err"></div>

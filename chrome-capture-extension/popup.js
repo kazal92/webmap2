@@ -12,15 +12,23 @@ const els = {
   btnCancelNewProject: document.getElementById("btnCancelNewProject"),
   scopeOrigin: document.getElementById("scopeOrigin"),
   includeSubdomains: document.getElementById("includeSubdomains"),
+  autoAttachNewTabs: document.getElementById("autoAttachNewTabs"),
   btnStart: document.getElementById("btnStart"),
   btnPause: document.getElementById("btnPause"),
   btnStop: document.getElementById("btnStop"),
+  tabControlsBox: document.getElementById("tabControlsBox"),
+  currentTabHint: document.getElementById("currentTabHint"),
+  attachedCountHint: document.getElementById("attachedCountHint"),
+  btnAttachTab: document.getElementById("btnAttachTab"),
+  btnSwitchTab: document.getElementById("btnSwitchTab"),
+  btnDetachTab: document.getElementById("btnDetachTab"),
   statusBox: document.getElementById("statusBox"),
   errBox: document.getElementById("errBox"),
 };
 
 let lastRuntimeState = null;
 let loadedProjects = [];
+let currentActiveTabId = null;
 
 function send(msg) {
   return new Promise((resolve) => chrome.runtime.sendMessage(msg, resolve));
@@ -34,10 +42,18 @@ function formatProjectLabel(p) {
   return `${base} · 경로 ${routes}`;
 }
 
+function getAttachedTabIds(st) {
+  if (!st) return [];
+  if (Array.isArray(st.attachedTabIds)) return st.attachedTabIds.filter((id) => id != null);
+  return st.tabId != null ? [st.tabId] : [];
+}
+
 function updateButtons() {
   const st = lastRuntimeState || { status: "idle" };
   const busy = st.status === "active" || st.status === "paused";
   const hasSelectedProject = Boolean(els.projectSelect.value);
+  const attachedIds = getAttachedTabIds(st);
+  const isCurrentAttached = currentActiveTabId != null && attachedIds.includes(currentActiveTabId);
 
   els.serverUrl.disabled = busy;
   els.projectSelect.disabled = busy || loadedProjects.length === 0;
@@ -46,6 +62,17 @@ function updateButtons() {
   els.btnPause.disabled = !busy;
   els.btnPause.textContent = st.status === "paused" ? "재개" : "일시중지";
   els.btnStop.disabled = !busy;
+
+  if (els.tabControlsBox) {
+    els.tabControlsBox.classList.toggle("hidden", !busy);
+    if (busy) {
+      els.currentTabHint.textContent = isCurrentAttached ? "현재 탭: 캡처 중" : "현재 탭: 미부착";
+      els.attachedCountHint.textContent = `연결 탭 ${attachedIds.length}개`;
+      els.btnAttachTab.disabled = currentActiveTabId == null || isCurrentAttached;
+      els.btnSwitchTab.disabled = currentActiveTabId == null || (isCurrentAttached && attachedIds.length <= 1);
+      els.btnDetachTab.disabled = currentActiveTabId == null || !isCurrentAttached;
+    }
+  }
 }
 
 function populateProjects(projects, preferredId, fallbackError = "") {
@@ -133,14 +160,16 @@ function render(res) {
   if (st.serverUrl) els.serverUrl.value = st.serverUrl;
   if (st.scopeOrigin) els.scopeOrigin.value = st.scopeOrigin;
   els.includeSubdomains.checked = Boolean(st.includeSubdomains);
+  if (els.autoAttachNewTabs) els.autoAttachNewTabs.checked = Boolean(st.autoAttachNewTabs);
 
   if (st.projectId && loadedProjects.some((p) => p.id === st.projectId)) {
     els.projectSelect.value = st.projectId;
   }
   updateButtons();
 
+  const tabCount = getAttachedTabIds(st).length;
   els.statusBox.textContent =
-    `상태: ${st.status} | 수집: ${st.captured} | 큐: ${q.active}/${q.queued} | 오류: ${st.errors}`;
+    `상태: ${st.status} | 탭 ${tabCount}개 | 수집: ${st.captured} | 큐: ${q.active}/${q.queued} | 오류: ${st.errors}`;
 }
 
 function setNewProjectBoxOpen(open) {
@@ -183,6 +212,7 @@ async function handleCreateProject() {
 
 async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  currentActiveTabId = tab && tab.id != null ? tab.id : null;
   if (tab && tab.url && !els.scopeOrigin.value) {
     try {
       const u = new URL(tab.url);
@@ -231,9 +261,41 @@ els.btnStart.addEventListener("click", async () => {
     projectId,
     scopeOrigin: els.scopeOrigin.value.trim(),
     includeSubdomains: els.includeSubdomains.checked,
+    autoAttachNewTabs: Boolean(els.autoAttachNewTabs && els.autoAttachNewTabs.checked),
   });
   render(res);
 });
+
+if (els.autoAttachNewTabs) {
+  els.autoAttachNewTabs.addEventListener("change", async () => {
+    const res = await send({
+      type: "SET_OPTIONS",
+      autoAttachNewTabs: els.autoAttachNewTabs.checked,
+    });
+    if (res && res.ok) render(res);
+  });
+}
+
+if (els.btnAttachTab) {
+  els.btnAttachTab.addEventListener("click", async () => {
+    const res = await send({ type: "ATTACH_CURRENT_TAB" });
+    render(res);
+  });
+}
+
+if (els.btnSwitchTab) {
+  els.btnSwitchTab.addEventListener("click", async () => {
+    const res = await send({ type: "SWITCH_TO_CURRENT_TAB" });
+    render(res);
+  });
+}
+
+if (els.btnDetachTab) {
+  els.btnDetachTab.addEventListener("click", async () => {
+    const res = await send({ type: "DETACH_CURRENT_TAB" });
+    render(res);
+  });
+}
 
 els.btnPause.addEventListener("click", async () => {
   const cur = await send({ type: "GET_STATE" });

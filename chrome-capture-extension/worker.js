@@ -297,6 +297,54 @@ function inCaptureScope(targetUrl, scopeOrigin, includeSubdomains = true) {
   return targetHost === scopeDom || targetHost.endsWith(`.${scopeDom}`);
 }
 
+function addAttachedTabId(state, tabId) {
+  if (tabId == null || !state) return [];
+  const prev = Array.isArray(state.attachedTabIds)
+    ? state.attachedTabIds.filter((id) => id != null)
+    : state.tabId != null
+      ? [state.tabId]
+      : [];
+  const next = prev.includes(tabId) ? prev.slice() : [...prev, tabId];
+  state.attachedTabIds = next;
+  state.tabId = next.length > 0 ? next[0] : null;
+  return next;
+}
+
+function removeAttachedTabId(state, tabId) {
+  if (!state) return [];
+  const prev = Array.isArray(state.attachedTabIds)
+    ? state.attachedTabIds.filter((id) => id != null)
+    : state.tabId != null
+      ? [state.tabId]
+      : [];
+  const next = prev.filter((id) => id !== tabId);
+  state.attachedTabIds = next;
+  state.tabId = next.length > 0 ? next[0] : null;
+  return next;
+}
+
+function shouldAutoAttachNewTab({
+  status,
+  autoAttachNewTabs,
+  tabId,
+  url,
+  isNewTab,
+  attachedTabIds = [],
+  scopeOrigin = "",
+  includeSubdomains = true,
+}) {
+  if (status !== "active" || !autoAttachNewTabs || !isNewTab || tabId == null) {
+    return false;
+  }
+  if (Array.isArray(attachedTabIds) && attachedTabIds.includes(tabId)) {
+    return false;
+  }
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url.trim())) {
+    return false;
+  }
+  return inCaptureScope(url, scopeOrigin, includeSubdomains);
+}
+
 function createUploadQueue({
   concurrency = UPLOAD_CONCURRENCY,
   timeoutMs = RECORD_TIMEOUT_MS,
@@ -410,23 +458,33 @@ async function stopCaptureSession({
   saveState,
   drainMaxWaitMs = 2000,
 }) {
-  const prevTabId = state.tabId;
+  const prevTabSet = new Set();
+  if (Array.isArray(state.attachedTabIds)) {
+    for (const tid of state.attachedTabIds) {
+      if (tid != null) prevTabSet.add(tid);
+    }
+  }
+  if (state.tabId != null) prevTabSet.add(state.tabId);
+  const prevTabIds = Array.from(prevTabSet);
   const prevSessionId = state.sessionId;
   let drainTimedOut = false;
   let remoteStopError = "";
 
   state.status = "stopping";
   state.tabId = null;
+  state.attachedTabIds = [];
 
   if (typeof clearLocalContext === "function") {
     clearLocalContext();
   }
 
-  if (prevTabId != null && typeof detachDebugger === "function") {
-    try {
-      await detachDebugger(prevTabId);
-    } catch {
-      // Already detached or tab closed
+  if (typeof detachDebugger === "function") {
+    for (const tid of prevTabIds) {
+      try {
+        await detachDebugger(tid);
+      } catch {
+        // Already detached or tab closed
+      }
     }
   }
 
@@ -655,44 +713,66 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     projectId: "default",
     scopeOrigin: "",
     includeSubdomains: true,
+    autoAttachNewTabs: false,
     sessionId: null,
     browserToken: null,
     status: "idle", // idle | active | paused | stopped
     tabId: null,
+    attachedTabIds: [],
     captured: 0,
     errors: 0,
     lastError: "",
   };
 
-  const tracker = new RequestTracker();
-  const wsTracker = new WebSocketTracker();
-  let latestPageCtx = {
-    page_url: "",
-    page_path: "/",
-    page_key: "",
-    page_title: "",
-    heading: "",
-    active_nav: "",
-    breadcrumb: [],
-    menu_name: "",
-  };
-  let latestTriggerCtx = null;
-  let mainFrameId = null;
-  let pendingSnapTimers = [];
-  let lastSyncedMetaSig = "";
-  let pendingNavVisitKey = "";
+  const tabSessions = new Map(); // tabId -> per-tab capture context
+  const attachingTabIds = new Set();
+  const newTabCandidates = new Set();
 
-  function clearSnapTimers() {
-    while (pendingSnapTimers.length > 0) {
-      clearTimeout(pendingSnapTimers.pop());
+  function createTabSession(initialUrl = "") {
+    return {
+      tracker: new RequestTracker(),
+      wsTracker: new WebSocketTracker(),
+      latestPageCtx: {
+        page_url: initialUrl,
+        page_path: pagePathFromUrl(initialUrl),
+        page_key: normalizePageKey(initialUrl),
+        page_title: "",
+        heading: "",
+        active_nav: "",
+        breadcrumb: [],
+        menu_name: "",
+      },
+      latestTriggerCtx: null,
+      mainFrameId: null,
+      pendingSnapTimers: [],
+      lastSyncedMetaSig: "",
+      pendingNavVisitKey: "",
+    };
+  }
+
+  function clearTabSnapTimers(tabSess) {
+    if (!tabSess || !Array.isArray(tabSess.pendingSnapTimers)) return;
+    while (tabSess.pendingSnapTimers.length > 0) {
+      clearTimeout(tabSess.pendingSnapTimers.pop());
     }
   }
 
+  function clearAllTabSessions() {
+    for (const tabSess of tabSessions.values()) {
+      clearTabSnapTimers(tabSess);
+      tabSess.tracker.entries.clear();
+      tabSess.wsTracker.connections.clear();
+    }
+    tabSessions.clear();
+  }
+
   function scheduleSettledSnaps(tabId) {
-    clearSnapTimers();
+    const tabSess = tabSessions.get(tabId);
+    if (!tabSess) return;
+    clearTabSnapTimers(tabSess);
     for (const delay of [150, 600]) {
       const tid = setTimeout(() => {
-        if (runtimeState.tabId === tabId && runtimeState.status === "active") {
+        if (tabSessions.has(tabId) && runtimeState.status === "active") {
           chrome.debugger
             .sendCommand({ tabId }, "Runtime.evaluate", {
               expression: CONTEXT_TRACKER_SCRIPT,
@@ -700,27 +780,28 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
             .catch(() => {});
         }
       }, delay);
-      pendingSnapTimers.push(tid);
+      tabSess.pendingSnapTimers.push(tid);
     }
   }
 
-  function applyPageTransition(nextUrl, tabIdForSnap = null) {
-    const res = transitionPageContext(latestPageCtx, latestTriggerCtx, nextUrl);
+  function applyPageTransition(tabId, nextUrl) {
+    const tabSess = tabSessions.get(tabId);
+    if (!tabSess) return false;
+    const res = transitionPageContext(tabSess.latestPageCtx, tabSess.latestTriggerCtx, nextUrl);
     if (!res.changed) {
-      latestPageCtx = res.pageCtx;
+      tabSess.latestPageCtx = res.pageCtx;
       return false;
     }
-    latestPageCtx = res.pageCtx;
-    latestTriggerCtx = null;
-    pendingNavVisitKey = latestPageCtx.page_key || "";
-    lastSyncedMetaSig = "";
-    if (tabIdForSnap) {
-      scheduleSettledSnaps(tabIdForSnap);
-    }
+    tabSess.latestPageCtx = res.pageCtx;
+    tabSess.latestTriggerCtx = null;
+    tabSess.pendingNavVisitKey = tabSess.latestPageCtx.page_key || "";
+    tabSess.lastSyncedMetaSig = "";
+    scheduleSettledSnaps(tabId);
     return true;
   }
 
-  function enqueuePageMeta(ctx, { isNavigation = false } = {}) {
+  function enqueuePageMeta(tabSess, ctx, { isNavigation = false } = {}) {
+    if (!tabSess) return;
     if (!runtimeState.sessionId || !runtimeState.browserToken || runtimeState.status !== "active") {
       return;
     }
@@ -733,8 +814,8 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     if (!isNavigation && !hasMeta) return;
 
     const sig = `${ctx.page_key || ""}|${ctx.menu_name || ""}|${ctx.page_title || ""}|${ctx.heading || ""}|${bc.join(">")}|${isNavigation ? "nav" : "meta"}`;
-    if (sig === lastSyncedMetaSig) return;
-    lastSyncedMetaSig = sig;
+    if (sig === tabSess.lastSyncedMetaSig) return;
+    tabSess.lastSyncedMetaSig = sig;
 
     uploadQueue
       .enqueue({
@@ -942,12 +1023,12 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     });
   })();`;
 
-  async function installPageContextHooks(tabId) {
+  async function installPageContextHooks(tabId, tabSess) {
     try {
       await chrome.debugger.sendCommand({ tabId }, "Page.enable");
       const tree = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
-      if (tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id) {
-        mainFrameId = tree.frameTree.frame.id;
+      if (tabSess && tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id) {
+        tabSess.mainFrameId = tree.frameTree.frame.id;
       }
     } catch {}
     try {
@@ -961,6 +1042,53 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
       });
     } catch {
       // Ignore pages that disallow script evaluation
+    }
+  }
+
+  async function attachTab(tabId, tabUrl = "") {
+    if (tabId == null) throw new Error("유효한 탭을 찾지 못했습니다.");
+    if (tabSessions.has(tabId)) {
+      addAttachedTabId(runtimeState, tabId);
+      return tabSessions.get(tabId);
+    }
+    if (attachingTabIds.has(tabId)) return null;
+    attachingTabIds.add(tabId);
+    let attachedNow = false;
+    try {
+      await chrome.debugger.attach({ tabId }, "1.3");
+      attachedNow = true;
+      await chrome.debugger.sendCommand({ tabId }, "Network.enable");
+      const tabSess = createTabSession(tabUrl);
+      tabSessions.set(tabId, tabSess);
+      addAttachedTabId(runtimeState, tabId);
+      await installPageContextHooks(tabId, tabSess);
+      return tabSess;
+    } catch (err) {
+      tabSessions.delete(tabId);
+      removeAttachedTabId(runtimeState, tabId);
+      if (attachedNow) {
+        chrome.debugger.detach({ tabId }).catch(() => {});
+      }
+      throw err;
+    } finally {
+      attachingTabIds.delete(tabId);
+    }
+  }
+
+  async function detachTab(tabId) {
+    if (tabId == null) return;
+    const tabSess = tabSessions.get(tabId);
+    if (tabSess) {
+      clearTabSnapTimers(tabSess);
+      tabSess.tracker.entries.clear();
+      tabSess.wsTracker.connections.clear();
+      tabSessions.delete(tabId);
+    }
+    removeAttachedTabId(runtimeState, tabId);
+    try {
+      await chrome.debugger.detach({ tabId });
+    } catch {
+      // Already detached or tab closed
     }
   }
   const uploadQueue = createUploadQueue({
@@ -1008,17 +1136,18 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
   }
 
   chrome.debugger.onEvent.addListener(async (source, method, params) => {
-    if (!runtimeState.tabId || source.tabId !== runtimeState.tabId) return;
+    const tabSess = tabSessions.get(source.tabId);
+    if (!tabSess) return;
     if (runtimeState.status !== "active") return;
 
     if (method === "Runtime.bindingCalled" && params && params.name === "__webmap2Ctx") {
       try {
         const info = JSON.parse(params.payload || "{}");
         if (info.kind === "trigger" && info.label) {
-          const trigPageUrl = String(info.page_url || latestPageCtx.page_url || "");
+          const trigPageUrl = String(info.page_url || tabSess.latestPageCtx.page_url || "");
           const trigKey = String(info.page_key || normalizePageKey(trigPageUrl));
-          if (!latestPageCtx.page_key || !trigKey || trigKey === latestPageCtx.page_key) {
-            latestTriggerCtx = {
+          if (!tabSess.latestPageCtx.page_key || !trigKey || trigKey === tabSess.latestPageCtx.page_key) {
+            tabSess.latestTriggerCtx = {
               label: sanitizeTriggerLabel(info.label),
               kind: String(info.trigger_kind || "click"),
               ts: Date.now(),
@@ -1028,7 +1157,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         } else if (info.kind === "page") {
           const infoUrl = String(info.page_url || "");
           const infoKey = String(info.page_key || normalizePageKey(infoUrl));
-          if (infoKey && latestPageCtx.page_key && infoKey !== latestPageCtx.page_key) {
+          if (infoKey && tabSess.latestPageCtx.page_key && infoKey !== tabSess.latestPageCtx.page_key) {
             return;
           }
           const bc = Array.isArray(info.breadcrumb) ? info.breadcrumb : [];
@@ -1044,19 +1173,19 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
                 pagePath: info.page_path,
               })
             : "";
-          latestPageCtx = {
-            page_url: infoUrl || latestPageCtx.page_url || "",
+          tabSess.latestPageCtx = {
+            page_url: infoUrl || tabSess.latestPageCtx.page_url || "",
             page_path: String(info.page_path || pagePathFromUrl(infoUrl) || "/"),
-            page_key: infoKey || latestPageCtx.page_key || "",
+            page_key: infoKey || tabSess.latestPageCtx.page_key || "",
             page_title: String(info.page_title || ""),
             heading: String(info.heading || ""),
             active_nav: String(info.active_nav || ""),
             breadcrumb: bc,
             menu_name: derivedMenu,
           };
-          const isNav = Boolean(pendingNavVisitKey && infoKey && pendingNavVisitKey === infoKey);
-          if (isNav) pendingNavVisitKey = "";
-          enqueuePageMeta(latestPageCtx, { isNavigation: isNav });
+          const isNav = Boolean(tabSess.pendingNavVisitKey && infoKey && tabSess.pendingNavVisitKey === infoKey);
+          if (isNav) tabSess.pendingNavVisitKey = "";
+          enqueuePageMeta(tabSess, tabSess.latestPageCtx, { isNavigation: isNav });
         }
       } catch {
         // ignore malformed binding payload
@@ -1065,21 +1194,21 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     }
 
     if (method === "Page.navigatedWithinDocument" && params && params.url) {
-      if (mainFrameId && params.frameId && params.frameId !== mainFrameId) return;
-      applyPageTransition(String(params.url), source.tabId);
+      if (tabSess.mainFrameId && params.frameId && params.frameId !== tabSess.mainFrameId) return;
+      applyPageTransition(source.tabId, String(params.url));
       return;
     }
 
     if (method === "Page.frameNavigated" && params && params.frame && !params.frame.parentId && params.frame.url) {
-      mainFrameId = params.frame.id || mainFrameId;
-      applyPageTransition(String(params.frame.url), source.tabId);
+      tabSess.mainFrameId = params.frame.id || tabSess.mainFrameId;
+      applyPageTransition(source.tabId, String(params.frame.url));
       return;
     }
 
     if (method === "Network.requestWillBeSent") {
-      const isMainFrame = !mainFrameId || !params.frameId || params.frameId === mainFrameId;
+      const isMainFrame = !tabSess.mainFrameId || !params.frameId || params.frameId === tabSess.mainFrameId;
       if (isMainFrame && params && params.type === "Document" && params.request && params.request.url) {
-        applyPageTransition(String(params.request.url), source.tabId);
+        applyPageTransition(source.tabId, String(params.request.url));
       }
       const rawDocUrl =
         isMainFrame &&
@@ -1090,36 +1219,36 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
           : "";
       if (rawDocUrl) {
         const docKey = normalizePageKey(rawDocUrl);
-        if (docKey && docKey !== latestPageCtx.page_key) {
-          applyPageTransition(rawDocUrl, source.tabId);
+        if (docKey && docKey !== tabSess.latestPageCtx.page_key) {
+          applyPageTransition(source.tabId, rawDocUrl);
         }
       }
-      const pageCtx = resolvePageContextForRequest(latestPageCtx, latestTriggerCtx, Date.now(), {
+      const pageCtx = resolvePageContextForRequest(tabSess.latestPageCtx, tabSess.latestTriggerCtx, Date.now(), {
         resourceType: params && params.type ? params.type : "",
         documentUrl: rawDocUrl,
       });
-      tracker.onRequestWillBeSent(params, pageCtx);
+      tabSess.tracker.onRequestWillBeSent(params, pageCtx);
     } else if (method === "Network.requestWillBeSentExtraInfo") {
-      tracker.onRequestWillBeSentExtraInfo(params);
+      tabSess.tracker.onRequestWillBeSentExtraInfo(params);
     } else if (method === "Network.responseReceived") {
-      tracker.onResponseReceived(params);
+      tabSess.tracker.onResponseReceived(params);
     } else if (method === "Network.webSocketCreated") {
-      wsTracker.onWebSocketCreated(params);
+      tabSess.wsTracker.onWebSocketCreated(params);
     } else if (method === "Network.webSocketFrameSent") {
-      enqueueWsFrame(wsTracker.onWebSocketFrameSent(params));
+      enqueueWsFrame(tabSess.wsTracker.onWebSocketFrameSent(params));
     } else if (method === "Network.webSocketFrameReceived") {
-      enqueueWsFrame(wsTracker.onWebSocketFrameReceived(params));
+      enqueueWsFrame(tabSess.wsTracker.onWebSocketFrameReceived(params));
     } else if (method === "Network.webSocketClosed") {
-      wsTracker.onWebSocketClosed(params);
+      tabSess.wsTracker.onWebSocketClosed(params);
     } else if (method === "Network.eventSourceMessageReceived") {
-      const httpEntry = tracker.entries.get(params.requestId);
+      const httpEntry = tabSess.tracker.entries.get(params.requestId);
       if (httpEntry && httpEntry.url) {
-        enqueueWsFrame(wsTracker.onEventSourceMessageReceived(params, httpEntry.url));
+        enqueueWsFrame(tabSess.wsTracker.onEventSourceMessageReceived(params, httpEntry.url));
       }
     } else if (method === "Network.loadingFinished") {
-      const entry = tracker.entries.get(params.requestId);
+      const entry = tabSess.tracker.entries.get(params.requestId);
       if (!entry || !inCaptureScope(entry.url, runtimeState.scopeOrigin, runtimeState.includeSubdomains)) {
-        tracker.entries.delete(params.requestId);
+        tabSess.tracker.entries.delete(params.requestId);
         return;
       }
       let bodyText = "";
@@ -1135,7 +1264,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
       } catch {
         // Redirect or empty body
       }
-      const record = tracker.consumeRecord(params.requestId, bodyText);
+      const record = tabSess.tracker.consumeRecord(params.requestId, bodyText);
       if (record) {
         uploadQueue.enqueue(record).catch((err) => {
           if (runtimeState.status === "active" || runtimeState.status === "paused") {
@@ -1145,19 +1274,105 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         });
       }
     } else if (method === "Network.loadingFailed") {
-      tracker.entries.delete(params.requestId);
+      tabSess.tracker.entries.delete(params.requestId);
     }
   });
 
   chrome.debugger.onDetach.addListener((source) => {
-    if (source.tabId === runtimeState.tabId) {
-      clearSnapTimers();
-      mainFrameId = null;
-      runtimeState.tabId = null;
-      if (runtimeState.status === "active") runtimeState.status = "paused";
-      saveState();
+    const tabSess = tabSessions.get(source.tabId);
+    if (!tabSess && !runtimeState.attachedTabIds.includes(source.tabId)) return;
+    if (tabSess) {
+      clearTabSnapTimers(tabSess);
+      tabSess.tracker.entries.clear();
+      tabSess.wsTracker.connections.clear();
+      tabSessions.delete(source.tabId);
     }
+    removeAttachedTabId(runtimeState, source.tabId);
+    if (runtimeState.attachedTabIds.length === 0 && runtimeState.status === "active") {
+      runtimeState.status = "paused";
+    }
+    saveState();
   });
+
+  if (chrome.tabs) {
+    if (chrome.tabs.onCreated) {
+      chrome.tabs.onCreated.addListener((tab) => {
+        if (runtimeState.status !== "active" || !runtimeState.autoAttachNewTabs) return;
+        if (!tab || tab.id == null) return;
+        const candidateUrl = tab.pendingUrl || tab.url || "";
+        if (
+          shouldAutoAttachNewTab({
+            status: runtimeState.status,
+            autoAttachNewTabs: runtimeState.autoAttachNewTabs,
+            tabId: tab.id,
+            url: candidateUrl,
+            isNewTab: true,
+            attachedTabIds: runtimeState.attachedTabIds,
+            scopeOrigin: runtimeState.scopeOrigin,
+            includeSubdomains: runtimeState.includeSubdomains,
+          })
+        ) {
+          attachTab(tab.id, candidateUrl)
+            .then(() => saveState())
+            .catch(() => {});
+          return;
+        }
+        if (newTabCandidates.size > 200) {
+          const oldest = newTabCandidates.values().next().value;
+          if (oldest !== undefined) newTabCandidates.delete(oldest);
+        }
+        newTabCandidates.add(tab.id);
+      });
+    }
+
+    if (chrome.tabs.onUpdated) {
+      chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+        if (!newTabCandidates.has(tabId)) return;
+        if (runtimeState.status !== "active" || !runtimeState.autoAttachNewTabs) {
+          newTabCandidates.delete(tabId);
+          return;
+        }
+        const nextUrl = changeInfo.url || (tab && tab.url) || "";
+        if (!nextUrl || nextUrl.startsWith("about:") || nextUrl.startsWith("chrome://")) return;
+        newTabCandidates.delete(tabId);
+        if (
+          shouldAutoAttachNewTab({
+            status: runtimeState.status,
+            autoAttachNewTabs: runtimeState.autoAttachNewTabs,
+            tabId,
+            url: nextUrl,
+            isNewTab: true,
+            attachedTabIds: runtimeState.attachedTabIds,
+            scopeOrigin: runtimeState.scopeOrigin,
+            includeSubdomains: runtimeState.includeSubdomains,
+          })
+        ) {
+          attachTab(tabId, nextUrl)
+            .then(() => saveState())
+            .catch(() => {});
+        }
+      });
+    }
+
+    if (chrome.tabs.onRemoved) {
+      chrome.tabs.onRemoved.addListener((tabId) => {
+        newTabCandidates.delete(tabId);
+        const tabSess = tabSessions.get(tabId);
+        if (!tabSess && !runtimeState.attachedTabIds.includes(tabId)) return;
+        if (tabSess) {
+          clearTabSnapTimers(tabSess);
+          tabSess.tracker.entries.clear();
+          tabSess.wsTracker.connections.clear();
+          tabSessions.delete(tabId);
+        }
+        removeAttachedTabId(runtimeState, tabId);
+        if (runtimeState.attachedTabIds.length === 0 && runtimeState.status === "active") {
+          runtimeState.status = "paused";
+        }
+        saveState();
+      });
+    }
+  }
 
   async function apiRequest(method, path, body, serverUrlOverride, options = {}) {
     const base = String(serverUrlOverride || runtimeState.serverUrl || DEFAULT_SERVER_URL).replace(/\/+$/, "");
@@ -1246,6 +1461,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         runtimeState.projectId = check.id;
         runtimeState.scopeOrigin = msg.scopeOrigin;
         runtimeState.includeSubdomains = Boolean(msg.includeSubdomains);
+        runtimeState.autoAttachNewTabs = Boolean(msg.autoAttachNewTabs);
         runtimeState.captured = 0;
         runtimeState.errors = 0;
         runtimeState.lastError = "";
@@ -1260,43 +1476,25 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         try {
           const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
           if (!tab || !tab.id) throw new Error("No active tab found");
-          await chrome.debugger.attach({ tabId: tab.id }, "1.3");
-          attachedTabId = tab.id;
-          await chrome.debugger.sendCommand({ tabId: tab.id }, "Network.enable");
-
+          newTabCandidates.clear();
+          clearAllTabSessions();
+          runtimeState.attachedTabIds = [];
+          runtimeState.tabId = null;
           runtimeState.sessionId = createdSessionId;
           runtimeState.browserToken = data.session.browser_token;
-          runtimeState.tabId = tab.id;
           runtimeState.status = "active";
 
-          clearSnapTimers();
-          mainFrameId = null;
-          lastSyncedMetaSig = "";
-          pendingNavVisitKey = "";
-          const tabUrl = tab.url || "";
-          latestPageCtx = {
-            page_url: tabUrl,
-            page_path: pagePathFromUrl(tabUrl),
-            page_key: normalizePageKey(tabUrl),
-            page_title: "",
-            heading: "",
-            active_nav: "",
-            breadcrumb: [],
-            menu_name: "",
-          };
-          latestTriggerCtx = null;
-          await installPageContextHooks(tab.id);
+          await attachTab(tab.id, tab.url || "");
+          attachedTabId = tab.id;
           await saveState();
-          sendResponse({ ok: true, state: runtimeState });
+          sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
         } catch (err) {
           if (attachedTabId != null) {
-            try {
-              await chrome.debugger.detach({ tabId: attachedTabId });
-            } catch {
-              // Ignore cleanup detach failure
-            }
+            await detachTab(attachedTabId);
           }
+          clearAllTabSessions();
           runtimeState.tabId = null;
+          runtimeState.attachedTabIds = [];
           runtimeState.sessionId = null;
           runtimeState.browserToken = null;
           runtimeState.status = "stopped";
@@ -1314,30 +1512,87 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         }
         return;
       }
+      if (msg.type === "SET_OPTIONS") {
+        runtimeState.autoAttachNewTabs = Boolean(msg.autoAttachNewTabs);
+        if (!runtimeState.autoAttachNewTabs) {
+          newTabCandidates.clear();
+        }
+        await saveState();
+        sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
+        return;
+      }
+      if (msg.type === "ATTACH_CURRENT_TAB") {
+        if (!runtimeState.sessionId || (runtimeState.status !== "active" && runtimeState.status !== "paused")) {
+          throw new Error("진행 중인 캡처 세션이 없습니다.");
+        }
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab || !tab.id) throw new Error("현재 활성 탭을 찾지 못했습니다.");
+        const hadNoTabs = runtimeState.attachedTabIds.length === 0;
+        await attachTab(tab.id, tab.url || "");
+        if (hadNoTabs && runtimeState.status === "paused") {
+          await apiPost(`/api/v1/chrome/sessions/${runtimeState.sessionId}/resume`);
+          runtimeState.status = "active";
+        }
+        runtimeState.lastError = "";
+        await saveState();
+        sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
+        return;
+      }
+      if (msg.type === "SWITCH_TO_CURRENT_TAB") {
+        if (!runtimeState.sessionId || (runtimeState.status !== "active" && runtimeState.status !== "paused")) {
+          throw new Error("진행 중인 캡처 세션이 없습니다.");
+        }
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab || !tab.id) throw new Error("현재 활성 탭을 찾지 못했습니다.");
+        const others = runtimeState.attachedTabIds.filter((tid) => tid !== tab.id);
+        for (const tid of others) {
+          await detachTab(tid);
+        }
+        await attachTab(tab.id, tab.url || "");
+        if (runtimeState.status === "paused") {
+          await apiPost(`/api/v1/chrome/sessions/${runtimeState.sessionId}/resume`);
+          runtimeState.status = "active";
+        }
+        runtimeState.lastError = "";
+        await saveState();
+        sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
+        return;
+      }
+      if (msg.type === "DETACH_CURRENT_TAB") {
+        if (!runtimeState.sessionId || (runtimeState.status !== "active" && runtimeState.status !== "paused")) {
+          throw new Error("진행 중인 캡처 세션이 없습니다.");
+        }
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!tab || !tab.id) throw new Error("현재 활성 탭을 찾지 못했습니다.");
+        await detachTab(tab.id);
+        if (runtimeState.attachedTabIds.length === 0 && runtimeState.status === "active") {
+          await apiPost(`/api/v1/chrome/sessions/${runtimeState.sessionId}/pause`);
+          runtimeState.status = "paused";
+        }
+        await saveState();
+        sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
+        return;
+      }
       if (msg.type === "PAUSE" && runtimeState.sessionId) {
         await apiPost(`/api/v1/chrome/sessions/${runtimeState.sessionId}/pause`);
         runtimeState.status = "paused";
         await saveState();
-        sendResponse({ ok: true, state: runtimeState });
+        sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
         return;
       }
       if (msg.type === "RESUME" && runtimeState.sessionId) {
         await apiPost(`/api/v1/chrome/sessions/${runtimeState.sessionId}/resume`);
         runtimeState.status = "active";
         await saveState();
-        sendResponse({ ok: true, state: runtimeState });
+        sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
         return;
       }
       if (msg.type === "STOP") {
         await stopCaptureSession({
           state: runtimeState,
           clearLocalContext: () => {
-            clearSnapTimers();
-            mainFrameId = null;
-            lastSyncedMetaSig = "";
-            pendingNavVisitKey = "";
-            tracker.entries.clear();
-            wsTracker.connections.clear();
+            newTabCandidates.clear();
+            clearAllTabSessions();
           },
           detachDebugger: (tabId) => chrome.debugger.detach({ tabId }),
           uploadQueue,
@@ -1378,6 +1633,9 @@ if (typeof module !== "undefined" && module.exports) {
     httpOriginOf,
     siteDomain,
     inCaptureScope,
+    addAttachedTabId,
+    removeAttachedTabId,
+    shouldAutoAttachNewTab,
     createUploadQueue,
     stopCaptureSession,
     RequestTracker,
