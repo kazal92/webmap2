@@ -498,12 +498,16 @@ export function filterAuditFindings(findings, opts = {}) {
     category = "all",
     severity = "all",
     triageStatus = "active",
+    targetKind = "all",
+    targetId = "",
     search = "",
     includeVendor = false,
   } = opts;
   const cat = String(category || "all").toLowerCase();
   const sev = String(severity || "all").toLowerCase();
   const tri = String(triageStatus || "active").toLowerCase();
+  const tKind = String(targetKind || "all").toLowerCase();
+  const tId = String(targetId || "").trim();
   const q = String(search || "").trim().toLowerCase();
 
   return (findings || [])
@@ -517,6 +521,8 @@ export function filterAuditFindings(findings, opts = {}) {
       }
       if (cat !== "all" && String(f.category || "").toLowerCase() !== cat) return false;
       if (sev !== "all" && String(f.severity || "").toLowerCase() !== sev) return false;
+      if (tKind !== "all" && String(f.target_kind || "").toLowerCase() !== tKind) return false;
+      if (tId && String(f.target_id || "").trim() !== tId) return false;
       if (q) {
         const hay = `${f.title || ""} ${f.detail || ""} ${f.rule_id || ""} ${f.target_url || ""} ${f.snippet || ""} ${f.masked_value || ""} ${f.triage_note || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -533,6 +539,36 @@ export function filterAuditFindings(findings, opts = {}) {
       if (aConf !== bConf) return aConf - bConf;
       return severityRank(a.severity) - severityRank(b.severity);
     });
+}
+
+export function filterAuditTargets(targets, opts = {}) {
+  const {
+    kind = "all",
+    status = "all",
+    search = "",
+    includeVendor = false,
+  } = opts;
+  const normKind = String(kind || "all").toLowerCase();
+  const normStatus = String(status || "all").toLowerCase();
+  const q = String(search || "").trim().toLowerCase();
+
+  return (targets || []).filter((t) => {
+    if (!t || typeof t !== "object") return false;
+    if (!includeVendor && t.is_vendor) return false;
+    if (normKind !== "all" && String(t.target_kind || "").toLowerCase() !== normKind) {
+      return false;
+    }
+    const fCnt = Number(t.finding_count || 0);
+    const tStatus = t.audit_status || (fCnt > 0 ? "findings" : t.audited_at ? "clean" : "unaudited");
+    if (normStatus !== "all" && tStatus !== normStatus) {
+      return false;
+    }
+    if (q) {
+      const hay = `${t.label || ""} ${t.target_url || ""} ${t.method || ""} ${t.mime_type || ""} ${t.source_kind || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
 }
 
 export function filterGraphByCollapseAndFocus(
@@ -885,7 +921,7 @@ export function buildRecordsSignature(records, analysisSummary = null) {
   const listSig = buildCollectionSignature(
     records,
     (r) =>
-      `${r?.id || ""}:${r?.seq ?? 0}:${r?.status ?? ""}:${r?.analysis_status || ""}:${r?.analysis_progress ?? ""}:${r?.script_location_count ?? 0}`
+      `${r?.id || ""}:${r?.seq ?? 0}:${r?.status ?? ""}:${r?.analysis_status || ""}:${r?.analysis_progress ?? ""}:${r?.script_location_count ?? 0}:${r?.audited_at || ""}`
   );
   if (!analysisSummary) return listSig;
   const s = analysisSummary;
@@ -901,17 +937,20 @@ export function buildWsSignature(connections, frames) {
   return `${connSig}||${frameSig}`;
 }
 
-export function buildAuditSignature(findings, summary) {
+export function buildAuditSignature(findings, summary, coverage = null) {
   const bySev = summary?.by_severity || {};
   const sevPart = ["critical", "high", "medium", "low", "info"]
     .map((k) => `${k}=${Number(bySev[k] || 0)}`)
     .join(",");
+  const covPart = coverage
+    ? `${coverage.total ?? 0}:${coverage.audited ?? 0}:${coverage.with_findings ?? 0}:${coverage.last_audited_at || ""}`
+    : "";
   const listSig = buildCollectionSignature(
     findings,
     (f) =>
       `${f?.id || ""}:${f?.severity || ""}:${f?.category || ""}:${f?.line ?? 0}:${f?.triage_status || "open"}:${f?.triage_note || ""}`
   );
-  return `${Number(summary?.total || 0)}|${sevPart}||${listSig}`;
+  return `${Number(summary?.total || 0)}|${sevPart}|${covPart}||${listSig}`;
 }
 
 export function buildPagesSignature(pages) {
@@ -1379,6 +1418,22 @@ function analysisSortRank(rec) {
   return { rank: 0, tie: 0 };
 }
 
+function recordAuditScore(rec, auditMap) {
+  const ids = Array.isArray(rec?._dupIds) && rec._dupIds.length > 0 ? rec._dupIds : rec?.id ? [rec.id] : [];
+  let maxCnt = 0;
+  let bestSevWeight = 0;
+  for (const rid of ids) {
+    const info = auditMap?.get(rid);
+    if (!info || !info.count) continue;
+    maxCnt = Math.max(maxCnt, Number(info.count || 0));
+    bestSevWeight = Math.max(bestSevWeight, 5 - severityRank(info.maxSeverity));
+  }
+  if (maxCnt > 0) {
+    return 2000 + maxCnt * 10 + bestSevWeight;
+  }
+  return rec?.audited_at ? 1 : 0;
+}
+
 function isJsAssetRecord(rec) {
   const sk = String(rec?.script_source_kind || "").toLowerCase();
   if (sk === "js") return true;
@@ -1399,6 +1454,7 @@ export function filterCaptureRecords(records, opts = {}) {
     sortKey = "seq",
     order = "desc",
     collapseDuplicateAssets = false,
+    auditMap = null,
   } = opts;
   const normType = String(type || "all").toLowerCase();
   const q = String(search || "").trim().toLowerCase();
@@ -1504,6 +1560,8 @@ export function filterCaptureRecords(records, opts = {}) {
       const ar = analysisSortRank(a);
       const br = analysisSortRank(b);
       cmp = ar.rank - br.rank || ar.tie - br.tie;
+    } else if (sortKey === "audit") {
+      cmp = recordAuditScore(a, auditMap) - recordAuditScore(b, auditMap);
     } else if (sortKey === "duration") {
       cmp = Number(a?.duration_ms ?? -1) - Number(b?.duration_ms ?? -1);
     } else if (sortKey === "time") {
@@ -1541,6 +1599,7 @@ export function buildCaptureTree(records) {
         analysis_elapsed_sec: rec?.analysis_elapsed_sec ?? null,
         analysis_limited: Boolean(rec?.analysis_limited),
         analysis_error: rec?.analysis_error || "",
+        audited_at: rec?.audited_at || "",
         script_location_count: Number(rec?.script_location_count || 0),
       };
       groups.set(key, g);
@@ -1548,6 +1607,9 @@ export function buildCaptureTree(records) {
     g.count += 1;
     if (rec?.id && !g.recordIds.includes(rec.id)) {
       g.recordIds.push(rec.id);
+    }
+    if (rec?.audited_at && (!g.audited_at || String(rec.audited_at) > String(g.audited_at))) {
+      g.audited_at = rec.audited_at;
     }
     if (rec?.status != null && !g.statuses.includes(rec.status)) {
       g.statuses.push(rec.status);

@@ -12,11 +12,21 @@ from ..services.reanalyze import (
     get_script_progress,
     reanalyze_project_or_site_sync,
 )
-from ..store.page_store import list_pages_with_routes, update_page_menu_name
+from ..store.page_store import (
+    clear_site_pages,
+    delete_page_route_link,
+    delete_pages,
+    list_pages_with_routes,
+    update_page_menu_name,
+    update_page_route_trigger,
+)
 from ..store.route_store import (
     build_attack_surface_graph,
+    clear_site_captures,
     compare_site_sessions,
     count_hidden_sites,
+    delete_records,
+    delete_routes,
     delete_site,
     get_route_detail,
     get_site,
@@ -60,6 +70,22 @@ class ManualTagsBody(BaseModel):
 
 class UpdatePageMenuBody(BaseModel):
     custom_menu_name: str = ""
+
+
+class DeleteRecordsBody(BaseModel):
+    record_ids: list[str] = []
+
+
+class DeleteRoutesBody(BaseModel):
+    route_ids: list[str] = []
+
+
+class DeletePagesBody(BaseModel):
+    page_ids: list[str] = []
+
+
+class UpdatePageRouteTriggerBody(BaseModel):
+    trigger_label: str = ""
 
 
 def _resolve_db_path(request: Request, project_id: str):
@@ -174,6 +200,36 @@ def patch_route_hidden(
     if not ok:
         raise HTTPException(status_code=404, detail="Route not found")
     return {"route_id": route_id, "hidden": body.hidden}
+
+
+@router.delete("/sites/{site_id}/routes/{route_id}")
+def delete_single_site_route(
+    request: Request,
+    site_id: str,
+    route_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        res = delete_routes(conn, site_id, [route_id])
+    if res["deleted_routes"] == 0:
+        raise HTTPException(status_code=404, detail="Route not found")
+    return {"deleted": route_id, **res}
+
+
+@router.post("/sites/{site_id}/routes/delete")
+def delete_site_routes_batch(
+    request: Request,
+    site_id: str,
+    body: DeleteRoutesBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        if not get_site(conn, site_id):
+            raise HTTPException(status_code=404, detail="Site not found")
+        res = delete_routes(conn, site_id, body.route_ids)
+    return {"site_id": site_id, **res}
 
 
 @router.put("/sites/{site_id}/routes/{route_id}/review")
@@ -607,6 +663,35 @@ def get_site_pages(
     return {"site_id": site_id, "pages": pages}
 
 
+@router.post("/sites/{site_id}/records/delete")
+def delete_site_records_batch(
+    request: Request,
+    site_id: str,
+    body: DeleteRecordsBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        if not get_site(conn, site_id):
+            raise HTTPException(status_code=404, detail="Site not found")
+        counts = delete_records(conn, site_id, body.record_ids)
+    return {"site_id": site_id, **counts}
+
+
+@router.delete("/sites/{site_id}/records")
+def delete_all_site_records(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        if not get_site(conn, site_id):
+            raise HTTPException(status_code=404, detail="Site not found")
+        counts = clear_site_captures(conn, site_id)
+    return {"site_id": site_id, **counts}
+
+
 @router.patch("/pages/{page_id}")
 def patch_page_menu_name(
     request: Request,
@@ -620,3 +705,75 @@ def patch_page_menu_name(
     if not updated:
         raise HTTPException(status_code=404, detail="Page not found")
     return {"page": updated}
+
+
+@router.delete("/pages/{page_id}")
+def delete_single_page(
+    request: Request,
+    page_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        res = delete_pages(conn, [page_id])
+    if res["deleted_pages"] == 0:
+        raise HTTPException(status_code=404, detail="Page not found")
+    return {"deleted": page_id, **res}
+
+
+@router.post("/sites/{site_id}/pages/delete")
+def delete_site_pages_batch(
+    request: Request,
+    site_id: str,
+    body: DeletePagesBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        if not get_site(conn, site_id):
+            raise HTTPException(status_code=404, detail="Site not found")
+        res = delete_pages(conn, body.page_ids)
+    return {"site_id": site_id, **res}
+
+
+@router.delete("/sites/{site_id}/pages")
+def delete_all_site_pages(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        if not get_site(conn, site_id):
+            raise HTTPException(status_code=404, detail="Site not found")
+        res = clear_site_pages(conn, site_id)
+    return {"site_id": site_id, **res}
+
+
+@router.patch("/page-routes/{link_id}")
+def patch_page_route_trigger_label(
+    request: Request,
+    link_id: str,
+    body: UpdatePageRouteTriggerBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        updated = update_page_route_trigger(conn, link_id, body.trigger_label)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Page route link not found")
+    return {"link": updated}
+
+
+@router.delete("/page-routes/{link_id}")
+def delete_single_page_route_link(
+    request: Request,
+    link_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        deleted = delete_page_route_link(conn, link_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Page route link not found")
+    return {"deleted": link_id}

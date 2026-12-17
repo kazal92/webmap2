@@ -11,6 +11,7 @@ import sqlite3
 import uuid
 from typing import Any
 
+from ..analyzers.resources import is_pure_static_js_route
 from ..analyzers.triage import AUTO_TRIAGE_TAG_CODES, compute_route_triage, sanitize_manual_tags
 from ..settings import origin_of, site_domain
 from .page_store import find_related_routes_by_params, get_page_with_routes_by_path, list_pages_for_route
@@ -389,6 +390,252 @@ def set_site_hidden(conn: sqlite3.Connection, site_id: str, hidden: bool) -> boo
 def delete_site(conn: sqlite3.Connection, site_id: str) -> bool:
     cur = conn.execute("DELETE FROM chrome_sites WHERE id = ?", (site_id,))
     return cur.rowcount > 0
+
+
+def delete_records(
+    conn: sqlite3.Connection,
+    site_id: str,
+    record_ids: list[str],
+) -> dict[str, int]:
+    """Delete selected capture records and cascade cleanup to scripts, locations, audits, routes, and pages."""
+    from .page_store import normalize_page_path
+    from .script_store import recompute_site_route_flags
+
+    clean_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw_id in record_ids or []:
+        rid = str(raw_id or "").strip()
+        if rid and rid not in seen_ids:
+            seen_ids.add(rid)
+            clean_ids.append(rid)
+
+    if not clean_ids:
+        return {"deleted_records": 0, "deleted_scripts": 0, "deleted_routes": 0, "deleted_pages": 0}
+
+    matched_rows: list[sqlite3.Row] = []
+    for start in range(0, len(clean_ids), 200):
+        batch = clean_ids[start : start + 200]
+        ph = ",".join("?" for _ in batch)
+        matched_rows.extend(
+            conn.execute(
+                f"""
+                SELECT id, method, path_template, url, resource_type, mime_type
+                FROM chrome_records
+                WHERE site_id = ? AND id IN ({ph})
+                """,
+                (site_id, *batch),
+            ).fetchall()
+        )
+
+    if not matched_rows:
+        return {"deleted_records": 0, "deleted_scripts": 0, "deleted_routes": 0, "deleted_pages": 0}
+
+    deleted_ids = [str(r["id"]) for r in matched_rows]
+    affected_sites: set[str] = {site_id}
+    deleted_urls = {str(r["url"] or "") for r in matched_rows if str(r["url"] or "")}
+    route_keys = {
+        (str(r["method"] or "GET").upper(), str(r["path_template"] or "/"))
+        for r in matched_rows
+    }
+    doc_page_paths = {
+        normalize_page_path(str(r["url"] or ""))
+        for r in matched_rows
+        if str(r["resource_type"] or "") == "Document"
+        or "html" in str(r["mime_type"] or "").lower()
+    }
+
+    for start in range(0, len(deleted_ids), 200):
+        batch = deleted_ids[start : start + 200]
+        ph = ",".join("?" for _ in batch)
+        conn.execute(f"DELETE FROM chrome_records WHERE site_id = ? AND id IN ({ph})", (site_id, *batch))
+        conn.execute(
+            f"DELETE FROM chrome_audit_findings WHERE site_id = ? AND target_kind = 'record' AND target_id IN ({ph})",
+            (site_id, *batch),
+        )
+        sse_ids = [f"sse-{rid[:12]}" for rid in batch]
+        conn.execute(
+            f"DELETE FROM chrome_ws_frames WHERE site_id = ? AND protocol = 'sse' AND connection_id IN ({ph})",
+            (site_id, *sse_ids),
+        )
+
+    orphan_script_ids: list[str] = []
+    for rec_url in deleted_urls:
+        still_exists = conn.execute(
+            "SELECT 1 FROM chrome_records WHERE site_id = ? AND url = ? LIMIT 1",
+            (site_id, rec_url),
+        ).fetchone()
+        if still_exists:
+            continue
+        sc_rows = conn.execute(
+            "SELECT id FROM chrome_scripts WHERE site_id = ? AND url = ?",
+            (site_id, rec_url),
+        ).fetchall()
+        for sr in sc_rows:
+            orphan_script_ids.append(str(sr["id"]))
+
+    if orphan_script_ids:
+        for start in range(0, len(orphan_script_ids), 200):
+            batch = orphan_script_ids[start : start + 200]
+            ph = ",".join("?" for _ in batch)
+            loc_sites = conn.execute(
+                f"SELECT DISTINCT site_id FROM chrome_locations WHERE script_id IN ({ph})",
+                batch,
+            ).fetchall()
+            for ls in loc_sites:
+                affected_sites.add(str(ls["site_id"]))
+            conn.execute(
+                f"DELETE FROM chrome_audit_findings WHERE site_id = ? AND target_kind = 'script' AND target_id IN ({ph})",
+                (site_id, *batch),
+            )
+            conn.execute(
+                f"DELETE FROM chrome_sourcemaps WHERE site_id = ? AND script_id IN ({ph})",
+                (site_id, *batch),
+            )
+            conn.execute(f"DELETE FROM chrome_scripts WHERE id IN ({ph})", batch)
+
+    site_ph = ",".join("?" for _ in affected_sites)
+    routes_before = int(
+        conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM chrome_routes WHERE site_id IN ({site_ph})",
+            tuple(affected_sites),
+        ).fetchone()["cnt"]
+        or 0
+    )
+
+    for method, ptpl in route_keys:
+        agg = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt,
+                   (SELECT status FROM chrome_records
+                    WHERE site_id = ? AND method = ? AND path_template = ?
+                    ORDER BY created_at DESC, seq DESC LIMIT 1) AS latest_status
+            FROM chrome_records
+            WHERE site_id = ? AND method = ? AND path_template = ?
+            """,
+            (site_id, method, ptpl, site_id, method, ptpl),
+        ).fetchone()
+        cnt = int(agg["cnt"] or 0) if agg else 0
+        if cnt > 0:
+            conn.execute(
+                """
+                UPDATE chrome_routes
+                SET has_http = 1, hit_count = ?, last_status = ?
+                WHERE site_id = ? AND method = ? AND path_template = ?
+                """,
+                (cnt, agg["latest_status"], site_id, method, ptpl),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE chrome_routes
+                SET has_http = 0, hit_count = 0, last_status = NULL
+                WHERE site_id = ? AND method = ? AND path_template = ?
+                """,
+                (site_id, method, ptpl),
+            )
+
+    deleted_pages = 0
+    if doc_page_paths:
+        html_scripts = conn.execute(
+            "SELECT url FROM chrome_scripts WHERE site_id = ? AND source_kind = 'html'",
+            (site_id,),
+        ).fetchall()
+        remaining_html_paths = {normalize_page_path(str(r["url"] or "")) for r in html_scripts}
+        for p_path in doc_page_paths:
+            rec_left = conn.execute(
+                "SELECT 1 FROM chrome_records WHERE site_id = ? AND path_template = ? LIMIT 1",
+                (site_id, p_path),
+            ).fetchone()
+            if not rec_left and p_path not in remaining_html_paths:
+                cur_pg = conn.execute(
+                    "DELETE FROM chrome_pages WHERE site_id = ? AND page_path = ?",
+                    (site_id, p_path),
+                )
+                deleted_pages += cur_pg.rowcount
+                conn.execute(
+                    "UPDATE chrome_routes SET has_page = 0 WHERE site_id = ? AND path_template = ? AND method = 'GET'",
+                    (site_id, p_path),
+                )
+
+    for sid in affected_sites:
+        recompute_site_route_flags(conn, sid)
+
+    routes_after = int(
+        conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM chrome_routes WHERE site_id IN ({site_ph})",
+            tuple(affected_sites),
+        ).fetchone()["cnt"]
+        or 0
+    )
+
+    return {
+        "deleted_records": len(deleted_ids),
+        "deleted_scripts": len(orphan_script_ids),
+        "deleted_routes": max(0, routes_before - routes_after),
+        "deleted_pages": deleted_pages,
+    }
+
+
+def clear_site_captures(conn: sqlite3.Connection, site_id: str) -> dict[str, int]:
+    """Delete all capture records, scripts, locations, audits, and derived routes/pages for `site_id`."""
+    from .script_store import recompute_site_route_flags
+
+    affected_sites = {
+        str(r["site_id"])
+        for r in conn.execute(
+            "SELECT DISTINCT site_id FROM chrome_locations WHERE source_site_id = ?",
+            (site_id,),
+        ).fetchall()
+    }
+    affected_sites.add(site_id)
+
+    deleted_records = int(
+        conn.execute("SELECT COUNT(*) FROM chrome_records WHERE site_id = ?", (site_id,)).fetchone()[0] or 0
+    )
+    deleted_scripts = int(
+        conn.execute("SELECT COUNT(*) FROM chrome_scripts WHERE site_id = ?", (site_id,)).fetchone()[0] or 0
+    )
+    deleted_pages = int(
+        conn.execute("SELECT COUNT(*) FROM chrome_pages WHERE site_id = ?", (site_id,)).fetchone()[0] or 0
+    )
+    site_ph = ",".join("?" for _ in affected_sites)
+    routes_before = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM chrome_routes WHERE site_id IN ({site_ph})",
+            tuple(affected_sites),
+        ).fetchone()[0]
+        or 0
+    )
+
+    conn.execute("DELETE FROM chrome_records WHERE site_id = ?", (site_id,))
+    conn.execute("DELETE FROM chrome_scripts WHERE site_id = ?", (site_id,))
+    conn.execute("DELETE FROM chrome_sourcemaps WHERE site_id = ?", (site_id,))
+    conn.execute("DELETE FROM chrome_ws_frames WHERE site_id = ?", (site_id,))
+    conn.execute("DELETE FROM chrome_audit_findings WHERE site_id = ?", (site_id,))
+    conn.execute("DELETE FROM chrome_audit_triage WHERE site_id = ?", (site_id,))
+    conn.execute("DELETE FROM chrome_pages WHERE site_id = ?", (site_id,))
+    conn.execute(
+        "UPDATE chrome_routes SET has_http = 0, has_page = 0, hit_count = 0, last_status = NULL WHERE site_id = ?",
+        (site_id,),
+    )
+
+    for sid in affected_sites:
+        recompute_site_route_flags(conn, sid)
+
+    routes_after = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM chrome_routes WHERE site_id IN ({site_ph})",
+            tuple(affected_sites),
+        ).fetchone()[0]
+        or 0
+    )
+
+    return {
+        "deleted_records": deleted_records,
+        "deleted_scripts": deleted_scripts,
+        "deleted_routes": max(0, routes_before - routes_after),
+        "deleted_pages": deleted_pages,
+    }
 
 
 def get_site(conn: sqlite3.Connection, site_id: str) -> dict[str, Any] | None:
@@ -832,7 +1079,17 @@ def list_routes(
         """,
         args,
     ).fetchall()
-    formatted = [_format_route_row(r) for r in rows]
+    formatted = [
+        item
+        for item in (_format_route_row(r) for r in rows)
+        if not (
+            is_pure_static_js_route(item["method"], item["path_template"], item["params"])
+            and not item["has_call"]
+            and not item["has_template"]
+            and not item["has_form"]
+            and not item["has_page"]
+        )
+    ]
 
     if formatted:
         menu_rows = conn.execute(
@@ -1176,6 +1433,92 @@ def set_route_hidden(conn: sqlite3.Connection, site_id: str, route_id: str, hidd
     return cur.rowcount > 0
 
 
+def delete_routes(
+    conn: sqlite3.Connection,
+    site_id: str,
+    route_ids: list[str],
+) -> dict[str, int]:
+    """Delete routes (including matched concrete siblings for template routes) while preserving records and scripts."""
+    clean_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw_id in route_ids or []:
+        rid = str(raw_id or "").strip()
+        if rid and rid not in seen_ids:
+            seen_ids.add(rid)
+            clean_ids.append(rid)
+
+    if not clean_ids:
+        return {"deleted_routes": 0, "deleted_locations": 0, "deleted_page_links": 0}
+
+    matched_rows: list[sqlite3.Row] = []
+    for start in range(0, len(clean_ids), 200):
+        batch = clean_ids[start : start + 200]
+        ph = ",".join("?" for _ in batch)
+        matched_rows.extend(
+            conn.execute(
+                f"SELECT id, path_template, method FROM chrome_routes WHERE site_id = ? AND id IN ({ph})",
+                (site_id, *batch),
+            ).fetchall()
+        )
+
+    if not matched_rows:
+        return {"deleted_routes": 0, "deleted_locations": 0, "deleted_page_links": 0}
+
+    target_ids: list[str] = []
+    target_set: set[str] = set()
+    for row in matched_rows:
+        rid = str(row["id"])
+        if rid not in target_set:
+            target_set.add(rid)
+            target_ids.append(rid)
+        tpl_path = str(row["path_template"] or "")
+        if any(_PLACEHOLDER_SEG_RE.match(seg) for seg in tpl_path.split("/") if seg):
+            sib_rows = conn.execute(
+                "SELECT id, path_template FROM chrome_routes WHERE site_id = ? AND method = ? AND id != ?",
+                (site_id, row["method"], rid),
+            ).fetchall()
+            for sib in sib_rows:
+                sib_id = str(sib["id"])
+                if sib_id in target_set:
+                    continue
+                ok, _ = match_concrete_path_to_template(str(sib["path_template"] or ""), tpl_path)
+                if ok:
+                    target_set.add(sib_id)
+                    target_ids.append(sib_id)
+
+    deleted_locations = 0
+    deleted_page_links = 0
+    deleted_routes = 0
+    for start in range(0, len(target_ids), 200):
+        batch = target_ids[start : start + 200]
+        ph = ",".join("?" for _ in batch)
+        deleted_locations += int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM chrome_locations WHERE route_id IN ({ph})",
+                batch,
+            ).fetchone()[0]
+            or 0
+        )
+        deleted_page_links += int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM chrome_page_routes WHERE route_id IN ({ph})",
+                batch,
+            ).fetchone()[0]
+            or 0
+        )
+        cur = conn.execute(
+            f"DELETE FROM chrome_routes WHERE site_id = ? AND id IN ({ph})",
+            (site_id, *batch),
+        )
+        deleted_routes += cur.rowcount
+
+    return {
+        "deleted_routes": deleted_routes,
+        "deleted_locations": deleted_locations,
+        "deleted_page_links": deleted_page_links,
+    }
+
+
 def upsert_review(
     conn: sqlite3.Connection,
     site_id: str,
@@ -1269,7 +1612,8 @@ def list_records(
         SELECT
             rec.id, rec.site_id, rec.session_id, rec.seq, rec.method, rec.url,
             rec.path, rec.path_template, rec.query_string, rec.status, rec.mime_type,
-            rec.resource_type, rec.started_at, rec.duration_ms, rec.created_at,
+            rec.resource_type, rec.started_at, rec.duration_ms, rec.audited_at AS record_audited_at,
+            rec.created_at,
             r.id AS route_id
         FROM chrome_records rec
         LEFT JOIN chrome_routes r
@@ -1286,7 +1630,7 @@ def list_records(
         """
         SELECT
             sc.id, sc.url, sc.source_kind, sc.size_bytes, sc.analysis_status,
-            sc.analysis_limited, sc.error_text,
+            sc.analysis_limited, sc.error_text, sc.audited_at AS script_audited_at,
             (SELECT COUNT(*) FROM chrome_locations loc WHERE loc.script_id = sc.id) AS location_count
         FROM chrome_scripts sc
         WHERE sc.site_id = ?
@@ -1305,12 +1649,14 @@ def list_records(
                 "analysis_status": str(sr["analysis_status"] or "pending"),
                 "analysis_limited": bool(sr["analysis_limited"]),
                 "error_text": str(sr["error_text"] or ""),
+                "audited_at": str(sr["script_audited_at"] or ""),
                 "location_count": int(sr["location_count"] or 0),
             }
 
     out: list[dict[str, Any]] = []
     for r in rows:
         item = dict(r)
+        rec_audited = str(item.get("record_audited_at") or "")
         sc = script_by_url.get(str(item.get("url") or ""))
         if sc:
             item["script_id"] = sc["id"]
@@ -1319,6 +1665,8 @@ def list_records(
             item["analysis_status"] = sc["analysis_status"]
             item["analysis_limited"] = sc["analysis_limited"]
             item["analysis_error"] = sc["error_text"]
+            item["script_audited_at"] = sc["audited_at"]
+            item["audited_at"] = sc["audited_at"] or rec_audited
             item["script_location_count"] = sc["location_count"]
         else:
             item["script_id"] = ""
@@ -1327,6 +1675,8 @@ def list_records(
             item["analysis_status"] = ""
             item["analysis_limited"] = False
             item["analysis_error"] = ""
+            item["script_audited_at"] = ""
+            item["audited_at"] = rec_audited
             item["script_location_count"] = 0
         out.append(item)
     return out

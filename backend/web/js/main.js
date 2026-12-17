@@ -225,6 +225,48 @@ function switchTab(tabName, { historyMode = "push" } = {}) {
   syncBrowserHistory(safeTab, { mode: historyMode });
 }
 
+async function toggleRouteHiddenFlow(route) {
+  if (!state.siteId || !route || !route.id) return;
+  const nextHidden = !Boolean(route.hidden);
+  try {
+    await apiJson(
+      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/routes/${encodeURIComponent(route.id)}/hidden?project_id=${encodeURIComponent(state.projectId)}`,
+      {
+        method: "PATCH",
+        action: "review",
+        body: JSON.stringify({ hidden: nextHidden }),
+      }
+    );
+    await refreshAfterMutation();
+    showToast(nextHidden ? "경로를 숨겼습니다." : "경로를 복원했습니다.");
+  } catch (err) {
+    showToast(`숨김 상태 저장 실패: ${err.message}`, true);
+  }
+}
+
+async function deleteRoutesFlow(routeIds, label = "") {
+  if (!state.siteId || !Array.isArray(routeIds) || routeIds.length === 0) return;
+  const msg =
+    routeIds.length === 1
+      ? `경로 '${label || routeIds[0]}' 및 연결된 JS 참조 · 메모 · 화면맵 연결을 삭제할까요?\n(원본 캡처·JS는 유지되며, JS 추출 경로는 재분석 시 다시 생길 수 있습니다. 계속 숨기려면 '숨김'을 사용하세요.)`
+      : `선택한 ${routeIds.length}개 경로 및 연결된 JS 참조 · 메모 · 화면맵 연결을 삭제할까요?\n(원본 캡처·JS는 유지되며, JS 추출 경로는 재분석 시 다시 생길 수 있습니다.)`;
+  if (!window.confirm(msg)) return;
+  try {
+    const res = await apiJson(
+      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/routes/delete?project_id=${encodeURIComponent(state.projectId)}`,
+      {
+        method: "POST",
+        action: "review",
+        body: JSON.stringify({ route_ids: routeIds }),
+      }
+    );
+    await refreshAfterMutation();
+    showToast(`경로 ${res.deleted_routes ?? routeIds.length}건 삭제 완료`);
+  } catch (err) {
+    showToast(`경로 삭제 실패: ${err.message}`, true);
+  }
+}
+
 const tree = initTree({
   onSelectRoute: async (routeId) => {
     state.selectedRouteId = routeId;
@@ -232,6 +274,7 @@ const tree = initTree({
     await loadRouteDetail(routeId);
     switchTab("inspector");
   },
+  onDeleteRoutes: deleteRoutesFlow,
   onToast: showToast,
 });
 
@@ -287,6 +330,11 @@ const inspector = initInspector({
     switchTab("pages");
     pagesView.render();
   },
+  onToggleHidden: toggleRouteHiddenFlow,
+  onDeleteRoute: (route) => {
+    if (!route || !route.id) return;
+    deleteRoutesFlow([route.id], `${route.method} ${route.path_template}`);
+  },
   onToast: showToast,
   onReviewSaved: async () => {
     await Promise.all([loadRoutes(), loadPages()]);
@@ -313,6 +361,75 @@ const pagesView = initPages({
       showToast("메뉴 이름을 저장했습니다.");
     } catch (err) {
       showToast(`메뉴명 저장 실패: ${err.message}`, true);
+    }
+  },
+  onDeletePages: async (pageIds, label = "") => {
+    if (!state.siteId || !Array.isArray(pageIds) || pageIds.length === 0) return;
+    const msg =
+      pageIds.length === 1
+        ? `화면 '${label || pageIds[0]}' 및 연결된 API 매핑을 삭제할까요?`
+        : `선택한 ${pageIds.length}개 화면 및 연결된 API 매핑을 삭제할까요?`;
+    if (!window.confirm(msg)) return;
+    try {
+      const res = await apiJson(
+        `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/pages/delete?project_id=${encodeURIComponent(state.projectId)}`,
+        {
+          method: "POST",
+          action: "review",
+          body: JSON.stringify({ page_ids: pageIds }),
+        }
+      );
+      await refreshAfterMutation();
+      showToast(`화면 ${res.deleted_pages ?? pageIds.length}개를 삭제했습니다.`);
+    } catch (err) {
+      showToast(`화면 삭제 실패: ${err.message}`, true);
+    }
+  },
+  onClearSitePages: async () => {
+    if (!state.siteId) return;
+    const curSite = (state.sites || []).find((s) => s.id === state.siteId);
+    const originLabel = curSite ? curSite.origin : state.siteId;
+    if (!window.confirm(`${originLabel} 의 모든 화면 · 메뉴 매핑을 삭제할까요? (캡처·API 기록은 유지됩니다)`)) return;
+    try {
+      const res = await apiJson(
+        `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/pages?project_id=${encodeURIComponent(state.projectId)}`,
+        { method: "DELETE", action: "review" }
+      );
+      await refreshAfterMutation();
+      showToast(`화면맵 ${res.deleted_pages ?? 0}개를 비웠습니다.`);
+    } catch (err) {
+      showToast(`화면맵 비우기 실패: ${err.message}`, true);
+    }
+  },
+  onUpdatePageRouteTrigger: async (linkId, triggerLabel) => {
+    try {
+      await apiJson(
+        `/api/v1/chrome/page-routes/${encodeURIComponent(linkId)}?project_id=${encodeURIComponent(state.projectId)}`,
+        {
+          method: "PATCH",
+          action: "review",
+          body: JSON.stringify({ trigger_label: triggerLabel }),
+        }
+      );
+      await loadPages();
+      if (state.selectedRouteId) await loadRouteDetail(state.selectedRouteId);
+      showToast("액션 라벨을 수정했습니다.");
+    } catch (err) {
+      showToast(`액션 라벨 수정 실패: ${err.message}`, true);
+    }
+  },
+  onDeletePageRoute: async (linkId, routePath = "") => {
+    if (!window.confirm(`이 화면에서 '${routePath || linkId}' 연결을 제거할까요?`)) return;
+    try {
+      await apiJson(
+        `/api/v1/chrome/page-routes/${encodeURIComponent(linkId)}?project_id=${encodeURIComponent(state.projectId)}`,
+        { method: "DELETE", action: "review" }
+      );
+      await loadPages();
+      if (state.selectedRouteId) await loadRouteDetail(state.selectedRouteId);
+      showToast("화면-API 연결을 제거했습니다.");
+    } catch (err) {
+      showToast(`연결 제거 실패: ${err.message}`, true);
     }
   },
   onToggleAllSites: async (checked) => {
@@ -375,12 +492,47 @@ async function runSiteAuditFlow() {
       `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/audit/run?project_id=${encodeURIComponent(state.projectId)}`,
       { method: "POST", action: "sync" }
     );
-    await loadAuditFindings();
+    lastSignatures.audit = null;
+    lastSignatures.records = null;
+    await Promise.all([loadAuditFindings(), loadRecords()]);
     showToast(`패시브 감사 완료: 총 ${res.summary.total}건 탐지`);
   } catch (err) {
     showToast(`감사 실패: ${err.message}`, true);
   } finally {
     state.auditRunning = false;
+    auditView.render();
+    captureList.render();
+  }
+}
+
+async function runTargetAuditFlow({ targetKind, targetId, linkedScriptId = "", label = "" } = {}) {
+  if (!state.siteId || !targetKind || !targetId || state.auditRunning || state.auditTargetRunningKey) {
+    return;
+  }
+  state.auditTargetRunningKey = `${targetKind}:${targetId}`;
+  auditView.render();
+  captureList.render();
+  try {
+    await apiJson(
+      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/audit/target?project_id=${encodeURIComponent(state.projectId)}`,
+      {
+        method: "POST",
+        action: "sync",
+        body: JSON.stringify({
+          target_kind: targetKind,
+          target_id: targetId,
+          linked_script_id: linkedScriptId || "",
+        }),
+      }
+    );
+    lastSignatures.audit = null;
+    lastSignatures.records = null;
+    await Promise.all([loadAuditFindings(), loadRecords()]);
+    showToast(`단건 패시브 감사 완료${label ? `: ${label}` : ""}`);
+  } catch (err) {
+    showToast(`단건 감사 실패: ${err.message}`, true);
+  } finally {
+    state.auditTargetRunningKey = "";
     auditView.render();
     captureList.render();
   }
@@ -403,9 +555,29 @@ const captureList = initCaptureList({
     await loadScriptDetail(scriptId);
   },
   onRunAudit: runSiteAuditFlow,
-  onOpenAudit: ({ findingId = "", severity = "" } = {}) => {
+  onRunTargetAudit: runTargetAuditFlow,
+  onOpenAudit: ({
+    findingId = "",
+    severity = "",
+    targetKind = "",
+    targetId = "",
+    targetLabel = "",
+    viewMode = "",
+    targetStatus = "",
+  } = {}) => {
+    if (viewMode === "targets") {
+      state.auditViewMode = "targets";
+      if (targetStatus) state.auditTargetFilters.status = targetStatus;
+    } else {
+      state.auditViewMode = "findings";
+    }
     if (findingId) state.selectedAuditId = findingId;
     if (severity) state.auditFilters.severity = severity;
+    if (targetId) {
+      state.auditFilters.targetKind = targetKind || "all";
+      state.auditFilters.targetId = targetId;
+      state.auditFilters.targetLabel = targetLabel || targetId;
+    }
     switchTab("audit");
     auditView.render();
   },
@@ -414,6 +586,54 @@ const captureList = initCaptureList({
   },
   onRunSessionDiff: async (sessionA, sessionB) => {
     await runCaptureSessionDiff(sessionA, sessionB);
+  },
+  onDeleteRecords: async (recordIds, label = "") => {
+    if (!state.siteId || !Array.isArray(recordIds) || recordIds.length === 0) return;
+    const msg =
+      recordIds.length === 1
+        ? `'${label || recordIds[0]}' 캡처 및 연결된 스크립트 · 추출 경로 · 감사 기록을 삭제할까요?`
+        : `선택한 ${recordIds.length}건의 캡처 및 연결된 스크립트 · 추출 경로 · 감사 기록을 삭제할까요?`;
+    if (!window.confirm(msg)) return;
+    try {
+      const res = await apiJson(
+        `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/records/delete?project_id=${encodeURIComponent(state.projectId)}`,
+        {
+          method: "POST",
+          action: "review",
+          body: JSON.stringify({ record_ids: recordIds }),
+        }
+      );
+      await refreshAfterMutation();
+      showToast(
+        `캡처 ${res.deleted_records ?? 0}건 삭제 (스크립트 ${res.deleted_scripts ?? 0} · 경로 ${res.deleted_routes ?? 0} 정리)`
+      );
+    } catch (err) {
+      showToast(`캡처 삭제 실패: ${err.message}`, true);
+    }
+  },
+  onClearSiteCaptures: async () => {
+    if (!state.siteId) return;
+    const curSite = (state.sites || []).find((s) => s.id === state.siteId);
+    const originLabel = curSite ? curSite.origin : state.siteId;
+    if (
+      !window.confirm(
+        `${originLabel} 의 모든 캡처 기록 · JS 원문 · 추출 경로 · 화면맵 · 감사 결과를 삭제할까요? (되돌릴 수 없습니다)`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await apiJson(
+        `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/records?project_id=${encodeURIComponent(state.projectId)}`,
+        { method: "DELETE", action: "review" }
+      );
+      await refreshAfterMutation();
+      showToast(
+        `전체 초기화 완료: 캡처 ${res.deleted_records ?? 0}건 · 스크립트 ${res.deleted_scripts ?? 0}건 삭제`
+      );
+    } catch (err) {
+      showToast(`전체 삭제 실패: ${err.message}`, true);
+    }
   },
 });
 
@@ -426,6 +646,7 @@ const wsView = initWsFrames({
 
 const auditView = initAudit({
   onRunAudit: runSiteAuditFlow,
+  onRunTargetAudit: runTargetAuditFlow,
   onReloadAudit: async () => {
     await loadAuditFindings();
   },
@@ -632,7 +853,12 @@ function resetProjectDependentState() {
   state.wsConnections = [];
   state.wsFrames = [];
   state.auditFindings = [];
+  state.auditTargets = [];
+  state.auditCoverage = null;
   state.auditSummary = { total: 0, by_severity: {}, by_category: {} };
+  state.auditFilters.targetKind = "all";
+  state.auditFilters.targetId = "";
+  state.auditFilters.targetLabel = "";
   state.graphData = null;
   state.graphSelectedNode = null;
   state.reportPreview = null;
@@ -737,7 +963,12 @@ async function loadSites({ fromPolling = false } = {}) {
     state.wsConnections = [];
     state.wsFrames = [];
     state.auditFindings = [];
+    state.auditTargets = [];
+    state.auditCoverage = null;
     state.auditSummary = { total: 0, by_severity: {}, by_category: {} };
+    state.auditFilters.targetKind = "all";
+    state.auditFilters.targetId = "";
+    state.auditFilters.targetLabel = "";
     const shouldRender = !fromPolling || lastSignatures.sites !== nextSitesSig;
     siteSelect.textContent = "";
     resetViewSignatures();
@@ -1056,9 +1287,11 @@ async function loadAuditFindings({ fromPolling = false } = {}) {
     `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/audit?${qs.toString()}`
   );
   state.auditFindings = data.findings || [];
+  state.auditTargets = data.targets || [];
+  state.auditCoverage = data.coverage || null;
   state.auditSummary = data.summary || { total: 0, by_severity: {}, by_category: {} };
   if (data.engines) state.auditEngines = data.engines;
-  const sig = `${state.siteId}|${state.auditFilters.includeVendor}|${buildAuditSignature(state.auditFindings, state.auditSummary)}`;
+  const sig = `${state.siteId}|${state.auditFilters.includeVendor}|${buildAuditSignature(state.auditFindings, state.auditSummary, state.auditCoverage)}`;
   if (fromPolling && sig === lastSignatures.audit) return;
   const activeEl = document.activeElement;
   if (fromPolling && activeEl && activeEl.closest("#tabAudit") && activeEl.matches("input, select, textarea")) {
@@ -1198,6 +1431,9 @@ projectSelect.addEventListener("change", async () => {
   state.graphData = null;
   state.graphSelectedNode = null;
   state.reportPreview = null;
+  state.auditFilters.targetKind = "all";
+  state.auditFilters.targetId = "";
+  state.auditFilters.targetLabel = "";
   lastSignatures.session = null;
   resetViewSignatures();
   await loadSites();
@@ -1227,6 +1463,9 @@ siteSelect.addEventListener("change", async () => {
   state.graphData = null;
   state.graphSelectedNode = null;
   state.reportPreview = null;
+  state.auditFilters.targetKind = "all";
+  state.auditFilters.targetId = "";
+  state.auditFilters.targetLabel = "";
   resetViewSignatures();
   await Promise.all([
     loadRoutes(),
@@ -1246,6 +1485,35 @@ siteSelect.addEventListener("change", async () => {
   if (state.activeTab === "graph") await loadGraphData();
   if (state.activeTab === "report") await loadReportPreview();
 });
+
+async function refreshAfterMutation() {
+  state.captureDiffData = null;
+  state.graphData = null;
+  state.reportPreview = null;
+  resetViewSignatures();
+  await loadSites();
+  if (state.selectedRouteId && !(state.routes || []).some((r) => r.id === state.selectedRouteId)) {
+    state.selectedRouteId = "";
+    state.routeDetail = null;
+  } else if (state.selectedRouteId) {
+    await loadRouteDetail(state.selectedRouteId);
+  }
+  if (state.selectedScriptId && !(state.scripts || []).some((s) => s.id === state.selectedScriptId)) {
+    state.selectedScriptId = "";
+    state.selectedScript = null;
+  }
+  if (state.selectedPageId && !(state.pages || []).some((p) => p.id === state.selectedPageId)) {
+    state.selectedPageId = "";
+  }
+  inspector.render();
+  tree.render();
+  pagesView.render();
+  scriptsView.render();
+  captureList.render();
+  auditView.render();
+  if (state.activeTab === "graph") await loadGraphData();
+  if (state.activeTab === "report") await loadReportPreview();
+}
 
 if (btnToggleSiteHidden) {
   btnToggleSiteHidden.addEventListener("click", async () => {

@@ -63,16 +63,28 @@ export const state = {
     search: "",
   },
   auditFindings: [],
+  auditTargets: [],
+  auditCoverage: null,
   auditSummary: { total: 0, by_severity: {}, by_category: {} },
   auditEngines: { pii: "builtin", secret: "builtin", sast: "babel-ast", http: "builtin" },
   auditRunning: false,
+  auditTargetRunningKey: "",
+  auditViewMode: "findings", // "findings" | "targets"
   selectedAuditId: "",
   auditFilters: {
     category: "all",
     severity: "all",
     triageStatus: "active", // "active" | "confirmed" | "open" | "ignored" | "all"
+    targetKind: "all", // "all" | "record" | "script" | "sourcemap_source"
+    targetId: "",
+    targetLabel: "",
     search: "",
     includeVendor: false,
+  },
+  auditTargetFilters: {
+    kind: "all", // "all" | "record" | "script" | "sourcemap_source"
+    status: "all", // "all" | "findings" | "unaudited" | "clean"
+    search: "",
   },
   activeTab: "inspector",
   routeViewMode: "list", // "list" | "tree"

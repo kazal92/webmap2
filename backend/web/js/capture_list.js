@@ -13,7 +13,8 @@ const CAPTURE_TABLE_COLUMNS = [
   { key: "status", label: "상태", defaultOrder: "desc" },
   { key: "path", label: "경로", defaultOrder: "asc" },
   { key: "mime", label: "MIME", defaultOrder: "asc" },
-  { key: "analysis", label: "분석 현황", defaultOrder: "desc" },
+  { key: "analysis", label: "정적 분석", defaultOrder: "desc" },
+  { key: "audit", label: "패시브 감사", defaultOrder: "desc" },
   { key: "duration", label: "지연(ms)", defaultOrder: "desc" },
   { key: "time", label: "시각", defaultOrder: "desc" },
 ];
@@ -30,8 +31,8 @@ function stageText(stage, status) {
   if (stage === "persisting") return "DB 저장 중";
   if (status === "running") return "분석 중";
   if (status === "pending") return "대기 중";
-  if (status === "done") return "완료";
-  if (status === "error") return "오류";
+  if (status === "done") return "분석완료";
+  if (status === "error") return "분석오류";
   return "";
 }
 
@@ -186,7 +187,11 @@ function renderSummaryBanner(host, summary, { onRunAudit, onOpenAudit } = {}) {
 
   const aTitle = document.createElement("div");
   aTitle.className = "card-title";
-  aTitle.textContent = `패시브 보안 감사 · 탐지 ${auditTotal}건`;
+  const cov = state.auditCoverage || null;
+  aTitle.textContent =
+    cov && Number(cov.total || 0) > 0
+      ? `패시브 보안 감사 · 대상 ${cov.audited}/${cov.total} · 탐지 ${auditTotal}건`
+      : `패시브 보안 감사 · 탐지 ${auditTotal}건`;
 
   const aActions = document.createElement("div");
   aActions.style.display = "flex";
@@ -234,11 +239,22 @@ function renderSummaryBanner(host, summary, { onRunAudit, onOpenAudit } = {}) {
     const emptyHint = document.createElement("span");
     emptyHint.style.fontSize = "11px";
     emptyHint.style.color = "var(--text-muted)";
-    emptyHint.textContent =
-      state.auditRunning
-        ? "헤더·쿠키·JWT·SAST·PII·Secret 스캔 진행 중..."
-        : "탐지된 항목 없음 (또는 '감사 실행'으로 최신 캡처 스캔)";
+    emptyHint.textContent = state.auditRunning
+      ? "헤더·쿠키·JWT·SAST·PII·Secret 스캔 진행 중..."
+      : cov && Number(cov.unaudited || 0) > 0
+        ? `미감사 대상 ${cov.unaudited}건 — '감사 실행' 또는 행별 '미감사' 클릭`
+        : "탐지된 항목 없음 (감사 완료)";
     sevRow.appendChild(emptyHint);
+  } else if (cov && Number(cov.unaudited || 0) > 0 && onOpenAudit) {
+    const unBtn = document.createElement("button");
+    unBtn.type = "button";
+    unBtn.className = "badge st-3xx capture-audit-btn";
+    unBtn.textContent = `미감사 ${cov.unaudited}`;
+    unBtn.title = "감사 대상 탭에서 미감사 항목만 보기";
+    unBtn.addEventListener("click", () =>
+      onOpenAudit({ viewMode: "targets", targetStatus: "unaudited" })
+    );
+    sevRow.appendChild(unBtn);
   }
 
   auditCard.appendChild(sevRow);
@@ -275,7 +291,7 @@ function renderStatusContent(host, item, { compact = false } = {}) {
   if (st === "error") {
     const b = document.createElement("span");
     b.className = "badge st-5xx";
-    b.textContent = "오류";
+    b.textContent = "분석오류";
     b.title = item.analysis_error || "정적 분석 오류";
     host.appendChild(b);
     return;
@@ -288,7 +304,7 @@ function renderStatusContent(host, item, { compact = false } = {}) {
 
   const b = document.createElement("span");
   b.className = `badge ${item.analysis_limited ? "st-3xx" : "st-2xx"}`;
-  b.textContent = item.analysis_limited ? "부분완료" : "완료";
+  b.textContent = item.analysis_limited ? "부분분석" : "분석완료";
   wrap.appendChild(b);
 
   if (Number(item.script_location_count || 0) > 0) {
@@ -313,12 +329,16 @@ export function initCaptureList({
   onSelectRoute,
   onOpenScript,
   onRunAudit,
+  onRunTargetAudit,
   onOpenAudit,
   onLoadCaptureSessions,
   onRunSessionDiff,
+  onDeleteRecords,
+  onClearSiteCaptures,
 }) {
   const panel = document.getElementById("tabCaptures");
   const expandedDirs = new Map();
+  const selectedIds = new Set();
   let lastSiteId = "";
   let currentTreeRoot = null;
 
@@ -333,7 +353,24 @@ export function initCaptureList({
   let btnExpand = null;
   let btnCollapse = null;
   let btnCollapseDupJs = null;
+  let btnDeleteSelected = null;
+  let btnClearAll = null;
   const typeBtns = [];
+
+  function recordIdsForRow(rec) {
+    if (Array.isArray(rec?._dupIds) && rec._dupIds.length > 0) {
+      return rec._dupIds.filter(Boolean);
+    }
+    return rec?.id ? [rec.id] : [];
+  }
+
+  function pruneSelection() {
+    if (selectedIds.size === 0) return;
+    const valid = new Set((state.records || []).map((r) => r.id).filter(Boolean));
+    for (const id of Array.from(selectedIds)) {
+      if (!valid.has(id)) selectedIds.delete(id);
+    }
+  }
 
   function ensureShell() {
     if (toolbarHost && panel.contains(toolbarHost)) return;
@@ -442,10 +479,29 @@ export function initCaptureList({
       renderBodyOnly();
     });
 
+    btnDeleteSelected = document.createElement("button");
+    btnDeleteSelected.type = "button";
+    btnDeleteSelected.className = "btn btn-danger-ghost btn-xs";
+    btnDeleteSelected.textContent = "선택 삭제";
+    btnDeleteSelected.addEventListener("click", async () => {
+      if (!onDeleteRecords || selectedIds.size === 0) return;
+      const ids = Array.from(selectedIds);
+      await onDeleteRecords(ids, `${ids.length}건`);
+    });
+
+    btnClearAll = document.createElement("button");
+    btnClearAll.type = "button";
+    btnClearAll.className = "btn btn-danger-ghost btn-xs";
+    btnClearAll.textContent = "전체 삭제";
+    btnClearAll.title = "현재 대상 Origin의 모든 캡처 · JS 원문 · 추출 경로 · 감사 기록을 삭제합니다";
+    btnClearAll.addEventListener("click", async () => {
+      if (onClearSiteCaptures) await onClearSiteCaptures();
+    });
+
     countBadge = document.createElement("span");
     countBadge.className = "badge src-STRING";
 
-    toolbarHost.append(btnCollapseDupJs, searchInput, countBadge);
+    toolbarHost.append(btnCollapseDupJs, searchInput, countBadge, btnDeleteSelected, btnClearAll);
     panel.append(summaryHost, toolbarHost, bodyHost);
   }
 
@@ -462,6 +518,14 @@ export function initCaptureList({
       btnCollapseDupJs.classList.toggle("hidden", isDiff);
       btnCollapseDupJs.classList.toggle("active", Boolean(state.captureFilters.collapseDuplicateAssets));
     }
+    if (btnDeleteSelected) {
+      const selCnt = selectedIds.size;
+      btnDeleteSelected.classList.toggle("hidden", isDiff || selCnt === 0);
+      btnDeleteSelected.textContent = `선택 삭제 (${selCnt})`;
+    }
+    if (btnClearAll) {
+      btnClearAll.classList.toggle("hidden", isDiff || state.records.length === 0);
+    }
     for (const btn of typeBtns) {
       btn.classList.toggle("hidden", isDiff);
       btn.classList.toggle("active", btn.dataset.captureType === state.captureFilters.type);
@@ -473,20 +537,101 @@ export function initCaptureList({
     toolbarHost.classList.toggle("hidden", !state.siteId || (state.records.length === 0 && !isDiff));
   }
 
-  function createAuditBadgeButton(auditInfo) {
+  function createAuditBadgeButton(auditInfo, labelHint = "") {
     if (!auditInfo || !auditInfo.count) return null;
     const ab = document.createElement("button");
     ab.type = "button";
     ab.className = `badge sev-${auditInfo.maxSeverity || "info"} capture-audit-btn`;
-    ab.textContent = `감사 ${auditInfo.count}`;
+    ab.textContent = `감사 ${auditInfo.count}건`;
     ab.title = `패시브 보안 감사 ${auditInfo.count}건 — 클릭하여 감사 탭에서 확인`;
     ab.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      if (onOpenAudit) {
+      if (!onOpenAudit) return;
+      const distinctTargets = new Set(
+        (auditInfo.findings || []).map((f) => `${f.target_kind || ""}:${f.target_id || ""}`)
+      );
+      if (distinctTargets.size === 1 && auditInfo.findings[0]) {
+        const top = auditInfo.findings[0];
+        onOpenAudit({
+          findingId: auditInfo.topFindingId || "",
+          targetKind: top.target_kind || "",
+          targetId: top.target_id || "",
+          targetLabel: labelHint || top.target_url || "",
+        });
+      } else {
         onOpenAudit({ findingId: auditInfo.topFindingId || "" });
       }
     });
     return ab;
+  }
+
+  function renderAuditStatusCell(host, { recId, scriptId = "", auditedAt = "", auditInfo = null, label = "", compact = false }) {
+    const runKey = recId ? `record:${recId}` : "";
+    const isRunningThis = Boolean(runKey && state.auditTargetRunningKey === runKey);
+    const wrap = document.createElement("div");
+    wrap.style.display = "inline-flex";
+    wrap.style.alignItems = "center";
+    wrap.style.gap = "5px";
+
+    const ab = createAuditBadgeButton(auditInfo, label);
+    if (ab) {
+      wrap.appendChild(ab);
+      if (!compact && onRunTargetAudit && recId) {
+        const reBtn = document.createElement("button");
+        reBtn.type = "button";
+        reBtn.className = auditedAt ? "btn btn-ghost btn-xs" : "badge badge-audit-none capture-audit-btn";
+        reBtn.disabled = Boolean(state.auditRunning || state.auditTargetRunningKey);
+        reBtn.textContent = isRunningThis ? "감사중" : auditedAt ? "재감사" : "미감사";
+        reBtn.title = auditedAt
+          ? `마지막 감사: ${String(auditedAt).replace("T", " ").slice(0, 19)} · 클릭 시 단건 재감사`
+          : "아직 패시브 감사가 실행되지 않음 (SAST 힌트만 표시) · 클릭 시 단건 감사";
+        reBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          onRunTargetAudit({ targetKind: "record", targetId: recId, linkedScriptId: scriptId, label });
+        });
+        wrap.appendChild(reBtn);
+      }
+      host.appendChild(wrap);
+      return;
+    }
+
+    if (auditedAt) {
+      const doneEl = document.createElement(onRunTargetAudit && recId && !compact ? "button" : "span");
+      if (doneEl.tagName === "BUTTON") doneEl.type = "button";
+      doneEl.className = `badge badge-audit-done${onRunTargetAudit && recId && !compact ? " capture-audit-btn" : ""}`;
+      doneEl.textContent = isRunningThis ? "감사중" : "감사완료";
+      doneEl.title = `마지막 감사: ${String(auditedAt).replace("T", " ").slice(0, 19)} · 탐지 0건${onRunTargetAudit && !compact ? " (클릭 시 재감사)" : ""}`;
+      if (onRunTargetAudit && recId && !compact) {
+        doneEl.disabled = Boolean(state.auditRunning || state.auditTargetRunningKey);
+        doneEl.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          onRunTargetAudit({ targetKind: "record", targetId: recId, linkedScriptId: scriptId, label });
+        });
+      }
+      wrap.appendChild(doneEl);
+      host.appendChild(wrap);
+      return;
+    }
+
+    if (onRunTargetAudit && recId) {
+      const unBtn = document.createElement("button");
+      unBtn.type = "button";
+      unBtn.className = "badge badge-audit-none capture-audit-btn";
+      unBtn.disabled = Boolean(state.auditRunning || state.auditTargetRunningKey);
+      unBtn.textContent = isRunningThis ? "감사중..." : "미감사";
+      unBtn.title = "클릭하여 이 항목에 대해 단건 패시브 감사 실행";
+      unBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onRunTargetAudit({ targetKind: "record", targetId: recId, linkedScriptId: scriptId, label });
+      });
+      wrap.appendChild(unBtn);
+    } else {
+      const unSpan = document.createElement("span");
+      unSpan.className = "badge badge-audit-none";
+      unSpan.textContent = "미감사";
+      wrap.appendChild(unSpan);
+    }
+    host.appendChild(wrap);
   }
 
   function mergeRecordAuditInfos(recordIds, auditMap) {
@@ -511,6 +656,7 @@ export function initCaptureList({
       count: merged.length,
       maxSeverity: String(merged[0].severity || "info").toLowerCase(),
       topFindingId: merged[0].id || "",
+      findings: merged,
     };
   }
 
@@ -568,10 +714,15 @@ export function initCaptureList({
 
     renderStatusContent(statusWrap, it, { compact: true });
 
-    const auditBtn = createAuditBadgeButton(resolveLeafAuditInfo(it, auditMap));
-    if (auditBtn) {
-      statusWrap.appendChild(auditBtn);
-    }
+    const leafAuditInfo = resolveLeafAuditInfo(it, auditMap);
+    renderAuditStatusCell(statusWrap, {
+      recId: latest.id || "",
+      scriptId: it.script_id || "",
+      auditedAt: it.audited_at || latest.audited_at || "",
+      auditInfo: leafAuditInfo,
+      label: it.path || "",
+      compact: true,
+    });
 
     if (it.script_id && onOpenScript) {
       const srcBtn = document.createElement("button");
@@ -586,11 +737,31 @@ export function initCaptureList({
       statusWrap.appendChild(srcBtn);
     }
 
+    if (onDeleteRecords) {
+      const delIds = Array.isArray(it.recordIds) && it.recordIds.length > 0
+        ? it.recordIds
+        : latest.id
+          ? [latest.id]
+          : [];
+      if (delIds.length > 0) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger-ghost btn-xs";
+        delBtn.textContent = "삭제";
+        delBtn.title = "이 캡처 항목 및 연결된 스크립트·추출 경로 삭제";
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          onDeleteRecords(delIds, it.path);
+        });
+        statusWrap.appendChild(delBtn);
+      }
+    }
+
     top.appendChild(statusWrap);
     row.appendChild(top);
     row.addEventListener("click", () => {
-      if (it.route_id && onSelectRoute) onSelectRoute(it.route_id);
-      else if (it.script_id && onOpenScript) onOpenScript(it.script_id);
+      if (it.script_id && onOpenScript) onOpenScript(it.script_id);
+      else if (it.route_id && onSelectRoute) onSelectRoute(it.route_id);
     });
     return row;
   }
@@ -948,11 +1119,15 @@ export function initCaptureList({
       return;
     }
 
-    const filtered = filterCaptureRecords(state.records, state.captureFilters);
-    syncToolbarState(filtered.length);
     const auditMap = buildRecordAuditMap(state.records, state.auditFindings, {
       includeVendor: Boolean(state.auditFilters?.includeVendor),
     });
+    const filtered = filterCaptureRecords(state.records, {
+      ...state.captureFilters,
+      auditMap,
+    });
+    pruneSelection();
+    syncToolbarState(filtered.length);
 
     if (filtered.length === 0) {
       const empty = document.createElement("div");
@@ -989,6 +1164,24 @@ export function initCaptureList({
 
       const thead = document.createElement("thead");
       const hr = document.createElement("tr");
+      const chkAllTh = document.createElement("th");
+      chkAllTh.style.width = "28px";
+      const chkAll = document.createElement("input");
+      chkAll.type = "checkbox";
+      chkAll.title = "표시된 항목 전체 선택/해제";
+      const visibleIds = filtered.flatMap((rec) => recordIdsForRow(rec));
+      chkAll.checked = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
+      chkAll.addEventListener("change", () => {
+        if (chkAll.checked) {
+          for (const id of visibleIds) selectedIds.add(id);
+        } else {
+          for (const id of visibleIds) selectedIds.delete(id);
+        }
+        renderBodyOnly();
+      });
+      chkAllTh.appendChild(chkAll);
+      hr.appendChild(chkAllTh);
+
       const curSortKey = state.captureFilters.sortKey || "time";
       const curOrder = state.captureFilters.order === "asc" ? "asc" : "desc";
       const toggleColumnSort = (col) => {
@@ -1025,11 +1218,33 @@ export function initCaptureList({
         });
         hr.appendChild(th);
       }
+      const actTh = document.createElement("th");
+      actTh.textContent = "작업";
+      hr.appendChild(actTh);
       thead.appendChild(hr);
 
       const tbody = document.createElement("tbody");
       for (const rec of filtered) {
         const tr = document.createElement("tr");
+        const rowIds = recordIdsForRow(rec);
+        const chkTd = document.createElement("td");
+        chkTd.addEventListener("click", (ev) => ev.stopPropagation());
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = rowIds.length > 0 && rowIds.every((id) => selectedIds.has(id));
+        chk.addEventListener("change", () => {
+          if (chk.checked) {
+            for (const id of rowIds) selectedIds.add(id);
+          } else {
+            for (const id of rowIds) selectedIds.delete(id);
+          }
+          syncToolbarState(filtered.length);
+          const allNow = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.has(id));
+          chkAll.checked = allNow;
+        });
+        chkTd.appendChild(chk);
+        tr.appendChild(chkTd);
+
         for (const val of [
           String(rec.seq),
           rec.method,
@@ -1058,28 +1273,22 @@ export function initCaptureList({
 
         const statusTd = document.createElement("td");
         renderStatusContent(statusTd, rec, { compact: false });
+        tr.appendChild(statusTd);
+
+        const auditTd = document.createElement("td");
         const auditInfo = mergeRecordAuditInfos(
           Array.isArray(rec._dupIds) && rec._dupIds.length > 0 ? rec._dupIds : [rec.id],
           auditMap
         );
-        const auditBtn = createAuditBadgeButton(auditInfo);
-        if (auditBtn) {
-          auditBtn.style.marginLeft = "6px";
-          statusTd.appendChild(auditBtn);
-        }
-        if (rec.script_id && onOpenScript) {
-          const srcBtn = document.createElement("button");
-          srcBtn.type = "button";
-          srcBtn.className = "btn btn-ghost btn-xs";
-          srcBtn.style.marginLeft = "6px";
-          srcBtn.textContent = "원문";
-          srcBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            onOpenScript(rec.script_id);
-          });
-          statusTd.appendChild(srcBtn);
-        }
-        tr.appendChild(statusTd);
+        renderAuditStatusCell(auditTd, {
+          recId: rec.id,
+          scriptId: rec.script_id || "",
+          auditedAt: rec.audited_at || "",
+          auditInfo,
+          label: rec.path || "",
+          compact: false,
+        });
+        tr.appendChild(auditTd);
 
         for (const val of [
           String(rec.duration_ms ?? 0),
@@ -1090,9 +1299,37 @@ export function initCaptureList({
           tr.appendChild(td);
         }
 
+        const actTd = document.createElement("td");
+        actTd.style.whiteSpace = "nowrap";
+        if (rec.script_id && onOpenScript) {
+          const srcBtn = document.createElement("button");
+          srcBtn.type = "button";
+          srcBtn.className = "btn btn-ghost btn-xs";
+          srcBtn.textContent = "원문";
+          srcBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            onOpenScript(rec.script_id);
+          });
+          actTd.appendChild(srcBtn);
+        }
+        if (onDeleteRecords && rowIds.length > 0) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-danger-ghost btn-xs";
+          if (actTd.childNodes.length > 0) delBtn.style.marginLeft = "5px";
+          delBtn.textContent = "삭제";
+          delBtn.title = "이 캡처 항목 및 연결된 스크립트·추출 경로 삭제";
+          delBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            onDeleteRecords(rowIds, rec.path);
+          });
+          actTd.appendChild(delBtn);
+        }
+        tr.appendChild(actTd);
+
         tr.addEventListener("click", () => {
-          if (rec.route_id && onSelectRoute) onSelectRoute(rec.route_id);
-          else if (rec.script_id && onOpenScript) onOpenScript(rec.script_id);
+          if (rec.script_id && onOpenScript) onOpenScript(rec.script_id);
+          else if (rec.route_id && onSelectRoute) onSelectRoute(rec.route_id);
         });
         tbody.appendChild(tr);
       }
@@ -1112,6 +1349,7 @@ export function initCaptureList({
     if (state.siteId !== lastSiteId) {
       lastSiteId = state.siteId;
       expandedDirs.clear();
+      selectedIds.clear();
     }
     ensureShell();
     renderSummaryBanner(summaryHost, state.recordsAnalysisSummary, {

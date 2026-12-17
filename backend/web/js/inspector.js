@@ -44,6 +44,8 @@ export function initInspector({
   onJumpToScript,
   onSelectRelatedRoute,
   onOpenPage,
+  onToggleHidden,
+  onDeleteRoute,
   onToast,
   onReviewSaved,
 }) {
@@ -250,6 +252,24 @@ export function initInspector({
       actions.appendChild(estQuickBtn);
     }
     actions.append(copyUrlBtn, openPageBtn);
+    if (onToggleHidden) {
+      const hideRouteBtn = document.createElement("button");
+      hideRouteBtn.type = "button";
+      hideRouteBtn.className = "btn btn-ghost btn-sm";
+      hideRouteBtn.textContent = route.hidden ? "복원" : "숨김";
+      hideRouteBtn.title = route.hidden ? "경로 숨김 해제 (재분석 후에도 유지)" : "경로 숨김 (재분석 후에도 유지)";
+      hideRouteBtn.addEventListener("click", () => onToggleHidden(route));
+      actions.appendChild(hideRouteBtn);
+    }
+    if (onDeleteRoute) {
+      const delRouteBtn = document.createElement("button");
+      delRouteBtn.type = "button";
+      delRouteBtn.className = "btn btn-danger-ghost btn-sm";
+      delRouteBtn.textContent = "삭제";
+      delRouteBtn.title = "경로 영구 삭제 (원본 캡처·JS는 유지)";
+      delRouteBtn.addEventListener("click", () => onDeleteRoute(route));
+      actions.appendChild(delRouteBtn);
+    }
 
     headRow.append(titleWrap, actions);
     sticky.appendChild(headRow);

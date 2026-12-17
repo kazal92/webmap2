@@ -285,6 +285,119 @@ def update_page_menu_name(
     }
 
 
+def delete_pages(conn: sqlite3.Connection, page_ids: list[str]) -> dict[str, int]:
+    """Delete pages, cascade page-route links, clear `has_page`, and prune orphaned SPA routes."""
+    from .script_store import recompute_site_route_flags
+
+    clean_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in page_ids or []:
+        pid = str(raw_id or "").strip()
+        if pid and pid not in seen:
+            seen.add(pid)
+            clean_ids.append(pid)
+
+    if not clean_ids:
+        return {"deleted_pages": 0}
+
+    rows: list[sqlite3.Row] = []
+    for start in range(0, len(clean_ids), 200):
+        batch = clean_ids[start : start + 200]
+        ph = ",".join("?" for _ in batch)
+        rows.extend(
+            conn.execute(
+                f"SELECT id, site_id, page_path FROM chrome_pages WHERE id IN ({ph})",
+                batch,
+            ).fetchall()
+        )
+
+    if not rows:
+        return {"deleted_pages": 0}
+
+    found_ids = [str(r["id"]) for r in rows]
+    for start in range(0, len(found_ids), 200):
+        batch = found_ids[start : start + 200]
+        ph = ",".join("?" for _ in batch)
+        conn.execute(f"DELETE FROM chrome_pages WHERE id IN ({ph})", batch)
+
+    affected_sites: set[str] = set()
+    for r in rows:
+        sid = str(r["site_id"])
+        p_path = str(r["page_path"] or "/")
+        affected_sites.add(sid)
+        conn.execute(
+            "UPDATE chrome_routes SET has_page = 0 WHERE site_id = ? AND path_template = ? AND method = 'GET'",
+            (sid, p_path),
+        )
+
+    for sid in affected_sites:
+        recompute_site_route_flags(conn, sid)
+
+    return {"deleted_pages": len(found_ids)}
+
+
+def clear_site_pages(conn: sqlite3.Connection, site_id: str) -> dict[str, int]:
+    """Delete all mapped screens/menus belonging to `site_id`."""
+    rows = conn.execute("SELECT id FROM chrome_pages WHERE site_id = ?", (site_id,)).fetchall()
+    return delete_pages(conn, [str(r["id"]) for r in rows])
+
+
+def update_page_route_trigger(
+    conn: sqlite3.Connection,
+    link_id: str,
+    trigger_label: str,
+) -> dict[str, Any] | None:
+    """Rename a page-to-route action label, merging duplicate `(page_id, route_id, label)` links."""
+    row = conn.execute("SELECT * FROM chrome_page_routes WHERE id = ?", (link_id,)).fetchone()
+    if not row:
+        return None
+    clean_label = (trigger_label or "").strip()[:80] or "페이지 로드"
+    page_id = str(row["page_id"])
+    route_id = str(row["route_id"])
+    dup = conn.execute(
+        """
+        SELECT id, hit_count
+        FROM chrome_page_routes
+        WHERE page_id = ? AND route_id = ? AND trigger_label = ? AND id != ?
+        """,
+        (page_id, route_id, clean_label, link_id),
+    ).fetchone()
+    now = utc_now_iso()
+    if dup:
+        merged_hits = int(dup["hit_count"] or 0) + int(row["hit_count"] or 0)
+        dup_id = str(dup["id"])
+        conn.execute(
+            "UPDATE chrome_page_routes SET hit_count = ?, last_seen_at = ? WHERE id = ?",
+            (merged_hits, now, dup_id),
+        )
+        conn.execute("DELETE FROM chrome_page_routes WHERE id = ?", (link_id,))
+        return {
+            "id": dup_id,
+            "page_id": page_id,
+            "route_id": route_id,
+            "trigger_label": clean_label,
+            "hit_count": merged_hits,
+        }
+
+    conn.execute(
+        "UPDATE chrome_page_routes SET trigger_label = ?, last_seen_at = ? WHERE id = ?",
+        (clean_label, now, link_id),
+    )
+    return {
+        "id": link_id,
+        "page_id": page_id,
+        "route_id": route_id,
+        "trigger_label": clean_label,
+        "hit_count": int(row["hit_count"] or 1),
+    }
+
+
+def delete_page_route_link(conn: sqlite3.Connection, link_id: str) -> bool:
+    """Remove a single action-to-API link from a screen/menu."""
+    cur = conn.execute("DELETE FROM chrome_page_routes WHERE id = ?", (link_id,))
+    return cur.rowcount > 0
+
+
 def _extract_non_generic_params(params_obj: dict[str, Any]) -> dict[str, str]:
     """Return `{lower_key: original_key}` excluding generic pagination/noise keys."""
     out: dict[str, str] = {}

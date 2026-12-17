@@ -1220,3 +1220,260 @@ def test_cross_session_js_dedupe_continuous_seq_and_chronological_order(client: 
     assert hdrs.get("Authorization") == "Bearer sess2-newest-token"
 
 
+def test_pure_static_js_excluded_from_inspector_and_cascade_record_delete(client: TestClient) -> None:
+    """Pure static JS bundles stay out of Inspector; deleting captures cascades to scripts, routes, audits, and pages."""
+    sess = create_session(client, scope_origin="https://web.cleanup.test", include_subdomains=True)
+
+    # 1. Pure static JS + dynamic JSONP JS + cross-subdomain API + HTML page
+    r_js = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://web.cleanup.test/assets/bundle-1234.js?v=9",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "resource_type": "Script",
+            "response_body": (
+                'const el = document.body; el.innerHTML = userHtml;\n'
+                'fetch("https://api.cleanup.test/v1/hidden-from-bundle");\n'
+            ),
+        },
+    )
+    assert r_js.status_code == 200
+    assert r_js.json()["route_id"] == ""
+    web_site_id = r_js.json()["site_id"]
+    js_rec_id = r_js.json()["record_id"]
+
+    r_jsonp = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://web.cleanup.test/jsonp.js?callback=initWidget",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "resource_type": "Script",
+            "response_body": "initWidget({ok:true});",
+        },
+    )
+    assert r_jsonp.status_code == 200
+    assert r_jsonp.json()["route_id"] != ""
+
+    r_api1 = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://web.cleanup.test/api/orders",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "Fetch",
+            "response_body": "[]",
+        },
+    )
+    r_api2 = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://web.cleanup.test/api/orders",
+            "method": "GET",
+            "status": 500,
+            "mime_type": "application/json",
+            "resource_type": "Fetch",
+            "response_body": '{"err":1}',
+        },
+    )
+    assert r_api1.json()["record_id"] != r_api2.json()["record_id"]
+
+    r_doc = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://web.cleanup.test/portal/home",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "text/html",
+            "resource_type": "Document",
+            "response_body": "<html><head><title>Portal</title></head><body>Hi</body></html>",
+            "page_context": {"page_url": "https://web.cleanup.test/portal/home", "menu_name": "Portal"},
+        },
+    )
+    assert r_doc.status_code == 200
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    # Pure static JS is omitted from Inspector routes, while dynamic ?callback= JS remains
+    web_routes = client.get(f"/api/v1/chrome/sites/{web_site_id}/routes?project_id=default").json()["routes"]
+    web_paths = {r["path_template"] for r in web_routes}
+    assert "/assets/bundle-1234.js" not in web_paths
+    assert "/jsonp.js" in web_paths
+    assert "/api/orders" in web_paths
+
+    # Cross-subdomain route came from bundle-1234.js + SAST finding on script exists
+    sites = {s["origin"]: s["id"] for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    api_site_id = sites["https://api.cleanup.test"]
+    api_routes = client.get(f"/api/v1/chrome/sites/{api_site_id}/routes?project_id=default").json()["routes"]
+    assert any(r["path_template"] == "/v1/hidden-from-bundle" for r in api_routes)
+    sast_before = client.get(
+        f"/api/v1/chrome/sites/{web_site_id}/audit?project_id=default&category=sast"
+    ).json()["findings"]
+    assert any(f["rule_id"] == "dom_xss_sink" for f in sast_before)
+
+    # 2. Delete JS record -> cascades script, SAST finding, and cross-subdomain orphaned route
+    del_js = client.post(
+        f"/api/v1/chrome/sites/{web_site_id}/records/delete?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"record_ids": [js_rec_id]},
+    )
+    assert del_js.status_code == 200
+    assert del_js.json()["deleted_records"] == 1
+    assert del_js.json()["deleted_scripts"] == 1
+
+    assert client.get(f"/api/v1/chrome/sites/{api_site_id}/routes?project_id=default").json()["routes"] == []
+    sast_after = client.get(
+        f"/api/v1/chrome/sites/{web_site_id}/audit?project_id=default&category=sast"
+    ).json()["findings"]
+    assert not any(f["rule_id"] == "dom_xss_sink" for f in sast_after)
+
+    # 3. Delete 1 of 2 HTTP records on /api/orders -> route stays with hit_count=1, last_status=200
+    del_one_api = client.post(
+        f"/api/v1/chrome/sites/{web_site_id}/records/delete?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"record_ids": [r_api2.json()["record_id"]]},
+    )
+    assert del_one_api.status_code == 200
+    orders_route = next(
+        r
+        for r in client.get(f"/api/v1/chrome/sites/{web_site_id}/routes?project_id=default").json()["routes"]
+        if r["path_template"] == "/api/orders"
+    )
+    assert orders_route["hit_count"] == 1
+    assert orders_route["last_status"] == 200
+
+    # Delete second HTTP record -> /api/orders removed as orphan
+    del_last_api = client.post(
+        f"/api/v1/chrome/sites/{web_site_id}/records/delete?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"record_ids": [r_api1.json()["record_id"]]},
+    )
+    assert del_last_api.status_code == 200
+    assert all(
+        r["path_template"] != "/api/orders"
+        for r in client.get(f"/api/v1/chrome/sites/{web_site_id}/routes?project_id=default").json()["routes"]
+    )
+
+    # 4. Clear all captures on site -> records, scripts, routes, pages, audits all cleared
+    clr = client.delete(
+        f"/api/v1/chrome/sites/{web_site_id}/records?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+    )
+    assert clr.status_code == 200
+    assert clr.json()["deleted_records"] >= 2
+    assert client.get(f"/api/v1/chrome/sites/{web_site_id}/records?project_id=default").json()["records"] == []
+    assert client.get(f"/api/v1/chrome/sites/{web_site_id}/scripts?project_id=default").json()["scripts"] == []
+    assert client.get(f"/api/v1/chrome/sites/{web_site_id}/routes?project_id=default").json()["routes"] == []
+    assert (
+        client.get(f"/api/v1/chrome/sites/{web_site_id}/pages?project_id=default&all_sites=false").json()["pages"]
+        == []
+    )
+
+
+def test_delete_routes_single_batch_and_template_cascade(client: TestClient) -> None:
+    """Deleting routes removes locations/reviews/page links and matched concrete siblings while preserving captures."""
+    sess = create_session(client, scope_origin="https://routes-del.example.test")
+
+    js_code = """
+    fetch("/{lang}/traveler/refund");
+    fetch("/api/noise-1");
+    fetch("/api/noise-2");
+    """
+    r_js = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://routes-del.example.test/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": js_code,
+        },
+    )
+    site_id = r_js.json()["site_id"]
+
+    # Concrete sibling + HTTP record that matches /{lang}/traveler/refund
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://routes-del.example.test/ko/traveler/refund",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "resource_type": "Fetch",
+            "response_body": '{"ok":true}',
+            "page_context": {
+                "page_url": "https://routes-del.example.test/home",
+                "menu_name": "홈",
+                "trigger_label": "조회",
+            },
+        },
+    )
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    routes = client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    by_path = {r["path_template"]: r for r in routes}
+    assert "/{lang}/traveler/refund" in by_path
+    assert "/ko/traveler/refund" in by_path["/{lang}/traveler/refund"]["matched_paths"]
+    assert "/api/noise-1" in by_path
+    assert "/api/noise-2" in by_path
+
+    tpl_id = by_path["/{lang}/traveler/refund"]["id"]
+    client.put(
+        f"/api/v1/chrome/sites/{site_id}/routes/{tpl_id}/review?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"status": "investigating", "priority": "high", "note": "check me"},
+    )
+
+    # 1. Single DELETE on template route must cascade to concrete /ko/traveler/refund sibling
+    del_single = client.delete(
+        f"/api/v1/chrome/sites/{site_id}/routes/{tpl_id}?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+    )
+    assert del_single.status_code == 200
+    assert del_single.json()["deleted_routes"] == 2
+    assert del_single.json()["deleted_locations"] >= 1
+    assert del_single.json()["deleted_page_links"] >= 1
+
+    # Missing route -> 404
+    assert (
+        client.delete(
+            f"/api/v1/chrome/sites/{site_id}/routes/{tpl_id}?project_id=default",
+            headers=UI_REVIEW_HEADERS,
+        ).status_code
+        == 404
+    )
+
+    # 2. Batch delete noise routes
+    n1_id = by_path["/api/noise-1"]["id"]
+    n2_id = by_path["/api/noise-2"]["id"]
+    del_batch = client.post(
+        f"/api/v1/chrome/sites/{site_id}/routes/delete?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"route_ids": [n1_id, n2_id, n1_id]},
+    )
+    assert del_batch.status_code == 200
+    assert del_batch.json()["deleted_routes"] == 2
+
+    remaining = client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    rem_paths = {r["path_template"] for r in remaining}
+    assert "/{lang}/traveler/refund" not in rem_paths
+    assert "/ko/traveler/refund" not in rem_paths
+    assert "/api/noise-1" not in rem_paths
+    assert "/api/noise-2" not in rem_paths
+
+    # Capture records & scripts remain preserved
+    assert len(client.get(f"/api/v1/chrome/sites/{site_id}/records?project_id=default").json()["records"]) == 2
+    assert len(client.get(f"/api/v1/chrome/sites/{site_id}/scripts?project_id=default").json()["scripts"]) == 1
+
+
+

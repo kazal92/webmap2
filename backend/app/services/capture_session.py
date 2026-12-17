@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..analyzers.graphql import extract_graphql_operations, parse_sse_frames
-from ..analyzers.resources import is_static_asset_path, is_vendor_script
+from ..analyzers.resources import is_pure_static_js_route, is_static_asset_path, is_vendor_script
 from ..analyzers.route_catalog import (
     classify_document_kind,
     extract_http_params,
@@ -395,18 +395,20 @@ class CaptureSessionManager:
                     menu_name=page_menu_name,
                     trigger_label=trigger_label,
                 )
-                route_id = upsert_route(
-                    conn,
-                    site_id=site_id,
-                    path_template=tpl,
-                    method=method,
-                    source_flag="HTTP",
-                    status=status_int,
-                    params=t_params,
-                    tags=t_tags,
-                    increment_hit=not was_deduped,
-                )
-                if page_id_for_record:
+                route_id = ""
+                if not (doc_kind == "js" and is_pure_static_js_route(method, tpl, t_params)):
+                    route_id = upsert_route(
+                        conn,
+                        site_id=site_id,
+                        path_template=tpl,
+                        method=method,
+                        source_flag="HTTP",
+                        status=status_int,
+                        params=t_params,
+                        tags=t_tags,
+                        increment_hit=not was_deduped,
+                    )
+                if page_id_for_record and route_id:
                     should_link = (
                         (raw_url.split("#", 1)[0] != raw_page_url.split("#", 1)[0])
                         or (method != "GET")

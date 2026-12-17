@@ -9,8 +9,8 @@ from pydantic import BaseModel
 
 from ..analyzers.betterleaks import find_betterleaks_binary
 from ..analyzers.http_privacy import presidio_available
-from ..services.audit_service import run_site_audit_sync
-from ..store.audit_store import list_findings, set_finding_triage, summarize_findings
+from ..services.audit_service import run_site_audit_sync, run_target_audit_sync
+from ..store.audit_store import list_audit_targets, list_findings, set_finding_triage, summarize_findings
 from ..store.route_store import get_site
 from ..store.sqlite_base import db_session
 
@@ -45,6 +45,40 @@ async def run_site_audit(
             site_id=site_id,
             analysis_cfg=cfg,
         )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return result
+
+
+class RunTargetAuditBody(BaseModel):
+    target_kind: str
+    target_id: str
+    linked_script_id: str = ""
+
+
+@router.post("/sites/{site_id}/audit/target")
+async def run_target_audit(
+    request: Request,
+    site_id: str,
+    body: RunTargetAuditBody,
+    project_id: str = Query("default"),
+) -> dict:
+    _resolve_db_path(request, project_id)
+    store = request.app.state.project_store
+    cfg = request.app.state.config.analysis
+    try:
+        result = await asyncio.to_thread(
+            run_target_audit_sync,
+            store,
+            project_id=project_id,
+            site_id=site_id,
+            target_kind=body.target_kind,
+            target_id=body.target_id,
+            linked_script_id=body.linked_script_id,
+            analysis_cfg=cfg,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return result
@@ -90,11 +124,14 @@ def get_site_audit(
             include_vendor=include_vendor,
             include_ignored=False,
         )
+        target_info = list_audit_targets(conn, site_id, include_vendor=include_vendor)
 
     return {
         "site": site,
         "findings": findings,
         "summary": summary,
+        "targets": target_info["targets"],
+        "coverage": target_info["coverage"],
         "engines": {
             "pii": "presidio+builtin" if presidio_available() else "builtin",
             "secret": "betterleaks" if find_betterleaks_binary() else "builtin",

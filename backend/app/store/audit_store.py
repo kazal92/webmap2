@@ -409,3 +409,213 @@ def summarize_findings(
         "by_category": by_category,
         "by_triage": by_triage,
     }
+
+
+def list_audit_targets(
+    conn: sqlite3.Connection,
+    site_id: str,
+    *,
+    include_vendor: bool = False,
+) -> dict[str, Any]:
+    """Return scannable audit targets (records, scripts, sourcemap sources) with per-target audit status & coverage."""
+    vendor_clause = "" if include_vendor else "AND f.is_vendor = 0"
+    finding_rows = conn.execute(
+        f"""
+        SELECT
+            f.id,
+            f.target_kind,
+            f.target_id,
+            f.severity,
+            COALESCE(t.status, 'open') AS triage_status
+        FROM chrome_audit_findings f
+        LEFT JOIN chrome_audit_triage t
+            ON t.site_id = f.site_id AND t.fingerprint = f.fingerprint
+        WHERE f.site_id = ? {vendor_clause}
+        ORDER BY f.created_at DESC
+        """,
+        (site_id,),
+    ).fetchall()
+
+    stats_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for fr in finding_rows:
+        t_kind = str(fr["target_kind"] or "")
+        t_id = str(fr["target_id"] or "")
+        if not t_kind or not t_id:
+            continue
+        key = (t_kind, t_id)
+        entry = stats_by_key.get(key)
+        if entry is None:
+            entry = {
+                "finding_count": 0,
+                "max_sev_rank": 99,
+                "max_severity": "",
+                "top_finding_id": "",
+                "confirmed_count": 0,
+                "ignored_count": 0,
+            }
+            stats_by_key[key] = entry
+        t_stat = str(fr["triage_status"] or "open").lower()
+        if t_stat == "ignored":
+            entry["ignored_count"] += 1
+            continue
+        if t_stat == "confirmed":
+            entry["confirmed_count"] += 1
+        entry["finding_count"] += 1
+        sev = str(fr["severity"] or "info").lower()
+        rank = SEVERITY_ORDER.get(sev, 4)
+        if rank < entry["max_sev_rank"]:
+            entry["max_sev_rank"] = rank
+            entry["max_severity"] = sev
+            entry["top_finding_id"] = str(fr["id"])
+
+    targets: list[dict[str, Any]] = []
+    by_kind = {
+        "record": {"total": 0, "audited": 0},
+        "script": {"total": 0, "audited": 0},
+        "sourcemap_source": {"total": 0, "audited": 0},
+    }
+    last_audited_at = ""
+
+    def _push_target(
+        *,
+        target_kind: str,
+        target_id: str,
+        label: str,
+        target_url: str,
+        audited_at: str,
+        is_vendor: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        nonlocal last_audited_at
+        st = stats_by_key.get((target_kind, target_id), {})
+        f_cnt = int(st.get("finding_count") or 0)
+        aud_str = str(audited_at or "")
+        if aud_str and aud_str > last_audited_at:
+            last_audited_at = aud_str
+        audit_status = "findings" if f_cnt > 0 else ("clean" if aud_str else "unaudited")
+        if target_kind in by_kind:
+            by_kind[target_kind]["total"] += 1
+            if aud_str:
+                by_kind[target_kind]["audited"] += 1
+        item: dict[str, Any] = {
+            "target_kind": target_kind,
+            "target_id": target_id,
+            "label": label,
+            "target_url": target_url,
+            "is_vendor": is_vendor,
+            "audited_at": aud_str,
+            "audit_status": audit_status,
+            "finding_count": f_cnt,
+            "max_severity": str(st.get("max_severity") or ""),
+            "top_finding_id": str(st.get("top_finding_id") or ""),
+            "confirmed_count": int(st.get("confirmed_count") or 0),
+            "ignored_count": int(st.get("ignored_count") or 0),
+        }
+        if extra:
+            item.update(extra)
+        targets.append(item)
+
+    rec_rows = conn.execute(
+        """
+        SELECT id, method, url, path, query_string, status, mime_type, resource_type, audited_at, created_at
+        FROM chrome_records
+        WHERE site_id = ?
+        ORDER BY created_at DESC, seq DESC
+        LIMIT 1000
+        """,
+        (site_id,),
+    ).fetchall()
+    for r in rec_rows:
+        qs = f"?{r['query_string']}" if r["query_string"] else ""
+        _push_target(
+            target_kind="record",
+            target_id=str(r["id"]),
+            label=f"{str(r['method'] or 'GET').upper()} {r['path']}{qs}",
+            target_url=str(r["url"] or ""),
+            audited_at=str(r["audited_at"] or ""),
+            is_vendor=False,
+            extra={
+                "method": str(r["method"] or "GET").upper(),
+                "status": r["status"],
+                "mime_type": str(r["mime_type"] or ""),
+                "resource_type": str(r["resource_type"] or ""),
+            },
+        )
+
+    sc_clause = "" if include_vendor else "AND is_vendor = 0"
+    sc_rows = conn.execute(
+        f"""
+        SELECT id, url, path, source_kind, size_bytes, is_vendor, audited_at
+        FROM chrome_scripts
+        WHERE site_id = ? {sc_clause}
+        ORDER BY is_vendor ASC, updated_at DESC
+        """,
+        (site_id,),
+    ).fetchall()
+    for sc in sc_rows:
+        _push_target(
+            target_kind="script",
+            target_id=str(sc["id"]),
+            label=str(sc["path"] or sc["url"] or ""),
+            target_url=str(sc["url"] or ""),
+            audited_at=str(sc["audited_at"] or ""),
+            is_vendor=bool(sc["is_vendor"]),
+            extra={
+                "source_kind": str(sc["source_kind"] or "js"),
+                "size_bytes": int(sc["size_bytes"] or 0),
+            },
+        )
+
+    sm_rows = conn.execute(
+        """
+        SELECT src.id, src.source_path, src.size_bytes, src.audited_at, sm.url AS sourcemap_url
+        FROM chrome_sourcemap_sources src
+        JOIN chrome_sourcemaps sm ON sm.id = src.sourcemap_id
+        WHERE sm.site_id = ? AND src.is_node_modules = 0 AND src.has_content = 1
+        ORDER BY sm.url ASC, src.source_path ASC
+        """,
+        (site_id,),
+    ).fetchall()
+    for sm in sm_rows:
+        sm_url = f"{sm['sourcemap_url']} -> {sm['source_path']}"
+        _push_target(
+            target_kind="sourcemap_source",
+            target_id=str(sm["id"]),
+            label=str(sm["source_path"] or ""),
+            target_url=sm_url,
+            audited_at=str(sm["audited_at"] or ""),
+            is_vendor=False,
+            extra={
+                "size_bytes": int(sm["size_bytes"] or 0),
+            },
+        )
+
+    def _sort_key(it: dict[str, Any]) -> tuple[int, int, int, str]:
+        f_cnt = int(it["finding_count"] or 0)
+        if f_cnt > 0:
+            group_rank = 0
+            sev_r = SEVERITY_ORDER.get(str(it["max_severity"] or "info"), 4)
+        elif not it["audited_at"]:
+            group_rank = 1
+            sev_r = 99
+        else:
+            group_rank = 2
+            sev_r = 99
+        return (group_rank, sev_r, -f_cnt, str(it["target_url"] or ""))
+
+    targets.sort(key=_sort_key)
+
+    total_targets = len(targets)
+    audited_cnt = sum(1 for t in targets if t["audited_at"])
+    with_findings_cnt = sum(1 for t in targets if int(t["finding_count"] or 0) > 0)
+    return {
+        "targets": targets,
+        "coverage": {
+            "total": total_targets,
+            "audited": audited_cnt,
+            "unaudited": max(0, total_targets - audited_cnt),
+            "with_findings": with_findings_cnt,
+            "last_audited_at": last_audited_at,
+            "by_kind": by_kind,
+        },
+    }

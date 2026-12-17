@@ -46,7 +46,7 @@ function findAncestorKeys(dir, routeId, pathAcc = []) {
   return null;
 }
 
-export function initTree({ onSelectRoute, onToast }) {
+export function initTree({ onSelectRoute, onDeleteRoutes, onToast }) {
   const container = document.getElementById("routeListContainer");
   const countBadge = document.getElementById("routeCountBadge");
   const searchEl = document.getElementById("routeSearch");
@@ -65,15 +65,55 @@ export function initTree({ onSelectRoute, onToast }) {
   const treeQuickActions = document.getElementById("treeQuickActions");
   const btnExpandAll = document.getElementById("btnTreeExpandAll");
   const btnCollapseAll = document.getElementById("btnTreeCollapseAll");
+  const btnRouteSelectMode = document.getElementById("btnRouteSelectMode");
+  const routeBulkBar = document.getElementById("routeBulkBar");
+  const chkRouteSelectAll = document.getElementById("chkRouteSelectAll");
+  const btnRouteDeleteSelected = document.getElementById("btnRouteDeleteSelected");
+  const btnRouteSelectDone = document.getElementById("btnRouteSelectDone");
 
   if (sortSelectEl) {
     sortSelectEl.value = state.filters.sortBy || "path";
   }
 
   const expandedDirs = new Map();
+  const selectedRouteIds = new Set();
+  let selectMode = false;
   let lastSiteForTree = "";
   let lastAutoExpandedRouteId = "";
   let currentTreeRoot = null;
+
+  function pruneSelectedRoutes() {
+    if (selectedRouteIds.size === 0) return;
+    const valid = new Set((state.routes || []).map((r) => r.id).filter(Boolean));
+    for (const id of Array.from(selectedRouteIds)) {
+      if (!valid.has(id)) selectedRouteIds.delete(id);
+    }
+  }
+
+  function syncBulkUI(filteredRoutes = null) {
+    const visible = Array.isArray(filteredRoutes)
+      ? filteredRoutes
+      : filterRoutes(state.routes, state.filters);
+    if (btnRouteSelectMode) {
+      btnRouteSelectMode.classList.toggle("active", selectMode);
+      btnRouteSelectMode.disabled = !state.siteId || (state.routes || []).length === 0;
+    }
+    if (routeBulkBar) {
+      routeBulkBar.classList.toggle("hidden", !selectMode || !state.siteId);
+    }
+    if (chkRouteSelectAll) {
+      const visibleIds = visible.map((r) => r.id).filter(Boolean);
+      chkRouteSelectAll.checked =
+        visibleIds.length > 0 && visibleIds.every((id) => selectedRouteIds.has(id));
+      chkRouteSelectAll.indeterminate =
+        !chkRouteSelectAll.checked && visibleIds.some((id) => selectedRouteIds.has(id));
+    }
+    if (btnRouteDeleteSelected) {
+      const cnt = selectedRouteIds.size;
+      btnRouteDeleteSelected.disabled = cnt === 0;
+      btnRouteDeleteSelected.textContent = `선택 삭제 (${cnt})`;
+    }
+  }
 
   function syncFilterChipsUI() {
     for (const c of document.querySelectorAll("[data-source]")) {
@@ -125,6 +165,20 @@ export function initTree({ onSelectRoute, onToast }) {
 
     const top = document.createElement("div");
     top.className = "route-top";
+    if (selectMode) {
+      const selChk = document.createElement("input");
+      selChk.type = "checkbox";
+      selChk.className = "route-select-chk";
+      selChk.checked = selectedRouteIds.has(r.id);
+      selChk.title = "삭제 대상 선택";
+      selChk.addEventListener("click", (ev) => ev.stopPropagation());
+      selChk.addEventListener("change", () => {
+        if (selChk.checked) selectedRouteIds.add(r.id);
+        else selectedRouteIds.delete(r.id);
+        syncBulkUI();
+      });
+      top.appendChild(selChk);
+    }
     top.appendChild(makeBadge(r.method, `m-${r.method}`));
 
     const routeMain = document.createElement("div");
@@ -272,6 +326,18 @@ export function initTree({ onSelectRoute, onToast }) {
       }
     });
     actionsWrap.append(copyBtn, openBtn, hideBtn);
+    if (onDeleteRoutes) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger-ghost btn-xs";
+      delBtn.textContent = "삭제";
+      delBtn.title = "경로 영구 삭제 (원본 캡처·JS는 유지)";
+      delBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onDeleteRoutes([r.id], `${r.method} ${r.path_template}`);
+      });
+      actionsWrap.appendChild(delBtn);
+    }
     top.appendChild(actionsWrap);
 
     row.appendChild(top);
@@ -339,6 +405,8 @@ export function initTree({ onSelectRoute, onToast }) {
   function render() {
     if (state.siteId !== lastSiteForTree) {
       expandedDirs.clear();
+      selectedRouteIds.clear();
+      selectMode = false;
       lastSiteForTree = state.siteId;
       lastAutoExpandedRouteId = "";
     }
@@ -347,6 +415,8 @@ export function initTree({ onSelectRoute, onToast }) {
     syncFilterChipsUI();
     container.textContent = "";
     const filtered = filterRoutes(state.routes, state.filters);
+    pruneSelectedRoutes();
+    syncBulkUI(filtered);
     countBadge.textContent = `${filtered.length}건`;
 
     if (!state.siteId) {
@@ -559,6 +629,42 @@ export function initTree({ onSelectRoute, onToast }) {
     sortSelectEl.addEventListener("change", () => {
       state.filters.sortBy = sortSelectEl.value;
       render();
+    });
+  }
+
+  if (btnRouteSelectMode) {
+    btnRouteSelectMode.addEventListener("click", () => {
+      selectMode = !selectMode;
+      if (!selectMode) selectedRouteIds.clear();
+      render();
+    });
+  }
+  if (btnRouteSelectDone) {
+    btnRouteSelectDone.addEventListener("click", () => {
+      selectMode = false;
+      selectedRouteIds.clear();
+      render();
+    });
+  }
+  if (chkRouteSelectAll) {
+    chkRouteSelectAll.addEventListener("change", () => {
+      const visible = filterRoutes(state.routes, state.filters);
+      if (chkRouteSelectAll.checked) {
+        for (const r of visible) {
+          if (r.id) selectedRouteIds.add(r.id);
+        }
+      } else {
+        for (const r of visible) {
+          if (r.id) selectedRouteIds.delete(r.id);
+        }
+      }
+      render();
+    });
+  }
+  if (btnRouteDeleteSelected) {
+    btnRouteDeleteSelected.addEventListener("click", async () => {
+      if (!onDeleteRoutes || selectedRouteIds.size === 0) return;
+      await onDeleteRoutes(Array.from(selectedRouteIds));
     });
   }
 

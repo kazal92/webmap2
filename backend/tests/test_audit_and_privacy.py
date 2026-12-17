@@ -567,3 +567,127 @@ def test_audit_triage_persistence_and_report_exclusion(client: TestClient) -> No
     assert "[확정]" in md
     assert "Verified unsanitized prop" in md
     assert "code_eval_sink" not in md
+
+
+def test_audit_targets_coverage_and_single_target_audit(client: TestClient) -> None:
+    """GET /audit exposes target coverage and POST /audit/target scans one target cleanly."""
+    sess = create_session(client, scope_origin="https://targets-audit.example.co.kr")
+
+    # 1. HTTP API record with missing security headers & CORS wildcard + PII in response
+    rrn = _make_valid_kr_rrn()
+    r_api = post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 1,
+            "url": "https://targets-audit.example.co.kr/api/me",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "response_headers": {"Access-Control-Allow-Origin": "*"},
+            "response_body": json.dumps({"rrn": rrn}),
+        },
+    )
+    site_id = r_api.json()["site_id"]
+    rec_api_id = r_api.json()["record_id"]
+
+    # 2. Clean HTTP API record (strict headers, no PII)
+    r_clean = post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 2,
+            "url": "https://targets-audit.example.co.kr/api/health",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "response_headers": {
+                "Content-Security-Policy": "default-src 'self'",
+                "Strict-Transport-Security": "max-age=31536000",
+                "X-Content-Type-Options": "nosniff",
+            },
+            "response_body": '{"ok":true}',
+        },
+    )
+    rec_clean_id = r_clean.json()["record_id"]
+
+    # 3. JS record with SAST sink + hardcoded AWS key secret
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    r_js = post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 3,
+            "url": "https://targets-audit.example.co.kr/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": f'const awsKey = "{fake_aws}";\nfunction f(el,x){{ el.innerHTML = x; }}\n',
+        },
+    )
+    rec_js_id = r_js.json()["record_id"]
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    # Before passive audit: targets exist as unaudited, records have empty audited_at
+    before_audit = client.get(f"/api/v1/chrome/sites/{site_id}/audit?project_id=default").json()
+    cov0 = before_audit["coverage"]
+    assert cov0["total"] == 4  # 3 records + 1 script
+    assert cov0["audited"] == 0
+    assert cov0["unaudited"] == 4
+
+    recs0 = client.get(f"/api/v1/chrome/sites/{site_id}/records?project_id=default").json()["records"]
+    assert all(r["audited_at"] == "" for r in recs0)
+
+    # Single-target audit on /api/me record only -> /api/me audited, others remain unaudited
+    t_res = client.post(
+        f"/api/v1/chrome/sites/{site_id}/audit/target?project_id=default",
+        headers=UI_SYNC_HEADERS,
+        json={"target_kind": "record", "target_id": rec_api_id},
+    )
+    assert t_res.status_code == 200
+    assert t_res.json()["coverage"]["audited"] == 1
+    assert t_res.json()["coverage"]["unaudited"] == 3
+
+    mid_audit = client.get(f"/api/v1/chrome/sites/{site_id}/audit?project_id=default").json()
+    by_tgt = {(t["target_kind"], t["target_id"]): t for t in mid_audit["targets"]}
+    assert by_tgt[("record", rec_api_id)]["audit_status"] == "findings"
+    assert by_tgt[("record", rec_api_id)]["finding_count"] >= 1
+    assert by_tgt[("record", rec_clean_id)]["audit_status"] == "unaudited"
+
+    # Single-target audit on JS record with linked_script_id -> scans both record & script
+    js_rec_row = next(r for r in recs0 if r["id"] == rec_js_id)
+    assert js_rec_row["script_id"]
+    t_js = client.post(
+        f"/api/v1/chrome/sites/{site_id}/audit/target?project_id=default",
+        headers=UI_SYNC_HEADERS,
+        json={
+            "target_kind": "record",
+            "target_id": rec_js_id,
+            "linked_script_id": js_rec_row["script_id"],
+        },
+    )
+    assert t_js.status_code == 200
+    assert t_js.json()["coverage"]["audited"] == 3
+
+    recs_after = client.get(f"/api/v1/chrome/sites/{site_id}/records?project_id=default").json()["records"]
+    by_rec_id = {r["id"]: r for r in recs_after}
+    assert by_rec_id[rec_api_id]["audited_at"] != ""
+    assert by_rec_id[rec_js_id]["audited_at"] != ""
+    assert by_rec_id[rec_clean_id]["audited_at"] == ""
+
+    # Full site audit stamps remaining clean record -> all 4 targets audited
+    full_res = client.post(
+        f"/api/v1/chrome/sites/{site_id}/audit/run?project_id=default",
+        headers=UI_SYNC_HEADERS,
+    )
+    assert full_res.status_code == 200
+    assert full_res.json()["coverage"]["audited"] == 4
+    assert full_res.json()["coverage"]["unaudited"] == 0
+
+    # Invalid target_kind -> 400
+    bad_res = client.post(
+        f"/api/v1/chrome/sites/{site_id}/audit/target?project_id=default",
+        headers=UI_SYNC_HEADERS,
+        json={"target_kind": "invalid", "target_id": "x"},
+    )
+    assert bad_res.status_code == 400

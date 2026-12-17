@@ -170,7 +170,14 @@
           <button id="btnTreeExpandAll" type="button" class="btn btn-ghost btn-xs" title="모든 폴더 펼치기">펼침</button>
           <button id="btnTreeCollapseAll" type="button" class="btn btn-ghost btn-xs" title="모든 폴더 접기">접음</button>
         </div>
+        <button id="btnRouteSelectMode" type="button" class="btn btn-ghost btn-xs" title="다중 선택 삭제 모드">선택</button>
         <span id="routeCountBadge" class="count-badge">0건</span>
+      </div>
+
+      <div id="routeBulkBar" class="route-bulk-bar hidden">
+        <label class="toggle-label"><input type="checkbox" id="chkRouteSelectAll" /> 표시 전체</label>
+        <button id="btnRouteDeleteSelected" type="button" class="btn btn-danger-ghost btn-xs" disabled>선택 삭제 (0)</button>
+        <button id="btnRouteSelectDone" type="button" class="btn btn-ghost btn-xs">완료</button>
       </div>
 
       <div id="routeListContainer" class="route-list" tabindex="0"></div>

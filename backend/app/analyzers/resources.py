@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 STATIC_ASSET_EXTENSIONS: frozenset[str] = frozenset(
@@ -103,3 +104,32 @@ def is_vendor_script(url: str, content: str = "") -> bool:
         if _VENDOR_HEADER_RE.search(head):
             return True
     return False
+
+
+_STATIC_JS_PATH_RE = re.compile(r"\.(?:js|mjs|cjs)$", re.IGNORECASE)
+_JS_CACHE_BUSTER_PARAMS: frozenset[str] = frozenset(
+    {"v", "ver", "version", "t", "ts", "_", "hash", "cb", "cache", "bust"}
+)
+
+
+def is_pure_static_js_route(
+    method: str,
+    path_template: str,
+    params: dict[str, Any] | None = None,
+) -> bool:
+    """Return True for plain GET static JS bundles without meaningful query/body parameters."""
+    if (method or "GET").upper() != "GET":
+        return False
+    clean_path = (path_template or "").split("?", 1)[0].split("#", 1)[0].strip()
+    if not _STATIC_JS_PATH_RE.search(clean_path):
+        return False
+    if isinstance(params, dict):
+        for bucket in ("query", "body", "form", "js"):
+            vals = params.get(bucket, [])
+            if not isinstance(vals, list):
+                continue
+            for raw_key in vals:
+                key = str(raw_key or "").strip().lower()
+                if key and key not in _JS_CACHE_BUSTER_PARAMS:
+                    return False
+    return True

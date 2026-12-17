@@ -13,9 +13,20 @@ function shortPagePath(pg, multiOrigin) {
   }
 }
 
-export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggleAllSites }) {
+export function initPages({
+  onOpenRoute,
+  onRenamePage,
+  onExportMenuCsv,
+  onToggleAllSites,
+  onDeletePages,
+  onClearSitePages,
+  onUpdatePageRouteTrigger,
+  onDeletePageRoute,
+}) {
   const panel = document.getElementById("tabPages");
   const collapsedGroups = new Set();
+  const selectedPageIds = new Set();
+  let lastSiteId = "";
   let toolbarHost = null;
   let bodyHost = null;
   let searchInput = null;
@@ -24,7 +35,18 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
   let onlyApiChk = null;
   let originBadgeHost = null;
   let statSpan = null;
+  let btnDeleteSelectedPages = null;
+  let btnClearPages = null;
   let editingPageId = "";
+  let editingLinkId = "";
+
+  function prunePageSelection() {
+    if (selectedPageIds.size === 0) return;
+    const valid = new Set((state.pages || []).map((p) => p.id).filter(Boolean));
+    for (const id of Array.from(selectedPageIds)) {
+      if (!valid.has(id)) selectedPageIds.delete(id);
+    }
+  }
 
   function ensureShell() {
     if (toolbarHost && panel.contains(toolbarHost)) return;
@@ -88,6 +110,25 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
       if (onExportMenuCsv) onExportMenuCsv();
     });
 
+    btnDeleteSelectedPages = document.createElement("button");
+    btnDeleteSelectedPages.type = "button";
+    btnDeleteSelectedPages.className = "btn btn-danger-ghost btn-sm";
+    btnDeleteSelectedPages.textContent = "선택 삭제";
+    btnDeleteSelectedPages.addEventListener("click", async () => {
+      if (!onDeletePages || selectedPageIds.size === 0) return;
+      const ids = Array.from(selectedPageIds);
+      await onDeletePages(ids, `${ids.length}개 화면`);
+    });
+
+    btnClearPages = document.createElement("button");
+    btnClearPages.type = "button";
+    btnClearPages.className = "btn btn-danger-ghost btn-sm";
+    btnClearPages.textContent = "화면맵 비우기";
+    btnClearPages.title = "현재 대상 Origin의 화면 · 메뉴 매핑을 모두 삭제합니다";
+    btnClearPages.addEventListener("click", async () => {
+      if (onClearSitePages) await onClearSitePages();
+    });
+
     toolbarHost.append(
       searchInput,
       allSitesLabel,
@@ -95,7 +136,9 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
       onlyApiLabel,
       originBadgeHost,
       statSpan,
-      csvBtn
+      csvBtn,
+      btnDeleteSelectedPages,
+      btnClearPages
     );
     bodyHost = document.createElement("div");
     panel.append(toolbarHost, bodyHost);
@@ -111,6 +154,13 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
     hideCommonChk.checked = Boolean(state.pageHideCommonApis);
     if (onlyApiChk) onlyApiChk.checked = Boolean(state.pageOnlyWithApis);
     statSpan.textContent = `화면 · 메뉴 ${state.pages.length}개`;
+    if (btnDeleteSelectedPages) {
+      btnDeleteSelectedPages.classList.toggle("hidden", selectedPageIds.size === 0);
+      btnDeleteSelectedPages.textContent = `선택 삭제 (${selectedPageIds.size})`;
+    }
+    if (btnClearPages) {
+      btnClearPages.classList.toggle("hidden", state.pages.length === 0);
+    }
 
     originBadgeHost.textContent = "";
     if (!state.pagesAllSites) {
@@ -144,11 +194,24 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
     row.addEventListener("click", () => {
       state.selectedPageId = pg.id;
       editingPageId = "";
+      editingLinkId = "";
       renderBodyOnly();
     });
 
     const head = document.createElement("div");
     head.className = "page-row-head";
+
+    const selChk = document.createElement("input");
+    selChk.type = "checkbox";
+    selChk.style.flexShrink = "0";
+    selChk.checked = selectedPageIds.has(pg.id);
+    selChk.title = "삭제할 화면 선택";
+    selChk.addEventListener("click", (ev) => ev.stopPropagation());
+    selChk.addEventListener("change", () => {
+      if (selChk.checked) selectedPageIds.add(pg.id);
+      else selectedPageIds.delete(pg.id);
+      syncToolbar();
+    });
 
     const titleEl = document.createElement("span");
     titleEl.className = "page-title-txt";
@@ -170,7 +233,7 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
     apiB.textContent = `API ${routeCnt}`;
     badges.appendChild(apiB);
 
-    head.append(titleEl, badges);
+    head.append(selChk, titleEl, badges);
 
     const pathEl = document.createElement("div");
     pathEl.className = "page-path-txt";
@@ -404,6 +467,16 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
           renderBodyOnly();
         });
         headRight.append(visitB, renameBtn);
+        if (onDeletePages) {
+          const delPageBtn = document.createElement("button");
+          delPageBtn.type = "button";
+          delPageBtn.className = "btn btn-danger-ghost btn-sm";
+          delPageBtn.textContent = "화면 삭제";
+          delPageBtn.addEventListener("click", () => {
+            onDeletePages([activePage.id], activePage.display_name || activePage.page_path);
+          });
+          headRight.appendChild(delPageBtn);
+        }
         head.appendChild(headRight);
       }
       headCard.appendChild(head);
@@ -450,9 +523,69 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
 
           const line1 = document.createElement("div");
           line1.className = "route-top";
-          const trig = document.createElement("span");
-          trig.className = "trigger-badge";
-          trig.textContent = r.trigger_label || "페이지 로드";
+          if (editingLinkId === r.id) {
+            const trigForm = document.createElement("form");
+            trigForm.className = "inline-rename-form";
+            trigForm.style.display = "inline-flex";
+            trigForm.style.gap = "4px";
+            trigForm.style.alignItems = "center";
+
+            const trigInp = document.createElement("input");
+            trigInp.type = "text";
+            trigInp.className = "search-input";
+            trigInp.style.width = "160px";
+            trigInp.style.padding = "2px 6px";
+            trigInp.style.fontSize = "11px";
+            trigInp.maxLength = 80;
+            trigInp.value = r.trigger_label || "페이지 로드";
+
+            const trigSave = document.createElement("button");
+            trigSave.type = "submit";
+            trigSave.className = "btn btn-primary btn-xs";
+            trigSave.textContent = "저장";
+
+            const trigCancel = document.createElement("button");
+            trigCancel.type = "button";
+            trigCancel.className = "btn btn-ghost btn-xs";
+            trigCancel.textContent = "취소";
+            trigCancel.addEventListener("click", () => {
+              editingLinkId = "";
+              renderBodyOnly();
+            });
+
+            trigInp.addEventListener("keydown", (ev) => {
+              if (ev.key === "Escape") {
+                ev.preventDefault();
+                editingLinkId = "";
+                renderBodyOnly();
+              }
+            });
+            trigForm.addEventListener("submit", async (ev) => {
+              ev.preventDefault();
+              const nextLbl = trigInp.value.trim();
+              editingLinkId = "";
+              if (onUpdatePageRouteTrigger) await onUpdatePageRouteTrigger(r.id, nextLbl);
+            });
+            trigForm.append(trigInp, trigSave, trigCancel);
+            line1.appendChild(trigForm);
+            requestAnimationFrame(() => {
+              trigInp.focus();
+              trigInp.select();
+            });
+          } else {
+            const trig = document.createElement("span");
+            trig.className = "trigger-badge";
+            trig.textContent = r.trigger_label || "페이지 로드";
+            if (onUpdatePageRouteTrigger) {
+              trig.style.cursor = "pointer";
+              trig.title = "클릭하여 액션 라벨 수정";
+              trig.addEventListener("click", () => {
+                editingLinkId = r.id;
+                renderBodyOnly();
+              });
+            }
+            line1.appendChild(trig);
+          }
           const mB = document.createElement("span");
           mB.className = `badge m-${r.method}`;
           mB.textContent = r.method;
@@ -460,7 +593,7 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
           pTxt.className = "route-path";
           pTxt.textContent = r.path_template;
           pTxt.title = `${r.route_origin}${r.path_template}`;
-          line1.append(trig, mB, pTxt);
+          line1.append(mB, pTxt);
 
           const line2 = document.createElement("div");
           line2.className = "page-api-meta";
@@ -504,6 +637,25 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
 
           left.append(line1, line2);
 
+          const rowActions = document.createElement("div");
+          rowActions.style.display = "inline-flex";
+          rowActions.style.alignItems = "center";
+          rowActions.style.gap = "4px";
+          rowActions.style.flexShrink = "0";
+
+          if (onUpdatePageRouteTrigger && editingLinkId !== r.id) {
+            const editTrigBtn = document.createElement("button");
+            editTrigBtn.type = "button";
+            editTrigBtn.className = "btn btn-ghost btn-xs";
+            editTrigBtn.textContent = "수정";
+            editTrigBtn.title = "액션 라벨 수정";
+            editTrigBtn.addEventListener("click", () => {
+              editingLinkId = r.id;
+              renderBodyOnly();
+            });
+            rowActions.appendChild(editTrigBtn);
+          }
+
           const openBtn = document.createElement("button");
           openBtn.type = "button";
           openBtn.className = "btn btn-ghost btn-sm";
@@ -511,8 +663,21 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
           openBtn.addEventListener("click", () => {
             if (onOpenRoute) onOpenRoute({ route_id: r.route_id, site_id: r.route_site_id });
           });
+          rowActions.appendChild(openBtn);
 
-          row.append(left, openBtn);
+          if (onDeletePageRoute) {
+            const delLinkBtn = document.createElement("button");
+            delLinkBtn.type = "button";
+            delLinkBtn.className = "btn btn-danger-ghost btn-xs";
+            delLinkBtn.textContent = "×";
+            delLinkBtn.title = "이 화면에서 잘못 연결된 API 항목 제거";
+            delLinkBtn.addEventListener("click", () => {
+              onDeletePageRoute(r.id, r.path_template);
+            });
+            rowActions.appendChild(delLinkBtn);
+          }
+
+          row.append(left, rowActions);
           apiCard.appendChild(row);
         }
       }
@@ -542,6 +707,13 @@ export function initPages({ onOpenRoute, onRenamePage, onExportMenuCsv, onToggle
   }
 
   function render() {
+    if (state.siteId !== lastSiteId) {
+      lastSiteId = state.siteId;
+      selectedPageIds.clear();
+      editingPageId = "";
+      editingLinkId = "";
+    }
+    prunePageSelection();
     ensureShell();
     syncToolbar();
     renderBodyOnly();

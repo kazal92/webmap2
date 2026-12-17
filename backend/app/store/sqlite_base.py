@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS chrome_records (
     started_at TEXT NOT NULL,
     duration_ms REAL NOT NULL DEFAULT 0,
     dedupe_key TEXT NOT NULL,
+    audited_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS chrome_scripts (
     analysis_limited INTEGER NOT NULL DEFAULT 0,
     analysis_json TEXT NOT NULL DEFAULT '{}',
     error_text TEXT NOT NULL DEFAULT '',
+    audited_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(site_id, url, sha256)
@@ -154,6 +156,7 @@ CREATE TABLE IF NOT EXISTS chrome_sourcemap_sources (
     has_content INTEGER NOT NULL DEFAULT 0,
     content TEXT NOT NULL DEFAULT '',
     size_bytes INTEGER NOT NULL DEFAULT 0,
+    audited_at TEXT NOT NULL DEFAULT '',
     UNIQUE(sourcemap_id, source_path)
 );
 
@@ -289,15 +292,87 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     if "has_page" not in cols:
         conn.execute("ALTER TABLE chrome_routes ADD COLUMN has_page INTEGER NOT NULL DEFAULT 0")
     rec_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_records)").fetchall()}
-    for col_name in ("page_url", "menu_name", "trigger_label"):
+    for col_name in ("page_url", "menu_name", "trigger_label", "audited_at"):
         if col_name not in rec_cols:
             conn.execute(f"ALTER TABLE chrome_records ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+    sc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_scripts)").fetchall()}
+    if "audited_at" not in sc_cols:
+        conn.execute("ALTER TABLE chrome_scripts ADD COLUMN audited_at TEXT NOT NULL DEFAULT ''")
+    sm_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_sourcemap_sources)").fetchall()}
+    if "audited_at" not in sm_cols:
+        conn.execute("ALTER TABLE chrome_sourcemap_sources ADD COLUMN audited_at TEXT NOT NULL DEFAULT ''")
+    _backfill_audited_at(conn)
     _backfill_visited_pages_to_routes(conn)
     conn.execute(
         "INSERT OR REPLACE INTO project_meta(key, value) VALUES ('schema_version', ?)",
         (str(SCHEMA_VERSION),),
     )
     conn.commit()
+
+
+def _backfill_audited_at(conn: sqlite3.Connection) -> None:
+    """Populate audited_at for existing targets that already have passive audit findings."""
+    conn.execute(
+        """
+        UPDATE chrome_records
+        SET audited_at = COALESCE(
+            (SELECT MAX(f.created_at) FROM chrome_audit_findings f
+             WHERE f.site_id = chrome_records.site_id
+               AND f.target_kind = 'record'
+               AND f.target_id = chrome_records.id
+               AND f.category != 'sast'),
+            ''
+        )
+        WHERE audited_at = ''
+          AND EXISTS (
+              SELECT 1 FROM chrome_audit_findings f
+              WHERE f.site_id = chrome_records.site_id
+                AND f.target_kind = 'record'
+                AND f.target_id = chrome_records.id
+                AND f.category != 'sast'
+          )
+        """
+    )
+    conn.execute(
+        """
+        UPDATE chrome_scripts
+        SET audited_at = COALESCE(
+            (SELECT MAX(f.created_at) FROM chrome_audit_findings f
+             WHERE f.site_id = chrome_scripts.site_id
+               AND f.target_kind = 'script'
+               AND f.target_id = chrome_scripts.id
+               AND f.category != 'sast'),
+            ''
+        )
+        WHERE audited_at = ''
+          AND EXISTS (
+              SELECT 1 FROM chrome_audit_findings f
+              WHERE f.site_id = chrome_scripts.site_id
+                AND f.target_kind = 'script'
+                AND f.target_id = chrome_scripts.id
+                AND f.category != 'sast'
+          )
+        """
+    )
+    conn.execute(
+        """
+        UPDATE chrome_sourcemap_sources
+        SET audited_at = COALESCE(
+            (SELECT MAX(f.created_at) FROM chrome_audit_findings f
+             WHERE f.target_kind = 'sourcemap_source'
+               AND f.target_id = chrome_sourcemap_sources.id
+               AND f.category != 'sast'),
+            ''
+        )
+        WHERE audited_at = ''
+          AND EXISTS (
+              SELECT 1 FROM chrome_audit_findings f
+              WHERE f.target_kind = 'sourcemap_source'
+                AND f.target_id = chrome_sourcemap_sources.id
+                AND f.category != 'sast'
+          )
+        """
+    )
 
 
 def _backfill_visited_pages_to_routes(conn: sqlite3.Connection) -> None:

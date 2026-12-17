@@ -1400,3 +1400,55 @@ test("filterCaptureRecords folds duplicate JS assets and orders multi-session re
     ["api-2", "js-new", "api-1", "js-mid", "js-old"]
   );
 });
+
+test("filterAuditTargets, target-filtered findings, and audit column sorting work cleanly", async () => {
+  const {
+    filterAuditFindings,
+    filterAuditTargets,
+    filterCaptureRecords,
+    buildRecordAuditMap,
+  } = await loadFormatModule();
+
+  const findings = [
+    { id: "f1", category: "sast", severity: "high", triage_status: "open", target_kind: "script", target_id: "s1", target_url: "https://ex/app.js", title: "XSS" },
+    { id: "f2", category: "cors", severity: "medium", triage_status: "open", target_kind: "record", target_id: "r1", target_url: "https://ex/api/me", title: "Wildcard CORS" },
+  ];
+  assert.deepEqual(
+    filterAuditFindings(findings, { targetKind: "script", targetId: "s1" }).map((f) => f.id),
+    ["f1"]
+  );
+
+  const targets = [
+    { target_kind: "record", target_id: "r1", label: "GET /api/me", target_url: "https://ex/api/me", audited_at: "2026-12-17T01:00:00Z", audit_status: "findings", finding_count: 1, is_vendor: false },
+    { target_kind: "record", target_id: "r2", label: "GET /api/health", target_url: "https://ex/api/health", audited_at: "2026-12-17T01:00:00Z", audit_status: "clean", finding_count: 0, is_vendor: false },
+    { target_kind: "script", target_id: "s1", label: "/app.js", target_url: "https://ex/app.js", audited_at: "", audit_status: "unaudited", finding_count: 0, is_vendor: false },
+    { target_kind: "script", target_id: "s2", label: "/vendor.js", target_url: "https://ex/vendor.js", audited_at: "", audit_status: "unaudited", finding_count: 0, is_vendor: true },
+  ];
+  assert.deepEqual(
+    filterAuditTargets(targets, { status: "unaudited", includeVendor: false }).map((t) => t.target_id),
+    ["s1"]
+  );
+  assert.deepEqual(
+    filterAuditTargets(targets, { kind: "record", status: "findings" }).map((t) => t.target_id),
+    ["r1"]
+  );
+  assert.deepEqual(
+    filterAuditTargets(targets, { includeVendor: true, search: "vendor" }).map((t) => t.target_id),
+    ["s2"]
+  );
+
+  const capRecs = [
+    { id: "r2", seq: 1, method: "GET", path: "/api/health", audited_at: "2026-12-17T01:00:00Z" },
+    { id: "r3", seq: 2, method: "GET", path: "/api/new", audited_at: "" },
+    { id: "r1", seq: 3, method: "GET", path: "/api/me", audited_at: "2026-12-17T01:00:00Z" },
+  ];
+  const auditMap = buildRecordAuditMap(capRecs, findings);
+  assert.deepEqual(
+    filterCaptureRecords(capRecs, { sortKey: "audit", order: "desc", auditMap }).map((r) => r.id),
+    ["r1", "r2", "r3"]
+  );
+  assert.deepEqual(
+    filterCaptureRecords(capRecs, { sortKey: "audit", order: "asc", auditMap }).map((r) => r.id),
+    ["r3", "r2", "r1"]
+  );
+});

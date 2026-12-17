@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from backend.app.store.sqlite_base import SCHEMA_VERSION, open_db
 from backend.tests.conftest import (
     UI_REVIEW_HEADERS,
+    UI_SYNC_HEADERS,
     create_session,
     post_capture_record,
 )
@@ -522,3 +523,111 @@ def test_pages_per_origin_isolation_and_api_caller_fallback(client: TestClient) 
         "https://www.example.co.kr",
         "https://admin.example.co.kr",
     }
+
+
+def test_menu_map_edit_triggers_and_delete_pages_and_links(client: TestClient) -> None:
+    """Menu map supports editing trigger labels, removing individual API links, and deleting screens."""
+    sess = create_session(client, scope_origin="https://menu.example.com", include_subdomains=True)
+
+    # 1. Create two SPA pages via page-meta + two API links on page 1
+    m1 = client.post(
+        f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+        headers={"X-WebMap-Browser-Token": sess["browser_token"]},
+        json={
+            "page_url": "https://menu.example.com/spa/users",
+            "page_title": "사용자",
+            "menu_name": "관리 > 사용자",
+            "is_navigation": True,
+        },
+    )
+    assert m1.status_code == 200
+    site_id = m1.json()["site_id"]
+
+    m2 = client.post(
+        f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+        headers={"X-WebMap-Browser-Token": sess["browser_token"]},
+        json={
+            "page_url": "https://menu.example.com/spa/noise",
+            "page_title": "오탐 메뉴",
+            "menu_name": "오탐",
+            "is_navigation": True,
+        },
+    )
+    assert m2.status_code == 200
+
+    for path_part, lbl in (("/api/users/list", "조회 버튼"), ("/api/users/noise", "잘못 찍힌 액션")):
+        assert (
+            post_capture_record(
+                client,
+                sess,
+                {
+                    "url": f"https://menu.example.com{path_part}",
+                    "method": "GET",
+                    "status": 200,
+                    "mime_type": "application/json",
+                    "resource_type": "Fetch",
+                    "page_context": {
+                        "page_url": "https://menu.example.com/spa/users",
+                        "menu_name": "관리 > 사용자",
+                        "trigger_label": lbl,
+                    },
+                },
+            ).status_code
+            == 200
+        )
+
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    pages = client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"]
+    users_pg = next(p for p in pages if p["page_path"] == "/spa/users")
+    noise_pg = next(p for p in pages if p["page_path"] == "/spa/noise")
+    list_link = next(r for r in users_pg["routes"] if r["path_template"] == "/api/users/list")
+    noise_link = next(r for r in users_pg["routes"] if r["path_template"] == "/api/users/noise")
+
+    # 2. Edit trigger_label on page-route link
+    patch_trig = client.patch(
+        f"/api/v1/chrome/page-routes/{list_link['id']}?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"trigger_label": "사용자 목록 조회"},
+    )
+    assert patch_trig.status_code == 200
+    assert patch_trig.json()["link"]["trigger_label"] == "사용자 목록 조회"
+
+    # 3. Delete noisy API link from /spa/users
+    del_link = client.delete(
+        f"/api/v1/chrome/page-routes/{noise_link['id']}?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+    )
+    assert del_link.status_code == 200
+
+    pages_after_link = client.get(
+        f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false"
+    ).json()["pages"]
+    users_pg_after = next(p for p in pages_after_link if p["page_path"] == "/spa/users")
+    assert [r["path_template"] for r in users_pg_after["routes"]] == ["/api/users/list"]
+    assert users_pg_after["routes"][0]["trigger_label"] == "사용자 목록 조회"
+
+    # 4. Delete noisy SPA page (/spa/noise) -> removes page and clears orphan SPA route from Inspector
+    del_noise = client.delete(
+        f"/api/v1/chrome/pages/{noise_pg['id']}?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+    )
+    assert del_noise.status_code == 200
+    assert del_noise.json()["deleted_pages"] == 1
+
+    routes_after_del = {
+        r["path_template"]
+        for r in client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    }
+    assert "/spa/noise" not in routes_after_del
+    assert "/spa/users" in routes_after_del
+
+    # 5. Clear remaining site pages via DELETE /sites/{site_id}/pages
+    clr_pages = client.delete(
+        f"/api/v1/chrome/sites/{site_id}/pages?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+    )
+    assert clr_pages.status_code == 200
+    assert clr_pages.json()["deleted_pages"] == 1
+    assert client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"] == []
+
