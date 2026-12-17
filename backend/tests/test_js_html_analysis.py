@@ -10,6 +10,7 @@ from backend.app.analyzers.route_catalog import extract_http_params, is_noise_ta
 from backend.tests.conftest import (
     UI_REVIEW_HEADERS,
     UI_SYNC_HEADERS,
+    VALID_EXT_ORIGIN,
     create_session,
     post_capture_record,
 )
@@ -1180,6 +1181,145 @@ def test_round4_legacy_events_ssr_hydration_and_modern_clients(client: TestClien
     assert ("POST", "/CubeCEO/login/loginCheckProc") in app_keys
     assert ("POST", "/v1/orders") in api_keys
     assert ("GET", "/v2/internal") in api_keys
+
+
+def test_round5_template_concrete_merge_and_screen_route_filtering(client: TestClient):
+    """Merge /{lang}/... and /ko/... into one row, propagate SPA visited state, protect reserved segments, and tag ROUTE."""
+    bundle_js = r"""
+    const routes = [
+      {
+        path: "/:lang",
+        children: [
+          { path: "traveler/refund-methods" },
+          { path: "company/about" },
+        ],
+      },
+    ];
+    const links = [
+      "https://www.example.com/ko/traveler/refund-methods",
+      "https://www.example.com/en/traveler/refund-methods",
+      "https://www.example.com/ko/company/about",
+    ];
+    function apiTest() {
+      fetch("/v1/users/me");
+      fetch("/v1/users/admin");
+      fetch(`/v1/users/${userId}`);
+    }
+    """
+    sess = create_session(client, scope_origin="https://www.example.com", include_subdomains=True)
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://www.example.com/assets/index.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": bundle_js,
+        },
+    )
+    # Simulate visiting /ko/traveler/refund-methods as an SPA route (no HTTP document fetch)
+    pm_resp = client.post(
+        f"/api/v1/chrome/capture/{sess['id']}/page-meta",
+        headers={
+            "Origin": VALID_EXT_ORIGIN,
+            "X-WebMap-Browser-Token": sess["browser_token"],
+        },
+        json={
+            "page_url": "https://www.example.com/ko/traveler/refund-methods",
+            "menu_name": "Tourist > 환급 절차 안내",
+            "is_navigation": True,
+        },
+    )
+    assert pm_resp.status_code == 200
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    sites = {s["origin"]: s for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    site_id = sites["https://www.example.com"]["id"]
+    routes = client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    paths = [r["path_template"] for r in routes]
+
+    # 1. /{lang}/... collapses /ko/... and /en/... into a single template row
+    assert "/{lang}/traveler/refund-methods" in paths
+    assert "/ko/traveler/refund-methods" not in paths
+    assert "/en/traveler/refund-methods" not in paths
+    assert "/{lang}/company/about" in paths
+    assert "/ko/company/about" not in paths
+
+    refund_route = next(r for r in routes if r["path_template"] == "/{lang}/traveler/refund-methods")
+    assert "ROUTE" in refund_route["tags"]
+    assert refund_route["has_page"] is True
+    assert refund_route["sample_path"] == "/ko/traveler/refund-methods"
+    assert refund_route["matched_paths"] == [
+        "/en/traveler/refund-methods",
+        "/ko/traveler/refund-methods",
+    ]
+    assert refund_route["menu_name"] == "Tourist > 환급 절차 안내"
+    assert "UNINVOKED" not in refund_route["auto_tags"]
+    assert "UNINVOKED" not in refund_route["tags"]
+
+    # Unvisited /{lang}/company/about still keeps ROUTE + UNINVOKED until visited
+    about_route = next(r for r in routes if r["path_template"] == "/{lang}/company/about")
+    assert "ROUTE" in about_route["tags"]
+    assert about_route["has_page"] is False
+    assert "UNINVOKED" in about_route["auto_tags"]
+
+    # 2. Reserved segments (/me, /admin) MUST NOT collapse into /v1/users/{userId}
+    assert "/v1/users/{userId}" in paths
+    assert "/v1/users/me" in paths
+    assert "/v1/users/admin" in paths
+
+    # 3. Search by concrete /ko/... path still matches the merged template row
+    searched = client.get(
+        f"/api/v1/chrome/sites/{site_id}/routes?project_id=default&search=/ko/traveler/refund-methods"
+    ).json()["routes"]
+    assert [r["path_template"] for r in searched] == ["/{lang}/traveler/refund-methods"]
+
+    # 4. source=route_only returns ROUTE/SPA screen routes without API endpoints
+    route_only = client.get(
+        f"/api/v1/chrome/sites/{site_id}/routes?project_id=default&source=route_only"
+    ).json()["routes"]
+    ro_paths = {r["path_template"] for r in route_only}
+    assert {"/{lang}/traveler/refund-methods", "/{lang}/company/about"}.issubset(ro_paths)
+    assert "/v1/users/me" not in ro_paths
+
+    # 5. Detail endpoint returns merged locations, matched_paths, and spa_page
+    detail = client.get(
+        f"/api/v1/chrome/sites/{site_id}/routes/{refund_route['id']}?project_id=default"
+    ).json()
+    assert detail["route"]["has_page"] is True
+    assert detail["route"]["sample_path"] == "/ko/traveler/refund-methods"
+    assert len(detail["locations"]) >= 3
+    assert detail["spa_page"] is not None
+    assert detail["spa_page"]["page_path"] == "/ko/traveler/refund-methods"
+
+    # 6. Hiding/restoring merged template cascades to concrete siblings so /ko/... doesn't pop back out
+    hide_resp = client.patch(
+        f"/api/v1/chrome/sites/{site_id}/routes/{refund_route['id']}/hidden?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"hidden": True},
+    )
+    assert hide_resp.status_code == 200
+    after_hide_paths = {
+        r["path_template"]
+        for r in client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    }
+    assert "/{lang}/traveler/refund-methods" not in after_hide_paths
+    assert "/ko/traveler/refund-methods" not in after_hide_paths
+    assert "/en/traveler/refund-methods" not in after_hide_paths
+
+    unhide_resp = client.patch(
+        f"/api/v1/chrome/sites/{site_id}/routes/{refund_route['id']}/hidden?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={"hidden": False},
+    )
+    assert unhide_resp.status_code == 200
+    after_unhide = client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    restored = next(r for r in after_unhide if r["path_template"] == "/{lang}/traveler/refund-methods")
+    assert restored["has_page"] is True
+    assert restored["matched_paths"] == ["/en/traveler/refund-methods", "/ko/traveler/refund-methods"]
+    assert "UNINVOKED" not in restored["tags"]
+
 
 
 

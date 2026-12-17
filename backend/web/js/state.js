@@ -80,6 +80,7 @@ export const state = {
     method: "ALL",
     search: "",
     hideVendor: true,
+    hideRoutes: false,
     includeHidden: false,
     triageTag: "all",
     reviewStatus: "all",

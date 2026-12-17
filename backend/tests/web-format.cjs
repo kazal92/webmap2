@@ -1237,3 +1237,76 @@ test("detectHttpBodyFormat formats JSON, form-urlencoded, HTML, CSS, and JS bodi
   assert.equal(cssRes.kind, "css");
   assert.ok(cssRes.formattedText.includes("color: red;"));
 });
+
+test("filterRoutes supports route_only, hideRoutes, and search matching merged matched_paths", async () => {
+  const { filterRoutes, buildRoutesSignature } = await loadFormatModule();
+  const routes = [
+    {
+      id: "r-lang",
+      method: "GET",
+      path_template: "/{lang}/traveler/refund-methods",
+      sample_path: "/ko/traveler/refund-methods",
+      matched_paths: ["/ko/traveler/refund-methods", "/en/traveler/refund-methods"],
+      has_http: false,
+      has_call: false,
+      has_template: false,
+      has_form: false,
+      has_string: true,
+      has_page: true,
+      tags: ["ROUTE"],
+      auto_tags: [],
+      manual_tags: [],
+    },
+    {
+      id: "r-api",
+      method: "POST",
+      path_template: "/v1/admin/export",
+      has_http: false,
+      has_call: true,
+      has_template: false,
+      has_form: false,
+      has_string: false,
+      has_page: false,
+      tags: ["ADMIN", "UNINVOKED"],
+      auto_tags: ["ADMIN", "UNINVOKED"],
+      manual_tags: [],
+    },
+  ];
+
+  assert.deepEqual(
+    filterRoutes(routes, { source: "route_only" }).map((r) => r.id),
+    ["r-lang"]
+  );
+  assert.deepEqual(
+    filterRoutes(routes, { hideRoutes: true }).map((r) => r.id),
+    ["r-api"]
+  );
+  assert.deepEqual(
+    filterRoutes(routes, { search: "/ko/traveler/refund-methods" }).map((r) => r.id),
+    ["r-lang"]
+  );
+  assert.notEqual(
+    buildRoutesSignature([routes[0]]),
+    buildRoutesSignature([{ ...routes[0], matched_paths: ["/ko/traveler/refund-methods"] }])
+  );
+});
+
+test("prettyFormatCode anchorOffsets locates exact minified target call line for context preview", async () => {
+  const prettyPath = path.resolve(__dirname, "../web/js/pretty_core.js");
+  const { prettyFormatCode } = await import(pathToFileURL(prettyPath).href);
+
+  const snippetWin =
+    'function a(){const x=1;return x;}function b(l,L){return mn.post(l+"v1/front/captcha/verify-captcha",{captcha:L},{withCredentials:!0});}const tail=true;';
+  const targetCall = 'mn.post(l+"v1/front/captcha/verify-captcha",{captcha:L},{withCredentials:!0})';
+  const relStart = snippetWin.indexOf(targetCall);
+  const relEnd = relStart + targetCall.length;
+
+  const formatted = prettyFormatCode(snippetWin, "javascript", { anchorOffsets: [relStart, relEnd] });
+  assert.ok(formatted.lineCount > 5);
+  assert.equal(formatted.mappedOffsets.length, 2);
+
+  const mappedStart = formatted.mappedOffsets[0];
+  const mappedEnd = formatted.mappedOffsets[1];
+  const slice = formatted.text.slice(mappedStart, mappedEnd);
+  assert.ok(slice.includes("v1/front/captcha/verify-captcha"), slice);
+});

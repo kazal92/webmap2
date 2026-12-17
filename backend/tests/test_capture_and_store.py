@@ -1094,3 +1094,35 @@ def test_visited_spa_pages_sync_to_routes_and_migrate_v7(client: TestClient, iso
         assert row_map["/ko/traveler/refund-methods"]["has_page"] == 1
         assert row_map["/ko/traveler/refund-methods"]["has_string"] == 1
         assert "UNINVOKED" not in row_map["/ko/traveler/refund-methods"]["tags_json"]
+
+
+def test_extract_script_context_handles_utf16_emojis_and_mid_string_minified_windows():
+    from backend.app.store.script_store import _scan_js_lexer_state, extract_script_context
+
+    # Include non-BMP emojis before target AND a long string literal straddling target - 1100
+    prefix_emojis = 'const banner="💿👋";' + ("a=1;" * 150)
+    long_str = 'const msg="' + ("x" * 350) + 'description";'
+    mid_code = "function f(l,L){return l?1:0;}" * 25
+    target_call = 'mn.post(l+"v1/front/captcha/verify-captcha",{captcha:L},{withCredentials:!0})'
+    suffix = ";" + ("z=2;" * 200)
+    content = prefix_emojis + long_str + mid_code + target_call + suffix
+
+    py_start = content.index(target_call)
+    py_end = py_start + len(target_call)
+    u16_start = len(content[:py_start].encode("utf-16-le")) // 2
+    u16_end = len(content[:py_end].encode("utf-16-le")) // 2
+    assert u16_start == py_start + 2  # shifted by 2 surrogate pairs
+
+    ctx = extract_script_context(
+        {"id": "sc-min", "source_kind": "js", "content": content},
+        line=1,
+        start_offset=u16_start,
+        end_offset=u16_end,
+        radius=15,
+    )
+    win = ctx["snippet_window"]
+    assert ctx["is_minified"] is True
+    assert win[ctx["target_rel_start"]:ctx["target_rel_end"]] == target_call
+    assert _scan_js_lexer_state(win[:ctx["target_rel_start"]]) == (None, False)
+    assert _scan_js_lexer_state(win) == (None, False)
+

@@ -114,6 +114,7 @@
         <button class="chip active" data-source="all" title="실제 HTTP와 JS/HTML 분석 경로 전체">전체</button>
         <button class="chip" data-source="http_only" title="브라우저가 실제 통신한 HTTP 경로만">HTTP</button>
         <button class="chip" data-source="spa_only" title="브라우저에서 방문한 SPA 화면 경로 (HTTP 문서 요청 없음)">SPA</button>
+        <button class="chip" data-source="route_only" title="프론트엔드 SPA 방문 화면 및 라우터 정의 경로">화면</button>
         <button class="chip" data-source="js_call_only" title="JS API 호출 코드 및 HTML 폼 경로">JS호출</button>
         <button class="chip" data-source="string_only" title="JS 단순 문자열로만 발견된 경로 후보">문자</button>
         <button class="chip" data-source="gql_only" title="GraphQL 오퍼레이션만">GQL</button>
@@ -153,6 +154,7 @@
             <option value="has_note">메모 있음</option>
           </select>
           <label class="toggle-label"><input type="checkbox" id="chkHideVendor" checked /> 벤더 제외</label>
+          <label class="toggle-label" title="프론트엔드 라우터/화면 전용 경로 숨김"><input type="checkbox" id="chkHideRoutes" /> 화면 제외</label>
           <label class="toggle-label"><input type="checkbox" id="chkIncludeHidden" /> 숨김 포함</label>
           <label class="toggle-label"><input type="checkbox" id="chkShowRouteBadges" checked /> 세부 배지</label>
         </div>

@@ -64,7 +64,8 @@ def analyze_js_code(
 
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"JS analyzer failed (exit {proc.returncode}): {err[:400]}")
+        hint = " (해결: backend 폴더에서 'npm install' 실행)" if "Cannot find module '@babel/" in err else ""
+        raise RuntimeError(f"JS analyzer failed (exit {proc.returncode}): {err[:400]}{hint}")
 
     try:
         parsed = json.loads(proc.stdout)

@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import re
 import sqlite3
 import uuid
 from typing import Any
@@ -41,6 +42,276 @@ def _merge_param_dict(existing: dict[str, Any], incoming: dict[str, Any]) -> dic
 
 def site_id_for_origin(origin: str) -> str:
     return hashlib.sha256(origin.encode("utf-8")).hexdigest()[:16]
+
+
+_PLACEHOLDER_SEG_RE = re.compile(r"^\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+_LOCALE_PARAM_NAMES = frozenset({"lang", "locale", "lng", "language"})
+_LOCALE_VALUE_RE = re.compile(r"^[a-z]{2}(?:[-_][A-Za-z]{2,4})?$")
+_RESERVED_NON_PARAM_SEGMENTS = frozenset(
+    {
+        "me",
+        "self",
+        "current",
+        "admin",
+        "admins",
+        "login",
+        "logout",
+        "signin",
+        "signout",
+        "signup",
+        "register",
+        "auth",
+        "oauth",
+        "oauth2",
+        "sso",
+        "token",
+        "refresh",
+        "session",
+        "new",
+        "create",
+        "add",
+        "edit",
+        "update",
+        "delete",
+        "remove",
+        "list",
+        "all",
+        "search",
+        "export",
+        "import",
+        "upload",
+        "download",
+        "health",
+        "status",
+        "metrics",
+        "config",
+        "settings",
+        "profile",
+        "account",
+        "password",
+        "reset",
+        "verify",
+        "callback",
+        "webhook",
+        "graphql",
+        "api",
+        "v1",
+        "v2",
+        "v3",
+        "v4",
+        "pub",
+        "pages",
+        "static",
+        "assets",
+        "public",
+        "internal",
+        "index",
+    }
+)
+_EXT_SEG_RE = re.compile(r"\.[a-z0-9]{2,6}$", re.IGNORECASE)
+
+
+def _is_gql_op_path(path: str) -> bool:
+    return "#" in path and not path.startswith("/#/") and "#/" not in path
+
+
+def match_concrete_path_to_template(concrete_path: str, template_path: str) -> tuple[bool, int]:
+    """Return `(matched, static_segment_count)` if `concrete_path` instantiates `template_path`."""
+    if not concrete_path or not template_path or concrete_path == template_path:
+        return False, 0
+    if _is_gql_op_path(concrete_path) or _is_gql_op_path(template_path):
+        return False, 0
+    c_segs = [s for s in concrete_path.split("/") if s]
+    t_segs = [s for s in template_path.split("/") if s]
+    if not c_segs or len(c_segs) != len(t_segs):
+        return False, 0
+    if any("{" in seg or "}" in seg for seg in c_segs):
+        return False, 0
+
+    placeholder_count = 0
+    static_count = 0
+    for t_seg, c_seg in zip(t_segs, c_segs):
+        m = _PLACEHOLDER_SEG_RE.match(t_seg)
+        if not m:
+            if t_seg != c_seg:
+                return False, 0
+            static_count += 1
+            continue
+
+        placeholder_count += 1
+        param_name = m.group(1).lower()
+        c_low = c_seg.lower()
+        if c_low in _RESERVED_NON_PARAM_SEGMENTS or _EXT_SEG_RE.search(c_seg):
+            return False, 0
+        if param_name in _LOCALE_PARAM_NAMES and not _LOCALE_VALUE_RE.match(c_seg):
+            return False, 0
+
+    if placeholder_count == 0:
+        return False, 0
+    if len(t_segs) == 1:
+        first_m = _PLACEHOLDER_SEG_RE.match(t_segs[0])
+        if not (first_m and first_m.group(1).lower() in _LOCALE_PARAM_NAMES and _LOCALE_VALUE_RE.match(c_segs[0])):
+            return False, 0
+    elif static_count < 1:
+        return False, 0
+
+    return True, static_count
+
+
+def _merge_concrete_into_template(
+    template_item: dict[str, Any],
+    concrete_items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Merge matched concrete routes into a copy of `template_item`, recomputing triage/tags."""
+    if not concrete_items:
+        return template_item
+
+    merged = dict(template_item)
+    all_items = [template_item, *concrete_items]
+    for flag_key in ("has_http", "has_call", "has_template", "has_form", "has_string", "has_page"):
+        merged[flag_key] = any(bool(it.get(flag_key)) for it in all_items)
+
+    merged["hit_count"] = sum(int(it.get("hit_count") or 0) for it in all_items)
+    merged["location_count"] = sum(int(it.get("location_count") or 0) for it in all_items)
+    merged["vendor_only"] = all(bool(it.get("vendor_only")) for it in all_items)
+
+    if merged.get("last_status") is None:
+        for c in concrete_items:
+            if c.get("last_status") is not None:
+                merged["last_status"] = c["last_status"]
+                break
+
+    if not merged.get("menu_name"):
+        for c in concrete_items:
+            if c.get("menu_name"):
+                merged["menu_name"] = c["menu_name"]
+                break
+
+    merged_params = dict(template_item.get("params") or {})
+    for c in concrete_items:
+        merged_params = _merge_param_dict(merged_params, c.get("params") or {})
+    all_param_keys: set[str] = set()
+    for bucket_vals in merged_params.values():
+        all_param_keys.update(bucket_vals)
+    merged["params"] = merged_params
+    merged["param_count"] = len(all_param_keys)
+
+    manual_tags: list[str] = []
+    seen_manual: set[str] = set()
+    system_tags: list[str] = []
+    seen_sys: set[str] = set()
+    for it in all_items:
+        it_manual = set(it.get("manual_tags") or [])
+        for mt in it.get("manual_tags") or []:
+            if mt not in seen_manual:
+                seen_manual.add(mt)
+                manual_tags.append(mt)
+        for tag in it.get("tags") or []:
+            if tag in AUTO_TRIAGE_TAG_CODES or tag in it_manual:
+                continue
+            if tag not in seen_sys:
+                seen_sys.add(tag)
+                system_tags.append(tag)
+
+    auto_tags, triage_score = compute_route_triage(
+        path_template=merged["path_template"],
+        method=merged["method"],
+        has_http=merged["has_http"],
+        has_call=merged["has_call"],
+        has_template=merged["has_template"],
+        has_form=merged["has_form"],
+        has_string=merged["has_string"],
+        has_page=merged["has_page"],
+        last_status=merged["last_status"],
+        params=merged_params,
+    )
+    merged_tags: list[str] = []
+    seen_all: set[str] = set()
+    for t in (*system_tags, *auto_tags, *manual_tags):
+        if t not in seen_all:
+            seen_all.add(t)
+            merged_tags.append(t)
+
+    merged["auto_tags"] = auto_tags
+    merged["manual_tags"] = manual_tags
+    merged["tags"] = merged_tags
+    merged["triage_score"] = triage_score
+
+    seen_first = [str(it.get("first_seen_at") or "") for it in all_items if it.get("first_seen_at")]
+    seen_last = [str(it.get("last_seen_at") or "") for it in all_items if it.get("last_seen_at")]
+    if seen_first:
+        merged["first_seen_at"] = min(seen_first)
+    if seen_last:
+        merged["last_seen_at"] = max(seen_last)
+
+    matched_paths = sorted({str(c["path_template"]) for c in concrete_items if c.get("path_template")})
+    sample_path = ""
+    for c in concrete_items:
+        if c.get("has_http"):
+            sample_path = str(c["path_template"])
+            break
+    if not sample_path:
+        for c in concrete_items:
+            if c.get("has_page"):
+                sample_path = str(c["path_template"])
+                break
+    if not sample_path and matched_paths:
+        sample_path = matched_paths[0]
+    merged["matched_paths"] = matched_paths
+    merged["sample_path"] = sample_path
+    return merged
+
+
+def _collapse_template_concrete_routes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse concrete routes into matching template routes per HTTP method."""
+    by_method: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        by_method.setdefault(str(it.get("method") or "GET").upper(), []).append(it)
+
+    collapsed_by_id: dict[str, dict[str, Any]] = {}
+    dropped_ids: set[str] = set()
+
+    for _, group in by_method.items():
+        templates = [
+            it
+            for it in group
+            if any(_PLACEHOLDER_SEG_RE.match(seg) for seg in str(it.get("path_template") or "").split("/") if seg)
+        ]
+        if not templates:
+            continue
+        matched_map: dict[str, list[dict[str, Any]]] = {}
+        for item in group:
+            c_path = str(item.get("path_template") or "")
+            if any("{" in seg or "}" in seg for seg in c_path.split("/") if seg):
+                continue
+            best_tpl: dict[str, Any] | None = None
+            best_score = (-1, "")
+            for tpl in templates:
+                ok, static_cnt = match_concrete_path_to_template(c_path, str(tpl.get("path_template") or ""))
+                if not ok:
+                    continue
+                score = (static_cnt, str(tpl.get("path_template") or ""))
+                if best_tpl is None or score[0] > best_score[0] or (score[0] == best_score[0] and score[1] < best_score[1]):
+                    best_tpl = tpl
+                    best_score = score
+            if best_tpl is not None:
+                tid = str(best_tpl["id"])
+                matched_map.setdefault(tid, []).append(item)
+                dropped_ids.add(str(item["id"]))
+
+        for tpl in templates:
+            tid = str(tpl["id"])
+            concretes = matched_map.get(tid)
+            if concretes:
+                collapsed_by_id[tid] = _merge_concrete_into_template(tpl, concretes)
+
+    out: list[dict[str, Any]] = []
+    for it in items:
+        rid = str(it["id"])
+        if rid in dropped_ids:
+            continue
+        out.append(collapsed_by_id.get(rid, it))
+    return out
 
 
 def ensure_site(conn: sqlite3.Connection, origin_url: str) -> dict[str, Any]:
@@ -470,7 +741,38 @@ def _format_route_row(row: sqlite3.Row) -> dict[str, Any]:
         "review_note": row["review_note"] or "",
         "location_count": int(row["location_count"] or 0),
         "vendor_only": bool(row["vendor_only"]),
+        "matched_paths": [],
+        "sample_path": "",
     }
+
+
+def _matches_source_filter(item: dict[str, Any], source_filter: str) -> bool:
+    sf = (source_filter or "all").strip().lower()
+    if sf == "all":
+        return True
+    has_call = bool(item.get("has_call") or item.get("has_template") or item.get("has_form"))
+    has_any_js = bool(has_call or item.get("has_string"))
+    tags = item.get("tags") or []
+    is_gql = bool("GQL" in tags or _is_gql_op_path(str(item.get("path_template") or "")))
+    is_screen = bool(item.get("has_page") or "ROUTE" in tags)
+
+    if sf == "http_only":
+        return bool(item.get("has_http"))
+    if sf == "spa_only":
+        return bool(item.get("has_page") and not item.get("has_http"))
+    if sf == "route_only":
+        return is_screen
+    if sf == "js_refs":
+        return has_any_js
+    if sf == "js_call_only":
+        return has_call
+    if sf == "string_only":
+        return bool(item.get("has_string") and not has_call)
+    if sf == "js_only":
+        return bool(not item.get("has_http") and has_any_js)
+    if sf == "gql_only":
+        return is_gql
+    return True
 
 
 def list_routes(
@@ -491,47 +793,9 @@ def list_routes(
     if not include_hidden:
         clauses.append("r.hidden = 0")
 
-    sf = (source_filter or "all").strip().lower()
-    if sf == "http_only":
-        clauses.append("r.has_http = 1")
-    elif sf == "spa_only":
-        clauses.append("r.has_page = 1 AND r.has_http = 0")
-    elif sf == "js_refs":
-        clauses.append("(r.has_call = 1 OR r.has_template = 1 OR r.has_form = 1 OR r.has_string = 1)")
-    elif sf == "js_call_only":
-        clauses.append("(r.has_call = 1 OR r.has_template = 1)")
-    elif sf == "js_only":
-        clauses.append(
-            "r.has_http = 0 AND (r.has_call = 1 OR r.has_template = 1 OR r.has_form = 1 OR r.has_string = 1)"
-        )
-    elif sf == "gql_only":
-        clauses.append(
-            "(r.tags_json LIKE '%\"GQL\"%' OR (r.path_template LIKE '%#%' AND r.path_template NOT LIKE '%#/%'))"
-        )
-
     if method and method.upper() != "ALL":
         clauses.append("r.method = ?")
         args.append(method.upper())
-
-    if search.strip():
-        like = f"%{search.strip()}%"
-        clauses.append(
-            "(r.path_template LIKE ? OR r.params_json LIKE ? OR COALESCE(rev.note, '') LIKE ? OR r.tags_json LIKE ? OR r.manual_tags_json LIKE ?)"
-        )
-        args.extend([like, like, like, like, like])
-
-    if hide_vendor:
-        clauses.append(
-            """(
-                r.has_http = 1
-                OR r.has_page = 1
-                OR EXISTS (
-                    SELECT 1 FROM chrome_locations loc
-                    JOIN chrome_scripts sc ON sc.id = loc.script_id
-                    WHERE loc.route_id = r.id AND sc.is_vendor = 0
-                )
-            )"""
-        )
 
     where_sql = " AND ".join(clauses)
     rows = conn.execute(
@@ -605,6 +869,33 @@ def list_routes(
                 item["menu_name"] = menu_by_page_path[item["path_template"]]
             else:
                 item["menu_name"] = menu_by_route.get(item["id"], "")
+
+        formatted = _collapse_template_concrete_routes(formatted)
+
+    formatted = [item for item in formatted if _matches_source_filter(item, source_filter)]
+
+    if hide_vendor:
+        formatted = [
+            item
+            for item in formatted
+            if item["has_http"] or item["has_page"] or not item["vendor_only"]
+        ]
+
+    q = search.strip().lower()
+    if q:
+        formatted = [
+            item
+            for item in formatted
+            if (
+                q in item["path_template"].lower()
+                or any(q in mp.lower() for mp in item.get("matched_paths") or [])
+                or q in str(item.get("menu_name") or "").lower()
+                or q in json.dumps(item.get("params") or {}, ensure_ascii=False).lower()
+                or q in str(item.get("review_note") or "").lower()
+                or any(q in t.lower() for t in item.get("tags") or [])
+                or any(q in mt.lower() for mt in item.get("manual_tags") or [])
+            )
+        ]
 
     norm_tag = (tag or "").strip().lower()
     if norm_tag and norm_tag != "all":
@@ -687,14 +978,50 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
         return None
 
     route = _format_route_row(row)
+    detail_route_ids = [route_id]
+    detail_path_templates = [route["path_template"]]
+    if any(_PLACEHOLDER_SEG_RE.match(seg) for seg in str(route["path_template"]).split("/") if seg):
+        sib_clauses = ["r.site_id = ?", "r.method = ?", "r.id != ?"]
+        sib_args: list[Any] = [site_id, route["method"], route_id]
+        if not route["hidden"]:
+            sib_clauses.append("r.hidden = 0")
+        sib_rows = conn.execute(
+            f"""
+            SELECT
+                r.*,
+                rev.status AS review_status,
+                rev.priority AS review_priority,
+                rev.note AS review_note,
+                (SELECT COUNT(*) FROM chrome_locations loc WHERE loc.route_id = r.id) AS location_count,
+                0 AS vendor_only
+            FROM chrome_routes r
+            LEFT JOIN chrome_reviews rev ON rev.route_id = r.id
+            WHERE {' AND '.join(sib_clauses)}
+            ORDER BY r.path_template ASC
+            """,
+            sib_args,
+        ).fetchall()
+        matched_concretes = []
+        for srow in sib_rows:
+            s_fmt = _format_route_row(srow)
+            ok, _ = match_concrete_path_to_template(s_fmt["path_template"], route["path_template"])
+            if ok:
+                matched_concretes.append(s_fmt)
+        if matched_concretes:
+            route = _merge_concrete_into_template(route, matched_concretes)
+            for mc in matched_concretes:
+                detail_route_ids.append(mc["id"])
+                detail_path_templates.append(mc["path_template"])
+
+    path_placeholders = ",".join("?" for _ in detail_path_templates)
     records_rows = conn.execute(
-        """
+        f"""
         SELECT * FROM chrome_records
-        WHERE site_id = ? AND path_template = ? AND method = ?
+        WHERE site_id = ? AND path_template IN ({path_placeholders}) AND method = ?
         ORDER BY seq DESC, created_at DESC
         LIMIT 50
         """,
-        (site_id, route["path_template"], route["method"]),
+        (site_id, *detail_path_templates, route["method"]),
     ).fetchall()
     records = []
     for rec in records_rows:
@@ -729,8 +1056,9 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
             }
         )
 
+    loc_placeholders = ",".join("?" for _ in detail_route_ids)
     loc_rows = conn.execute(
-        """
+        f"""
         SELECT
             loc.*,
             sc.url AS script_url,
@@ -742,10 +1070,10 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
         FROM chrome_locations loc
         JOIN chrome_scripts sc ON sc.id = loc.script_id
         JOIN chrome_sites src_site ON src_site.id = loc.source_site_id
-        WHERE loc.route_id = ?
+        WHERE loc.route_id IN ({loc_placeholders})
         ORDER BY loc.ref_kind ASC, sc.url ASC, loc.line ASC
         """,
-        (route_id,),
+        tuple(detail_route_ids),
     ).fetchall()
     locations = []
     for loc in loc_rows:
@@ -780,13 +1108,28 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
             }
         )
 
+    merged_pages: list[dict[str, Any]] = []
+    seen_page_keys: set[tuple[str, str]] = set()
+    for rid in detail_route_ids:
+        for pg in list_pages_for_route(conn, rid):
+            pid = str(pg.get("page_id") or pg.get("id") or "")
+            trig = str(pg.get("trigger_label") or "")
+            pk = (pid, trig)
+            if pid and pk not in seen_page_keys:
+                seen_page_keys.add(pk)
+                merged_pages.append(pg)
+
+    spa_page = get_page_with_routes_by_path(conn, site_id, route["path_template"])
+    if spa_page is None and route.get("sample_path"):
+        spa_page = get_page_with_routes_by_path(conn, site_id, str(route["sample_path"]))
+
     return {
         "route": route,
         "records": records,
         "locations": locations,
         "related_routes": find_related_routes_by_params(conn, route_id),
-        "pages": list_pages_for_route(conn, route_id),
-        "spa_page": get_page_with_routes_by_path(conn, site_id, route["path_template"]),
+        "pages": merged_pages,
+        "spa_page": spa_page,
         "site_auth_headers": get_latest_site_auth_headers(conn, site_id),
         "review": {
             "route_id": route_id,
@@ -798,9 +1141,29 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
 
 
 def set_route_hidden(conn: sqlite3.Connection, site_id: str, route_id: str, hidden: bool) -> bool:
+    row = conn.execute(
+        "SELECT id, path_template, method FROM chrome_routes WHERE site_id = ? AND id = ?",
+        (site_id, route_id),
+    ).fetchone()
+    if not row:
+        return False
+
+    target_ids = [route_id]
+    tpl_path = str(row["path_template"] or "")
+    if any(_PLACEHOLDER_SEG_RE.match(seg) for seg in tpl_path.split("/") if seg):
+        sib_rows = conn.execute(
+            "SELECT id, path_template FROM chrome_routes WHERE site_id = ? AND method = ? AND id != ?",
+            (site_id, row["method"], route_id),
+        ).fetchall()
+        for sib in sib_rows:
+            ok, _ = match_concrete_path_to_template(str(sib["path_template"] or ""), tpl_path)
+            if ok:
+                target_ids.append(str(sib["id"]))
+
+    placeholders = ",".join("?" for _ in target_ids)
     cur = conn.execute(
-        "UPDATE chrome_routes SET hidden = ?, last_seen_at = ? WHERE site_id = ? AND id = ?",
-        (1 if hidden else 0, utc_now_iso(), site_id, route_id),
+        f"UPDATE chrome_routes SET hidden = ?, last_seen_at = ? WHERE site_id = ? AND id IN ({placeholders})",
+        (1 if hidden else 0, utc_now_iso(), site_id, *target_ids),
     )
     return cur.rowcount > 0
 

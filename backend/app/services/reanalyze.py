@@ -236,7 +236,16 @@ def persist_analysis_output(
             bucket = "form" if ref_kind == "FORM" else "js"
             params_payload[bucket] = fields
 
-        is_ws_route = resolved_url.lower().startswith(("ws://", "wss://")) or item.get("callee") == "new WebSocket"
+        route_tags: list[str] = []
+        if resolved_url.lower().startswith(("ws://", "wss://")) or item.get("callee") == "new WebSocket":
+            route_tags.append("WS")
+        callee_name = str(item.get("callee") or "")
+        if callee_name in {"router-nested", "next[buildManifest]"} or (
+            callee_name == "script[__NEXT_DATA__]"
+            and raw_target.startswith("/")
+            and not raw_target.startswith("//")
+        ):
+            route_tags.append("ROUTE")
         route_id = upsert_route(
             conn,
             site_id=target_site_id,
@@ -244,7 +253,7 @@ def persist_analysis_output(
             method=method,
             source_flag=ref_kind,
             params=params_payload,
-            tags=["WS"] if is_ws_route else None,
+            tags=route_tags or None,
             increment_hit=False,
         )
         add_location(

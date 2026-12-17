@@ -121,9 +121,10 @@ export function initInspector({
     const preferredUrl =
       activeRecord?.url ||
       spaPage?.sample_url ||
+      (route.sample_path ? buildRouteUrl(siteOrigin, route.sample_path) : "") ||
       locations.find((loc) => isSafeHttpUrl(loc.resolved_url))?.resolved_url ||
       "";
-    const routeUrl = buildRouteUrl(siteOrigin, route.path_template, preferredUrl);
+    const routeUrl = buildRouteUrl(siteOrigin, route.sample_path || route.path_template, preferredUrl);
 
     // 1. Sticky Compact Header + Quick Review + Sub-tab Switcher
     const sticky = document.createElement("div");
@@ -159,9 +160,11 @@ export function initInspector({
         sp.title = "브라우저에서 방문한 SPA 화면 경로";
         titleWrap.appendChild(sp);
       }
+      const isScreenTag = Array.isArray(route.tags) && route.tags.includes("ROUTE");
       const primarySrc =
         route.has_call || route.has_template ? ["JS", "src-CALL"] :
         route.has_form ? ["폼", "src-FORM"] :
+        !route.has_page && isScreenTag ? ["화면", "src-SPA"] :
         !route.has_page && route.has_string ? ["문자", "src-STRING"] : null;
       if (primarySrc) {
         const sb = document.createElement("span");
@@ -169,6 +172,15 @@ export function initInspector({
         sb.textContent = primarySrc[0];
         titleWrap.appendChild(sb);
       }
+    }
+
+    if (Array.isArray(route.matched_paths) && route.matched_paths.length > 0) {
+      const mp = document.createElement("span");
+      mp.className = "badge src-STRING";
+      const extra = route.matched_paths.length > 1 ? ` +${route.matched_paths.length - 1}` : "";
+      mp.textContent = `실제: ${route.matched_paths[0]}${extra}`;
+      mp.title = `템플릿으로 병합된 경로:\n${route.matched_paths.join("\n")}`;
+      titleWrap.appendChild(mp);
     }
 
     const autoTags = Array.isArray(route.auto_tags) ? route.auto_tags : [];
@@ -891,36 +903,72 @@ export function initInspector({
 
         if (data.is_minified) {
           const snippetWin = String(data.snippet_window || "");
-          const formatted = prettyFormatCode(snippetWin, lang);
-          const mapped = resolvePrettyJumpOffset(
-            snippetWin,
-            formatted.text,
-            data.target_rel_start || 0,
-            data.target_rel_end || 0,
-            formatted.checkpoints
-          );
+          const relStart = Math.max(0, Number(data.target_rel_start) || 0);
+          const relEnd = Math.max(relStart, Number(data.target_rel_end) || relStart);
+          const formatted = prettyFormatCode(snippetWin, lang, {
+            anchorOffsets: [relStart, relEnd],
+          });
+          let mappedStart = 0;
+          let mappedEnd = 0;
+          if (Array.isArray(formatted.mappedOffsets) && formatted.mappedOffsets.length >= 2) {
+            mappedStart = formatted.mappedOffsets[0];
+            mappedEnd = Math.max(mappedStart + 1, formatted.mappedOffsets[1]);
+          } else {
+            const mapped = resolvePrettyJumpOffset(
+              snippetWin,
+              formatted.text,
+              relStart,
+              relEnd,
+              formatted.checkpoints
+            );
+            mappedStart = mapped.start;
+            mappedEnd = mapped.end;
+          }
           const allLines = formatted.text.split("\n");
+          const lineRanges = [];
           let pos = 0;
-          let targetIdx = 0;
+          let targetStartIdx = 0;
+          let targetEndIdx = 0;
+          let foundStart = false;
+          const endAnchor = Math.max(mappedStart, mappedEnd - 1);
           for (let idx = 0; idx < allLines.length; idx += 1) {
             const lineLen = allLines[idx].length;
-            if (mapped.start >= pos && mapped.start <= pos + lineLen) {
-              targetIdx = idx;
-              break;
+            const lineStart = pos;
+            const lineEnd = pos + lineLen;
+            lineRanges.push({ start: lineStart, end: lineEnd, len: lineLen });
+            if (!foundStart && mappedStart >= lineStart && mappedStart <= lineEnd) {
+              targetStartIdx = idx;
+              foundStart = true;
             }
-            pos += lineLen + 1;
+            if (endAnchor >= lineStart && endAnchor <= lineEnd) {
+              targetEndIdx = idx;
+            }
+            pos = lineEnd + 1;
           }
-          const sliceFrom = Math.max(0, targetIdx - 15);
-          const sliceTo = Math.min(allLines.length, targetIdx + 16);
+          if (!foundStart) targetStartIdx = 0;
+          targetEndIdx = Math.max(targetStartIdx, Math.min(allLines.length - 1, Math.min(targetStartIdx + 4, targetEndIdx)));
+
+          const sliceFrom = Math.max(0, targetStartIdx - 15);
+          const sliceTo = Math.min(allLines.length, targetEndIdx + 16);
           for (let idx = sliceFrom; idx < sliceTo; idx += 1) {
+            const lr = lineRanges[idx];
+            let markRange = null;
+            if (idx >= targetStartIdx && idx <= targetEndIdx && lr) {
+              const rStart = Math.max(0, mappedStart - lr.start);
+              const rEnd = Math.min(lr.len, mappedEnd - lr.start);
+              if (rEnd > rStart) {
+                markRange = { start: rStart, end: rEnd };
+              }
+            }
             displayLines.push({
               line: idx + 1,
               text: allLines[idx],
-              is_target: idx === targetIdx,
+              is_target: idx >= targetStartIdx && idx <= targetEndIdx,
+              markRange,
             });
           }
           copyBlock = displayLines.map((l) => l.text).join("\n");
-          headerInfo = "미니파이 자동 정렬 · ±15줄 미리보기";
+          headerInfo = `미니파이 자동 정렬 · ±15줄 미리보기 (원문 L${data.target_line || 1})`;
         } else {
           displayLines = Array.isArray(data.lines) ? data.lines : [];
           copyBlock = displayLines.map((l) => `${l.line}: ${l.text}`).join("\n");
@@ -949,12 +997,19 @@ export function initInspector({
           gEl.textContent = String(ln.line);
           const tEl = document.createElement("span");
           tEl.className = "inline-ctx-code";
-          renderCodeLineHighlighted(tEl, ln.text || "", lang, null);
+          renderCodeLineHighlighted(tEl, ln.text || "", lang, ln.markRange || null);
           rowEl.append(gEl, tEl);
           body.appendChild(rowEl);
         }
         box.appendChild(body);
         host.appendChild(box);
+        const targetRow = body.querySelector(".inline-ctx-line.is-target");
+        if (targetRow) {
+          requestAnimationFrame(() => {
+            const top = targetRow.offsetTop - Math.max(0, (body.clientHeight - targetRow.offsetHeight) / 2);
+            body.scrollTop = Math.max(0, top);
+          });
+        }
       };
 
       for (const loc of locations) {

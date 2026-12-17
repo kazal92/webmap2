@@ -256,6 +256,7 @@ export function filterRoutes(routes, opts = {}) {
     search = "",
     includeHidden = false,
     hideVendor = true,
+    hideRoutes = false,
     triageTag = "all",
     reviewStatus = "all",
     sortBy = "path",
@@ -272,10 +273,15 @@ export function filterRoutes(routes, opts = {}) {
 
     const hasJsAny = Boolean(r.has_call || r.has_template || r.has_form || r.has_string);
     const hasJsCall = Boolean(r.has_call || r.has_template || r.has_form);
-    const isGql = Boolean((r.tags && r.tags.includes("GQL")) || /#[^/]/.test(r.path_template || ""));
+    const routeTags = Array.isArray(r.tags) ? r.tags : [];
+    const isGql = Boolean(routeTags.includes("GQL") || /#[^/]/.test(r.path_template || ""));
+    const isScreenRoute = Boolean(r.has_page || routeTags.includes("ROUTE"));
+
+    if (hideRoutes && isScreenRoute && !r.has_http && !hasJsCall) return false;
 
     if (source === "http_only" && !r.has_http) return false;
     if (source === "spa_only" && (!r.has_page || r.has_http)) return false;
+    if (source === "route_only" && !isScreenRoute) return false;
     if (source === "js_refs" && !hasJsAny) return false;
     if (source === "js_call_only" && !hasJsCall) return false;
     if (source === "string_only" && (!r.has_string || hasJsCall)) return false;
@@ -283,7 +289,6 @@ export function filterRoutes(routes, opts = {}) {
     if (source === "gql_only" && !isGql) return false;
 
     if (normTag !== "all") {
-      const routeTags = Array.isArray(r.tags) ? r.tags : [];
       if (!routeTags.some((t) => String(t).toLowerCase() === normTag)) return false;
     }
 
@@ -299,10 +304,12 @@ export function filterRoutes(routes, opts = {}) {
       const paramStr = JSON.stringify(r.params || {}).toLowerCase();
       const noteStr = (r.review_note || "").toLowerCase();
       const pathStr = (r.path_template || "").toLowerCase();
+      const matchedStr = (Array.isArray(r.matched_paths) ? r.matched_paths.join(" ") : "").toLowerCase();
       const menuStr = (r.menu_name || "").toLowerCase();
-      const tagStr = (Array.isArray(r.tags) ? r.tags.join(" ") : "").toLowerCase();
+      const tagStr = routeTags.join(" ").toLowerCase();
       if (
         !pathStr.includes(q) &&
+        !matchedStr.includes(q) &&
         !menuStr.includes(q) &&
         !paramStr.includes(q) &&
         !noteStr.includes(q) &&
@@ -828,10 +835,15 @@ export function buildRoutesSignature(routes) {
     const flags = `${r?.has_http ? 1 : 0}${r?.has_call ? 1 : 0}${r?.has_template ? 1 : 0}${r?.has_form ? 1 : 0}${r?.has_string ? 1 : 0}${r?.has_page ? 1 : 0}`;
     const autoTags = Array.isArray(r?.auto_tags) ? r.auto_tags.join(",") : "";
     const manualTags = Array.isArray(r?.manual_tags) ? r.manual_tags.join(",") : "";
+    const matchedCnt = Array.isArray(r?.matched_paths) ? r.matched_paths.length : 0;
+    const isRouteTag = Array.isArray(r?.tags) && r.tags.includes("ROUTE") ? 1 : 0;
     return [
       r?.id || "",
       r?.method || "",
       r?.path_template || "",
+      r?.sample_path || "",
+      matchedCnt,
+      isRouteTag,
       r?.menu_name || "",
       r?.last_status ?? "",
       r?.hit_count ?? 0,

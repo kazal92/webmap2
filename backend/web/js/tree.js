@@ -55,6 +55,7 @@ export function initTree({ onSelectRoute, onToast }) {
   const secondaryChipsEl = document.getElementById("secondarySourceChips");
   const triageChipsEl = document.getElementById("triageFilterChips");
   const hideVendorEl = document.getElementById("chkHideVendor");
+  const hideRoutesEl = document.getElementById("chkHideRoutes");
   const includeHiddenEl = document.getElementById("chkIncludeHidden");
   const showRouteBadgesEl = document.getElementById("chkShowRouteBadges");
   const reviewStatusEl = document.getElementById("reviewStatusFilter");
@@ -132,7 +133,10 @@ export function initTree({ onSelectRoute, onToast }) {
     const pathSpan = document.createElement("span");
     pathSpan.className = "route-path";
     pathSpan.textContent = displayPath || r.path_template;
-    pathSpan.title = r.menu_name ? `${r.path_template} · ${r.menu_name}` : r.path_template;
+    const matchedHint = Array.isArray(r.matched_paths) && r.matched_paths.length > 0
+      ? `병합: ${r.matched_paths.join(", ")}`
+      : "";
+    pathSpan.title = [r.path_template, r.menu_name, matchedHint].filter(Boolean).join(" · ");
     routeMain.appendChild(pathSpan);
 
     if (r.menu_name) {
@@ -185,7 +189,12 @@ export function initTree({ onSelectRoute, onToast }) {
       if (r.has_form) {
         inlineBadges.appendChild(makeBadge("폼", "src-FORM"));
       }
-      if (r.has_string && !(r.has_call || r.has_template || r.has_form)) {
+      const isScreenTag = Array.isArray(r.tags) && r.tags.includes("ROUTE");
+      if (isScreenTag && !r.has_page && !(r.has_call || r.has_template || r.has_form)) {
+        const rb = makeBadge("화면", "src-SPA");
+        rb.title = "프론트엔드 라우터 정의 경로";
+        inlineBadges.appendChild(rb);
+      } else if (r.has_string && !r.has_page && !(r.has_call || r.has_template || r.has_form)) {
         inlineBadges.appendChild(makeBadge("문자", "src-STRING"));
       }
       // 5. Far right: call status (HTTP status or 미호출 or HTTP or SPA)
@@ -214,7 +223,7 @@ export function initTree({ onSelectRoute, onToast }) {
       top.appendChild(inlineBadges);
     }
 
-    const fullUrl = buildRouteUrl(siteOrigin, r.path_template);
+    const fullUrl = buildRouteUrl(siteOrigin, r.sample_path || r.path_template);
     const actionsWrap = document.createElement("div");
     actionsWrap.className = "route-actions";
 
@@ -373,11 +382,13 @@ export function initTree({ onSelectRoute, onToast }) {
           state.filters.source = "all";
           state.filters.method = "ALL";
           state.filters.search = "";
+          state.filters.hideRoutes = false;
           state.filters.includeHidden = false;
           state.filters.triageTag = "all";
           state.filters.reviewStatus = "all";
           searchEl.value = "";
           methodEl.value = "ALL";
+          if (hideRoutesEl) hideRoutesEl.checked = false;
           includeHiddenEl.checked = false;
           if (reviewStatusEl) reviewStatusEl.value = "all";
           syncFilterChipsUI();
@@ -505,6 +516,14 @@ export function initTree({ onSelectRoute, onToast }) {
     state.filters.hideVendor = hideVendorEl.checked;
     render();
   });
+
+  if (hideRoutesEl) {
+    hideRoutesEl.checked = Boolean(state.filters.hideRoutes);
+    hideRoutesEl.addEventListener("change", () => {
+      state.filters.hideRoutes = hideRoutesEl.checked;
+      render();
+    });
+  }
 
   includeHiddenEl.addEventListener("change", () => {
     state.filters.includeHidden = includeHiddenEl.checked;

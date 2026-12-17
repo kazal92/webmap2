@@ -142,6 +142,185 @@ def get_script_in_project(conn: sqlite3.Connection, script_id: str) -> dict[str,
     }
 
 
+def _utf16_offset_to_py_index(text: str, utf16_offset: int) -> int:
+    """Convert a JS/UTF-16 code-unit offset into a Python str index accurately across astral characters."""
+    if utf16_offset <= 0 or not text:
+        return 0
+    if len(text.encode("utf-16-le")) == 2 * len(text):
+        return min(len(text), utf16_offset)
+    u16 = 0
+    for idx, ch in enumerate(text):
+        if u16 >= utf16_offset:
+            return idx
+        u16 += 2 if ord(ch) > 0xFFFF else 1
+    return len(text)
+
+
+def _scan_js_lexer_state(segment: str) -> tuple[str | None, bool]:
+    """Scan JS `segment` and return `(open_quote, in_block_comment)` at its end."""
+    in_quote: str | None = None
+    in_block = False
+    in_line = False
+    escaped = False
+    n = len(segment)
+    i = 0
+    while i < n:
+        ch = segment[i]
+        nxt = segment[i + 1] if i + 1 < n else ""
+        if in_line:
+            if ch == "\n":
+                in_line = False
+            i += 1
+            continue
+        if in_block:
+            if ch == "*" and nxt == "/":
+                in_block = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_block = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "/":
+            in_line = True
+            i += 2
+            continue
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+        i += 1
+    return in_quote, in_block
+
+
+def _find_balanced_js_window(
+    content: str,
+    target_start: int,
+    target_end: int,
+    *,
+    back_chars: int = 1100,
+    fwd_chars: int = 1100,
+) -> tuple[int, int]:
+    """Choose `[win_start, win_end]` around `[target_start, target_end]` without splitting string literals."""
+    n = len(content)
+    raw_start = max(0, target_start - back_chars)
+    prefix = content[raw_start:target_start]
+
+    win_start = raw_start
+    if raw_start > 0:
+        candidates: list[int] = []
+        if _scan_js_lexer_state(prefix) == (None, False):
+            candidates.append(0)
+            limit = min(len(prefix), 350)
+            for idx in range(limit):
+                if prefix[idx] in (";", "}", "{", "\n") and idx + 1 <= len(prefix):
+                    if _scan_js_lexer_state(prefix[idx + 1 :]) == (None, False):
+                        candidates.append(idx + 1)
+                        break
+            win_start = raw_start + (candidates[-1] if len(candidates) > 1 else 0)
+        else:
+            # Slicing at raw_start landed inside a string or block comment; advance past closing tokens.
+            chosen_rel: int | None = None
+            for idx, ch in enumerate(prefix):
+                pos = idx + 1
+                if ch in ('"', "'", "`"):
+                    if _scan_js_lexer_state(prefix[pos:]) == (None, False):
+                        chosen_rel = pos
+                        break
+                elif ch == "/" and idx > 0 and prefix[idx - 1] == "*":
+                    if _scan_js_lexer_state(prefix[pos:]) == (None, False):
+                        chosen_rel = pos
+                        break
+            if chosen_rel is not None:
+                snap_end = min(len(prefix), chosen_rel + 160)
+                for idx in range(chosen_rel, snap_end):
+                    if prefix[idx] in (";", "}", "{", "\n"):
+                        if _scan_js_lexer_state(prefix[idx + 1 :]) == (None, False):
+                            chosen_rel = idx + 1
+                            break
+                win_start = raw_start + chosen_rel
+            else:
+                win_start = target_start
+
+    raw_end = min(n, max(target_end, target_start) + fwd_chars)
+    win_end = raw_end
+    if raw_end > target_start:
+        tail = content[target_start:raw_end]
+        in_quote: str | None = None
+        in_block = False
+        in_line = False
+        escaped = False
+        last_clean_end: int | None = None
+        min_tail_len = min(len(tail), max(250, (target_end - target_start) + 160))
+        for idx, ch in enumerate(tail):
+            nxt = tail[idx + 1] if idx + 1 < len(tail) else ""
+            if in_line:
+                if ch == "\n":
+                    in_line = False
+                    if idx + 1 >= min_tail_len:
+                        last_clean_end = idx + 1
+                continue
+            if in_block:
+                if ch == "*" and nxt == "/":
+                    in_block = False
+                continue
+            if in_quote:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+                continue
+            if ch == "/" and nxt == "*":
+                in_block = True
+                continue
+            if ch == "/" and nxt == "/":
+                in_line = True
+                continue
+            if ch in ('"', "'", "`"):
+                in_quote = ch
+                continue
+            if ch in (";", "}", "\n") and idx + 1 >= min_tail_len:
+                last_clean_end = idx + 1
+
+        if in_quote is not None or in_block:
+            if last_clean_end is not None:
+                win_end = target_start + last_clean_end
+            else:
+                extra_end = min(n, raw_end + 300)
+                while raw_end < extra_end and (in_quote is not None or in_block):
+                    ch = content[raw_end]
+                    nxt = content[raw_end + 1] if raw_end + 1 < extra_end else ""
+                    if in_block:
+                        if ch == "*" and nxt == "/":
+                            in_block = False
+                            raw_end += 2
+                            continue
+                    elif in_quote:
+                        if escaped:
+                            escaped = False
+                        elif ch == "\\":
+                            escaped = True
+                        elif ch == in_quote:
+                            in_quote = None
+                    raw_end += 1
+                win_end = raw_end
+        elif last_clean_end is not None:
+            win_end = target_start + last_clean_end
+
+    return min(win_start, target_start), max(win_end, target_end)
+
+
 def extract_script_context(
     script: dict[str, Any],
     *,
@@ -156,8 +335,10 @@ def extract_script_context(
     lines_raw = content.splitlines()
     total_lines = len(lines_raw)
     target_line = max(1, min(max(1, total_lines), int(line)))
-    safe_start = max(0, min(len(content), int(start_offset)))
-    safe_end = max(safe_start, min(len(content), int(end_offset)))
+    safe_start = _utf16_offset_to_py_index(content, int(start_offset)) if int(start_offset) > 0 else 0
+    raw_end_u16 = int(end_offset)
+    safe_end = _utf16_offset_to_py_index(content, raw_end_u16) if raw_end_u16 > 0 else safe_start
+    safe_end = max(safe_start, min(len(content), safe_end))
 
     target_line_text = lines_raw[target_line - 1] if 1 <= target_line <= total_lines else ""
     is_minified = len(target_line_text) > 1000 or (total_lines <= 3 and len(content) > 2000)
@@ -170,8 +351,11 @@ def extract_script_context(
                 pos += len(lines_raw[idx]) + 1
             safe_start = min(len(content), pos)
             safe_end = min(len(content), safe_start + 80)
-        win_start = max(0, safe_start - 900)
-        win_end = min(len(content), max(safe_end, safe_start) + 900)
+        if str(script.get("source_kind") or "js") == "html":
+            win_start = max(0, safe_start - 900)
+            win_end = min(len(content), max(safe_end, safe_start) + 900)
+        else:
+            win_start, win_end = _find_balanced_js_window(content, safe_start, safe_end)
         return {
             "script_id": str(script.get("id") or ""),
             "source_kind": str(script.get("source_kind") or "js"),

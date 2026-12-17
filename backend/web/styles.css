@@ -2075,6 +2075,8 @@ body.is-resizing * {
 .inline-ctx-line {
   display: flex;
   align-items: baseline;
+  min-width: 100%;
+  width: max-content;
   white-space: pre;
   padding-right: 10px;
   line-height: 19px;
@@ -2087,6 +2089,7 @@ body.is-resizing * {
 }
 .inline-ctx-gutter {
   display: inline-block;
+  flex: 0 0 48px;
   width: 48px;
   min-width: 48px;
   padding-right: 8px;
