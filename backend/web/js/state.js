@@ -77,6 +77,7 @@ export const state = {
     triageStatus: "active", // "active" | "confirmed" | "open" | "ignored" | "all"
     targetKind: "all", // "all" | "record" | "script" | "sourcemap_source"
     targetId: "",
+    targetIds: [],
     targetLabel: "",
     search: "",
     includeVendor: false,

@@ -500,6 +500,7 @@ export function filterAuditFindings(findings, opts = {}) {
     triageStatus = "active",
     targetKind = "all",
     targetId = "",
+    targetIds = [],
     search = "",
     includeVendor = false,
   } = opts;
@@ -508,6 +509,9 @@ export function filterAuditFindings(findings, opts = {}) {
   const tri = String(triageStatus || "active").toLowerCase();
   const tKind = String(targetKind || "all").toLowerCase();
   const tId = String(targetId || "").trim();
+  const tIds = Array.isArray(targetIds)
+    ? targetIds.map((x) => String(x || "").trim()).filter(Boolean)
+    : [];
   const q = String(search || "").trim().toLowerCase();
 
   return (findings || [])
@@ -521,8 +525,12 @@ export function filterAuditFindings(findings, opts = {}) {
       }
       if (cat !== "all" && String(f.category || "").toLowerCase() !== cat) return false;
       if (sev !== "all" && String(f.severity || "").toLowerCase() !== sev) return false;
-      if (tKind !== "all" && String(f.target_kind || "").toLowerCase() !== tKind) return false;
-      if (tId && String(f.target_id || "").trim() !== tId) return false;
+      if (tIds.length > 0) {
+        if (!tIds.includes(String(f.target_id || "").trim())) return false;
+      } else {
+        if (tKind !== "all" && String(f.target_kind || "").toLowerCase() !== tKind) return false;
+        if (tId && String(f.target_id || "").trim() !== tId) return false;
+      }
       if (q) {
         const hay = `${f.title || ""} ${f.detail || ""} ${f.rule_id || ""} ${f.target_url || ""} ${f.snippet || ""} ${f.masked_value || ""} ${f.triage_note || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;

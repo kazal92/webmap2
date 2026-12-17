@@ -570,7 +570,13 @@ def test_audit_triage_persistence_and_report_exclusion(client: TestClient) -> No
 
 
 def test_audit_targets_coverage_and_single_target_audit(client: TestClient) -> None:
-    """GET /audit exposes target coverage and POST /audit/target scans one target cleanly."""
+    """GET /audit deduplicates JS/HTML targets, filters vendor-react/rolldown, and scans single targets cleanly."""
+    from backend.app.analyzers.resources import is_vendor_script
+
+    assert is_vendor_script("https://ex.test/assets/vendor-react-B1xxGXMi.js") is True
+    assert is_vendor_script("https://ex.test/assets/rolldown-runtime-QTnfLwEv.js") is True
+    assert is_vendor_script("https://ex.test/assets/app-main.js") is False
+
     sess = create_session(client, scope_origin="https://targets-audit.example.co.kr")
 
     # 1. HTTP API record with missing security headers & CORS wildcard + PII in response
@@ -626,14 +632,47 @@ def test_audit_targets_coverage_and_single_target_audit(client: TestClient) -> N
         },
     )
     rec_js_id = r_js.json()["record_id"]
+
+    # 4. Vendor & bundler runtime JS must be excluded from default targets (including their HTTP records)
+    post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 4,
+            "url": "https://targets-audit.example.co.kr/assets/vendor-react-B1xxGXMi.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": "export const React={};",
+        },
+    )
+    post_capture_record(
+        client,
+        sess,
+        {
+            "seq": 5,
+            "url": "https://targets-audit.example.co.kr/assets/rolldown-runtime-QTnfLwEv.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": "export var r=(t)=>()=>t;",
+        },
+    )
     client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
 
-    # Before passive audit: targets exist as unaudited, records have empty audited_at
+    # Before passive audit: 2 pure HTTP records + 1 unified app.js script = 3 targets (no duplicate HTTP for JS)
     before_audit = client.get(f"/api/v1/chrome/sites/{site_id}/audit?project_id=default").json()
     cov0 = before_audit["coverage"]
-    assert cov0["total"] == 4  # 3 records + 1 script
+    assert cov0["total"] == 3
     assert cov0["audited"] == 0
-    assert cov0["unaudited"] == 4
+    assert cov0["unaudited"] == 3
+    assert all("vendor-react" not in t["target_url"] and "rolldown-runtime" not in t["target_url"] for t in before_audit["targets"])
+    assert sum(1 for t in before_audit["targets"] if "assets/app.js" in t["target_url"]) == 1
+
+    with_vendor = client.get(
+        f"/api/v1/chrome/sites/{site_id}/audit?project_id=default&include_vendor=true"
+    ).json()
+    assert any("vendor-react" in t["target_url"] and t["is_vendor"] is True for t in with_vendor["targets"])
 
     recs0 = client.get(f"/api/v1/chrome/sites/{site_id}/records?project_id=default").json()["records"]
     assert all(r["audited_at"] == "" for r in recs0)
@@ -646,7 +685,7 @@ def test_audit_targets_coverage_and_single_target_audit(client: TestClient) -> N
     )
     assert t_res.status_code == 200
     assert t_res.json()["coverage"]["audited"] == 1
-    assert t_res.json()["coverage"]["unaudited"] == 3
+    assert t_res.json()["coverage"]["unaudited"] == 2
 
     mid_audit = client.get(f"/api/v1/chrome/sites/{site_id}/audit?project_id=default").json()
     by_tgt = {(t["target_kind"], t["target_id"]): t for t in mid_audit["targets"]}
@@ -654,20 +693,25 @@ def test_audit_targets_coverage_and_single_target_audit(client: TestClient) -> N
     assert by_tgt[("record", rec_api_id)]["finding_count"] >= 1
     assert by_tgt[("record", rec_clean_id)]["audit_status"] == "unaudited"
 
-    # Single-target audit on JS record with linked_script_id -> scans both record & script
+    # Unified JS target links back to rec_js_id; auditing script+linked_record_id stamps both
     js_rec_row = next(r for r in recs0 if r["id"] == rec_js_id)
     assert js_rec_row["script_id"]
+    js_tgt = by_tgt[("script", js_rec_row["script_id"])]
+    assert js_tgt["linked_record_id"] == rec_js_id
+    assert js_tgt["passive_audited"] is False
+    assert js_tgt["finding_count"] >= 1
+
     t_js = client.post(
         f"/api/v1/chrome/sites/{site_id}/audit/target?project_id=default",
         headers=UI_SYNC_HEADERS,
         json={
-            "target_kind": "record",
-            "target_id": rec_js_id,
-            "linked_script_id": js_rec_row["script_id"],
+            "target_kind": "script",
+            "target_id": js_rec_row["script_id"],
+            "linked_record_id": rec_js_id,
         },
     )
     assert t_js.status_code == 200
-    assert t_js.json()["coverage"]["audited"] == 3
+    assert t_js.json()["coverage"]["audited"] == 2
 
     recs_after = client.get(f"/api/v1/chrome/sites/{site_id}/records?project_id=default").json()["records"]
     by_rec_id = {r["id"]: r for r in recs_after}
@@ -675,13 +719,13 @@ def test_audit_targets_coverage_and_single_target_audit(client: TestClient) -> N
     assert by_rec_id[rec_js_id]["audited_at"] != ""
     assert by_rec_id[rec_clean_id]["audited_at"] == ""
 
-    # Full site audit stamps remaining clean record -> all 4 targets audited
+    # Full site audit stamps remaining clean record -> all 3 targets audited
     full_res = client.post(
         f"/api/v1/chrome/sites/{site_id}/audit/run?project_id=default",
         headers=UI_SYNC_HEADERS,
     )
     assert full_res.status_code == 200
-    assert full_res.json()["coverage"]["audited"] == 4
+    assert full_res.json()["coverage"]["audited"] == 3
     assert full_res.json()["coverage"]["unaudited"] == 0
 
     # Invalid target_kind -> 400

@@ -39,9 +39,10 @@ export function initAudit({
 }) {
   const panel = document.getElementById("tabAudit");
 
-  function filterToTarget(tKind, tId, tLabel) {
+  function filterToTarget(tKind, tId, tLabel, tIds = []) {
     state.auditFilters.targetKind = tKind || "all";
     state.auditFilters.targetId = tId || "";
+    state.auditFilters.targetIds = Array.isArray(tIds) ? tIds.filter(Boolean) : [];
     state.auditFilters.targetLabel = tLabel || "";
     state.auditViewMode = "findings";
     state.selectedAuditId = "";
@@ -51,6 +52,7 @@ export function initAudit({
   function clearTargetFilter() {
     state.auditFilters.targetKind = "all";
     state.auditFilters.targetId = "";
+    state.auditFilters.targetIds = [];
     state.auditFilters.targetLabel = "";
     render();
   }
@@ -183,7 +185,7 @@ export function initAudit({
       return;
     }
 
-    if (state.auditFilters.targetId) {
+    if (state.auditFilters.targetId || (state.auditFilters.targetIds || []).length > 0) {
       const targetBar = document.createElement("div");
       targetBar.className = "audit-target-filter-bar";
       targetBar.appendChild(targetKindBadge(state.auditFilters.targetKind));
@@ -434,20 +436,30 @@ export function initAudit({
       }
 
       const targetTd = document.createElement("td");
-      const lblDiv = document.createElement("div");
-      lblDiv.style.fontFamily = "var(--mono)";
-      lblDiv.style.fontSize = "12px";
-      lblDiv.style.overflowWrap = "anywhere";
-      lblDiv.textContent = t.label || t.target_url || t.target_id;
-      targetTd.appendChild(lblDiv);
-      if (t.target_url && t.target_url !== t.label) {
-        const urlSub = document.createElement("div");
-        urlSub.style.fontSize = "11px";
-        urlSub.style.color = "var(--text-muted)";
-        urlSub.style.overflowWrap = "anywhere";
-        urlSub.textContent = t.target_url;
-        targetTd.appendChild(urlSub);
+      const targetLine = document.createElement("div");
+      targetLine.style.display = "flex";
+      targetLine.style.alignItems = "center";
+      targetLine.style.gap = "6px";
+      const lblSpan = document.createElement("span");
+      lblSpan.style.fontFamily = "var(--mono)";
+      lblSpan.style.fontSize = "12px";
+      lblSpan.style.overflowWrap = "anywhere";
+      lblSpan.textContent = t.label || t.target_url || t.target_id;
+      lblSpan.title = t.target_url || t.label || "";
+      targetLine.appendChild(lblSpan);
+      if (Number(t.capture_count || 1) > 1) {
+        const capB = document.createElement("span");
+        capB.className = "badge src-STRING";
+        capB.textContent = `×${t.capture_count}`;
+        capB.title = `동일 URL ${t.capture_count}회 캡처됨`;
+        targetLine.appendChild(capB);
       }
+      targetTd.appendChild(targetLine);
+
+      const linkedIds = [
+        t.target_id,
+        ...(Array.isArray(t.linked_record_ids) ? t.linked_record_ids : []),
+      ].filter(Boolean);
 
       const statusTd = document.createElement("td");
       const fCnt = Number(t.finding_count || 0);
@@ -459,9 +471,17 @@ export function initAudit({
         fb.title = "클릭하여 이 대상에서 탐지된 항목만 보기";
         fb.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          filterToTarget(t.target_kind, t.target_id, t.label || t.target_url);
+          filterToTarget(t.target_kind, t.target_id, t.label || t.target_url, linkedIds);
         });
         statusTd.appendChild(fb);
+        if (!t.audited_at) {
+          const pb = document.createElement("span");
+          pb.className = "badge badge-audit-none";
+          pb.style.marginLeft = "4px";
+          pb.textContent = "패시브 미실행";
+          pb.title = "수집 시 자동 SAST 탐지만 있으며, Secret·PII·HTTP 헤더 패시브 감사는 미실행 상태입니다.";
+          statusTd.appendChild(pb);
+        }
         if (Number(t.confirmed_count || 0) > 0) {
           const cb = document.createElement("span");
           cb.className = "badge st-2xx";
@@ -485,7 +505,11 @@ export function initAudit({
       timeTd.style.fontFamily = "var(--mono)";
       timeTd.style.fontSize = "11px";
       timeTd.style.color = "var(--text-muted)";
-      timeTd.textContent = t.audited_at ? String(t.audited_at).replace("T", " ").slice(0, 19) : "-";
+      timeTd.textContent = t.audited_at
+        ? String(t.audited_at).replace("T", " ").slice(0, 19)
+        : fCnt > 0
+          ? "정적 SAST만"
+          : "-";
 
       const actTd = document.createElement("td");
       actTd.style.whiteSpace = "nowrap";
@@ -502,6 +526,7 @@ export function initAudit({
           onRunTargetAudit({
             targetKind: t.target_kind,
             targetId: t.target_id,
+            linkedRecordId: t.linked_record_id || "",
             label: t.label || t.target_url,
           });
         });
@@ -515,7 +540,7 @@ export function initAudit({
         viewBtn.textContent = "결과 보기";
         viewBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          filterToTarget(t.target_kind, t.target_id, t.label || t.target_url);
+          filterToTarget(t.target_kind, t.target_id, t.label || t.target_url, linkedIds);
         });
         actTd.appendChild(viewBtn);
       }
@@ -523,11 +548,12 @@ export function initAudit({
       tr.append(kindTd, targetTd, statusTd, timeTd, actTd);
       tr.addEventListener("click", () => {
         if (fCnt > 0) {
-          filterToTarget(t.target_kind, t.target_id, t.label || t.target_url);
+          filterToTarget(t.target_kind, t.target_id, t.label || t.target_url, linkedIds);
         } else if (onRunTargetAudit && !state.auditRunning && !state.auditTargetRunningKey) {
           onRunTargetAudit({
             targetKind: t.target_kind,
             targetId: t.target_id,
+            linkedRecordId: t.linked_record_id || "",
             label: t.label || t.target_url,
           });
         }
@@ -661,7 +687,7 @@ export function initAudit({
       btns.style.flexShrink = "0";
       btns.style.flexWrap = "wrap";
 
-      if (active.target_id && !state.auditFilters.targetId) {
+      if (active.target_id && !(state.auditFilters.targetId || (state.auditFilters.targetIds || []).length > 0)) {
         const sameTargetBtn = document.createElement("button");
         sameTargetBtn.type = "button";
         sameTargetBtn.className = "btn btn-ghost btn-sm";

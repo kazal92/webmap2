@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 from typing import Any
 
+from ..analyzers.resources import is_vendor_script
 from .sqlite_base import utc_now_iso
 
 SEVERITY_ORDER: dict[str, int] = {
@@ -468,6 +469,28 @@ def list_audit_targets(
             entry["max_severity"] = sev
             entry["top_finding_id"] = str(fr["id"])
 
+    def _merge_stats(keys: list[tuple[str, str]]) -> dict[str, Any]:
+        merged = {
+            "finding_count": 0,
+            "max_sev_rank": 99,
+            "max_severity": "",
+            "top_finding_id": "",
+            "confirmed_count": 0,
+            "ignored_count": 0,
+        }
+        for key in keys:
+            st = stats_by_key.get(key)
+            if not st:
+                continue
+            merged["finding_count"] += int(st["finding_count"] or 0)
+            merged["confirmed_count"] += int(st["confirmed_count"] or 0)
+            merged["ignored_count"] += int(st["ignored_count"] or 0)
+            if int(st["finding_count"] or 0) > 0 and int(st["max_sev_rank"]) < merged["max_sev_rank"]:
+                merged["max_sev_rank"] = int(st["max_sev_rank"])
+                merged["max_severity"] = str(st["max_severity"] or "")
+                merged["top_finding_id"] = str(st["top_finding_id"] or "")
+        return merged
+
     targets: list[dict[str, Any]] = []
     by_kind = {
         "record": {"total": 0, "audited": 0},
@@ -483,11 +506,12 @@ def list_audit_targets(
         label: str,
         target_url: str,
         audited_at: str,
+        stat_keys: list[tuple[str, str]],
         is_vendor: bool = False,
         extra: dict[str, Any] | None = None,
     ) -> None:
         nonlocal last_audited_at
-        st = stats_by_key.get((target_kind, target_id), {})
+        st = _merge_stats(stat_keys)
         f_cnt = int(st.get("finding_count") or 0)
         aud_str = str(audited_at or "")
         if aud_str and aud_str > last_audited_at:
@@ -504,6 +528,7 @@ def list_audit_targets(
             "target_url": target_url,
             "is_vendor": is_vendor,
             "audited_at": aud_str,
+            "passive_audited": bool(aud_str),
             "audit_status": audit_status,
             "finding_count": f_cnt,
             "max_severity": str(st.get("max_severity") or ""),
@@ -515,6 +540,21 @@ def list_audit_targets(
             item.update(extra)
         targets.append(item)
 
+    sc_rows = conn.execute(
+        """
+        SELECT id, url, path, source_kind, size_bytes, is_vendor, audited_at
+        FROM chrome_scripts
+        WHERE site_id = ?
+        ORDER BY is_vendor ASC, updated_at DESC
+        """,
+        (site_id,),
+    ).fetchall()
+    all_script_urls: set[str] = set()
+    for sc in sc_rows:
+        u = str(sc["url"] or "")
+        if u:
+            all_script_urls.add(u)
+
     rec_rows = conn.execute(
         """
         SELECT id, method, url, path, query_string, status, mime_type, resource_type, audited_at, created_at
@@ -525,44 +565,65 @@ def list_audit_targets(
         """,
         (site_id,),
     ).fetchall()
+
+    rec_ids_by_url: dict[str, list[str]] = {}
+    pure_http_groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
     for r in rec_rows:
-        qs = f"?{r['query_string']}" if r["query_string"] else ""
+        r_url = str(r["url"] or "")
+        r_id = str(r["id"])
+        if r_url:
+            rec_ids_by_url.setdefault(r_url, []).append(r_id)
+        if r_url in all_script_urls:
+            continue
+        method = str(r["method"] or "GET").upper()
+        pure_http_groups.setdefault((method, r_url), []).append(r)
+
+    for (method, _), grp in pure_http_groups.items():
+        newest = grp[0]
+        qs = f"?{newest['query_string']}" if newest["query_string"] else ""
+        rec_ids = [str(x["id"]) for x in grp]
+        max_audited = max((str(x["audited_at"] or "") for x in grp), default="")
         _push_target(
             target_kind="record",
-            target_id=str(r["id"]),
-            label=f"{str(r['method'] or 'GET').upper()} {r['path']}{qs}",
-            target_url=str(r["url"] or ""),
-            audited_at=str(r["audited_at"] or ""),
+            target_id=str(newest["id"]),
+            label=f"{method} {newest['path']}{qs}",
+            target_url=str(newest["url"] or ""),
+            audited_at=max_audited,
+            stat_keys=[("record", rid) for rid in rec_ids],
             is_vendor=False,
             extra={
-                "method": str(r["method"] or "GET").upper(),
-                "status": r["status"],
-                "mime_type": str(r["mime_type"] or ""),
-                "resource_type": str(r["resource_type"] or ""),
+                "method": method,
+                "status": newest["status"],
+                "mime_type": str(newest["mime_type"] or ""),
+                "resource_type": str(newest["resource_type"] or ""),
+                "capture_count": len(grp),
+                "linked_record_ids": rec_ids,
             },
         )
 
-    sc_clause = "" if include_vendor else "AND is_vendor = 0"
-    sc_rows = conn.execute(
-        f"""
-        SELECT id, url, path, source_kind, size_bytes, is_vendor, audited_at
-        FROM chrome_scripts
-        WHERE site_id = ? {sc_clause}
-        ORDER BY is_vendor ASC, updated_at DESC
-        """,
-        (site_id,),
-    ).fetchall()
     for sc in sc_rows:
+        sc_url = str(sc["url"] or "")
+        eff_vendor = bool(sc["is_vendor"]) or is_vendor_script(sc_url)
+        if not include_vendor and eff_vendor:
+            continue
+        sc_id = str(sc["id"])
+        linked_rec_ids = rec_ids_by_url.get(sc_url, [])
+        stat_keys: list[tuple[str, str]] = [("script", sc_id)]
+        for rid in linked_rec_ids:
+            stat_keys.append(("record", rid))
         _push_target(
             target_kind="script",
-            target_id=str(sc["id"]),
-            label=str(sc["path"] or sc["url"] or ""),
-            target_url=str(sc["url"] or ""),
+            target_id=sc_id,
+            label=str(sc["path"] or sc_url or ""),
+            target_url=sc_url,
             audited_at=str(sc["audited_at"] or ""),
-            is_vendor=bool(sc["is_vendor"]),
+            stat_keys=stat_keys,
+            is_vendor=eff_vendor,
             extra={
                 "source_kind": str(sc["source_kind"] or "js"),
                 "size_bytes": int(sc["size_bytes"] or 0),
+                "linked_record_id": linked_rec_ids[0] if linked_rec_ids else "",
+                "linked_record_ids": linked_rec_ids,
             },
         )
 
@@ -577,13 +638,15 @@ def list_audit_targets(
         (site_id,),
     ).fetchall()
     for sm in sm_rows:
+        sm_id = str(sm["id"])
         sm_url = f"{sm['sourcemap_url']} -> {sm['source_path']}"
         _push_target(
             target_kind="sourcemap_source",
-            target_id=str(sm["id"]),
+            target_id=sm_id,
             label=str(sm["source_path"] or ""),
             target_url=sm_url,
             audited_at=str(sm["audited_at"] or ""),
+            stat_keys=[("sourcemap_source", sm_id)],
             is_vendor=False,
             extra={
                 "size_bytes": int(sm["size_bytes"] or 0),

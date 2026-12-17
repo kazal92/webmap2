@@ -40,6 +40,18 @@ GENERIC_PARAM_KEYS: frozenset[str] = frozenset(
         "format",
         "per_page",
         "page_size",
+        "method",
+        "params",
+        "jsonrpc",
+        "action",
+        "cmd",
+        "command",
+        "version",
+        "v",
+        "mode",
+        "view",
+        "theme",
+        "rendermapsclientside",
     }
 )
 

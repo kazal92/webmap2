@@ -1417,6 +1417,10 @@ test("filterAuditTargets, target-filtered findings, and audit column sorting wor
     filterAuditFindings(findings, { targetKind: "script", targetId: "s1" }).map((f) => f.id),
     ["f1"]
   );
+  assert.deepEqual(
+    filterAuditFindings(findings, { targetIds: ["s1", "r1"] }).map((f) => f.id),
+    ["f1", "f2"]
+  );
 
   const targets = [
     { target_kind: "record", target_id: "r1", label: "GET /api/me", target_url: "https://ex/api/me", audited_at: "2026-12-17T01:00:00Z", audit_status: "findings", finding_count: 1, is_vendor: false },

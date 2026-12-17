@@ -433,6 +433,7 @@ def run_target_audit_sync(
     target_kind: str,
     target_id: str,
     linked_script_id: str = "",
+    linked_record_id: str = "",
     analysis_cfg: AnalysisConfig | None = None,
 ) -> dict[str, Any]:
     """Run passive audit on a single target (record, script, or sourcemap_source) without altering other targets."""
@@ -481,6 +482,14 @@ def run_target_audit_sync(
             if not srow:
                 raise FileNotFoundError(f"Script '{clean_id}' not found")
             sc_row = dict(srow)
+            linked_rec = str(linked_record_id or "").strip()
+            if linked_rec:
+                rrow = conn.execute(
+                    "SELECT * FROM chrome_records WHERE site_id = ? AND id = ?",
+                    (site_id, linked_rec),
+                ).fetchone()
+                if rrow:
+                    rec_row = dict(rrow)
         else:
             mrow = conn.execute(
                 """

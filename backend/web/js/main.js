@@ -505,7 +505,13 @@ async function runSiteAuditFlow() {
   }
 }
 
-async function runTargetAuditFlow({ targetKind, targetId, linkedScriptId = "", label = "" } = {}) {
+async function runTargetAuditFlow({
+  targetKind,
+  targetId,
+  linkedScriptId = "",
+  linkedRecordId = "",
+  label = "",
+} = {}) {
   if (!state.siteId || !targetKind || !targetId || state.auditRunning || state.auditTargetRunningKey) {
     return;
   }
@@ -522,6 +528,7 @@ async function runTargetAuditFlow({ targetKind, targetId, linkedScriptId = "", l
           target_kind: targetKind,
           target_id: targetId,
           linked_script_id: linkedScriptId || "",
+          linked_record_id: linkedRecordId || "",
         }),
       }
     );
@@ -561,6 +568,7 @@ const captureList = initCaptureList({
     severity = "",
     targetKind = "",
     targetId = "",
+    targetIds = [],
     targetLabel = "",
     viewMode = "",
     targetStatus = "",
@@ -573,9 +581,10 @@ const captureList = initCaptureList({
     }
     if (findingId) state.selectedAuditId = findingId;
     if (severity) state.auditFilters.severity = severity;
-    if (targetId) {
+    if (targetId || (Array.isArray(targetIds) && targetIds.length > 0)) {
       state.auditFilters.targetKind = targetKind || "all";
-      state.auditFilters.targetId = targetId;
+      state.auditFilters.targetId = targetId || "";
+      state.auditFilters.targetIds = Array.isArray(targetIds) ? targetIds.filter(Boolean) : [];
       state.auditFilters.targetLabel = targetLabel || targetId;
     }
     switchTab("audit");
@@ -858,6 +867,7 @@ function resetProjectDependentState() {
   state.auditSummary = { total: 0, by_severity: {}, by_category: {} };
   state.auditFilters.targetKind = "all";
   state.auditFilters.targetId = "";
+  state.auditFilters.targetIds = [];
   state.auditFilters.targetLabel = "";
   state.graphData = null;
   state.graphSelectedNode = null;
@@ -1433,6 +1443,7 @@ projectSelect.addEventListener("change", async () => {
   state.reportPreview = null;
   state.auditFilters.targetKind = "all";
   state.auditFilters.targetId = "";
+  state.auditFilters.targetIds = [];
   state.auditFilters.targetLabel = "";
   lastSignatures.session = null;
   resetViewSignatures();
@@ -1465,6 +1476,7 @@ siteSelect.addEventListener("change", async () => {
   state.reportPreview = null;
   state.auditFilters.targetKind = "all";
   state.auditFilters.targetId = "";
+  state.auditFilters.targetIds = [];
   state.auditFilters.targetLabel = "";
   resetViewSignatures();
   await Promise.all([

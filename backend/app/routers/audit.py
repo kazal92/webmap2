@@ -54,6 +54,7 @@ class RunTargetAuditBody(BaseModel):
     target_kind: str
     target_id: str
     linked_script_id: str = ""
+    linked_record_id: str = ""
 
 
 @router.post("/sites/{site_id}/audit/target")
@@ -75,6 +76,7 @@ async def run_target_audit(
             target_kind=body.target_kind,
             target_id=body.target_id,
             linked_script_id=body.linked_script_id,
+            linked_record_id=body.linked_record_id,
             analysis_cfg=cfg,
         )
     except ValueError as exc:

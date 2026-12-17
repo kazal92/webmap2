@@ -624,17 +624,6 @@ export function initPages({
             line2.appendChild(tb);
           }
 
-          for (const rel of r.related_params || []) {
-            const relBtn = document.createElement("button");
-            relBtn.type = "button";
-            relBtn.className = "related-param-chip";
-            relBtn.textContent = `연관 ${rel.param} → ${rel.method} ${rel.path_template}`;
-            relBtn.addEventListener("click", () => {
-              if (onOpenRoute) onOpenRoute({ route_id: rel.route_id, site_id: rel.site_id });
-            });
-            line2.appendChild(relBtn);
-          }
-
           left.append(line1, line2);
 
           const rowActions = document.createElement("div");
