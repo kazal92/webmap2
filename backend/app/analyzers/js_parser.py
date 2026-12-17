@@ -18,6 +18,7 @@ def analyze_js_code(
     timeout_sec: int = 20,
     max_string_refs: int = 2000,
     known_prefixes: list[dict[str, str]] | None = None,
+    imported_symbols: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run `js-analysis.cjs` over `code` via Node.js subprocess and return structured refs."""
     if not code or not code.strip():
@@ -26,6 +27,7 @@ def analyze_js_code(
             "strings": [],
             "sast_hints": [],
             "unresolved_sinks": [],
+            "exports": {},
             "stats": {
                 "ref_count": 0,
                 "string_count": 0,
@@ -42,6 +44,7 @@ def analyze_js_code(
             "url": url,
             "maxStringRefs": int(max_string_refs),
             "knownPrefixes": known_prefixes or [],
+            "importedSymbols": imported_symbols or {},
         },
         ensure_ascii=False,
     )
@@ -77,6 +80,7 @@ def analyze_js_code(
         "strings": parsed.get("strings", []),
         "sast_hints": parsed.get("sast_hints", []),
         "unresolved_sinks": parsed.get("unresolved_sinks", []),
+        "exports": parsed.get("exports") or {},
         "stats": parsed.get(
             "stats",
             {

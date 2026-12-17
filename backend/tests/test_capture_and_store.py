@@ -1126,3 +1126,97 @@ def test_extract_script_context_handles_utf16_emojis_and_mid_string_minified_win
     assert _scan_js_lexer_state(win[:ctx["target_rel_start"]]) == (None, False)
     assert _scan_js_lexer_state(win) == (None, False)
 
+
+def test_cross_session_js_dedupe_continuous_seq_and_chronological_order(client: TestClient) -> None:
+    """Identical JS assets dedupe across sessions while APIs keep per-session records & continuous seq."""
+    js_v1 = 'fetch("/api/v1/ping");'
+    js_v2 = 'fetch("/api/v1/ping-v2");'
+
+    s1 = create_session(client, scope_origin="https://dedupe.example.com")
+    r_js1 = post_capture_record(
+        client,
+        s1,
+        {
+            "url": "https://dedupe.example.com/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": js_v1,
+        },
+    )
+    assert r_js1.status_code == 200
+    assert r_js1.json()["deduped"] is False
+
+    r_api1 = post_capture_record(
+        client,
+        s1,
+        {
+            "url": "https://dedupe.example.com/api/profile",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "request_headers": {"Authorization": "Bearer sess1-token"},
+            "response_body": '{"user":"a"}',
+        },
+    )
+    assert r_api1.json()["deduped"] is False
+    site_id = r_js1.json()["site_id"]
+
+    # Second session loads exact same JS + hits same API -> JS is deduped, API is recorded for Session Diff
+    s2 = create_session(client, scope_origin="https://dedupe.example.com")
+    r_js2 = post_capture_record(
+        client,
+        s2,
+        {
+            "url": "https://dedupe.example.com/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": js_v1,
+        },
+    )
+    assert r_js2.json()["deduped"] is True
+
+    r_api2 = post_capture_record(
+        client,
+        s2,
+        {
+            "url": "https://dedupe.example.com/api/profile",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "request_headers": {"Authorization": "Bearer sess2-newest-token"},
+            "response_body": '{"user":"b"}',
+        },
+    )
+    assert r_api2.json()["deduped"] is False
+
+    # Modified JS content at the same URL creates a new record
+    r_js_mod = post_capture_record(
+        client,
+        s2,
+        {
+            "url": "https://dedupe.example.com/assets/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": js_v2,
+        },
+    )
+    assert r_js_mod.json()["deduped"] is False
+
+    recs = client.get(f"/api/v1/chrome/sites/{site_id}/records?project_id=default").json()["records"]
+    assert len(recs) == 4
+    # Continuous seq 1..4 without collision or skip, ordered newest-first
+    assert [r["seq"] for r in recs] == [4, 3, 2, 1]
+
+    # Latest site auth headers come from newest session (s2)
+    from backend.app.store.route_store import get_latest_site_auth_headers
+    from backend.app.store.sqlite_base import db_session
+
+    db_path = client.app.state.project_store.db_path("default")
+    with db_session(db_path) as conn:
+        hdrs = get_latest_site_auth_headers(conn, site_id)
+    assert hdrs.get("Authorization") == "Bearer sess2-newest-token"
+
+

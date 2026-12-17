@@ -1379,8 +1379,27 @@ function analysisSortRank(rec) {
   return { rank: 0, tie: 0 };
 }
 
+function isJsAssetRecord(rec) {
+  const sk = String(rec?.script_source_kind || "").toLowerCase();
+  if (sk === "js") return true;
+  const mime = String(rec?.mime_type || "").toLowerCase();
+  if (/javascript|ecmascript/i.test(mime)) return true;
+  const rType = String(rec?.resource_type || "").toLowerCase();
+  return rType === "script";
+}
+
+function recordTimeKey(rec) {
+  return String(rec?.started_at || rec?.created_at || "");
+}
+
 export function filterCaptureRecords(records, opts = {}) {
-  const { type = "all", search = "", sortKey = "seq", order = "desc" } = opts;
+  const {
+    type = "all",
+    search = "",
+    sortKey = "seq",
+    order = "desc",
+    collapseDuplicateAssets = false,
+  } = opts;
   const normType = String(type || "all").toLowerCase();
   const q = String(search || "").trim().toLowerCase();
   const dir = order === "asc" ? 1 : -1;
@@ -1432,7 +1451,44 @@ export function filterCaptureRecords(records, opts = {}) {
   const cmpText = (aVal, bVal) =>
     String(aVal || "").localeCompare(String(bVal || ""));
 
-  return matched.slice().sort((a, b) => {
+  let rowsToSort = matched;
+  if (collapseDuplicateAssets) {
+    const folded = [];
+    const jsGroups = new Map();
+    for (const rec of matched) {
+      if (!isJsAssetRecord(rec)) {
+        folded.push(rec);
+        continue;
+      }
+      const key = `${String(rec?.method || "GET").toUpperCase()}|${String(rec?.url || rec?.path || "").split("#")[0]}|${rec?.status ?? ""}`;
+      let grp = jsGroups.get(key);
+      if (!grp) {
+        grp = [];
+        jsGroups.set(key, grp);
+      }
+      grp.push(rec);
+    }
+    for (const grp of jsGroups.values()) {
+      if (grp.length === 1) {
+        folded.push(grp[0]);
+      } else {
+        const sortedGrp = grp.slice().sort((a, b) => {
+          const tc = cmpText(recordTimeKey(b), recordTimeKey(a));
+          if (tc !== 0) return tc;
+          return Number(b?.seq || 0) - Number(a?.seq || 0);
+        });
+        const newest = sortedGrp[0];
+        folded.push({
+          ...newest,
+          _dupCount: sortedGrp.length,
+          _dupIds: sortedGrp.map((r) => r?.id).filter(Boolean),
+        });
+      }
+    }
+    rowsToSort = folded;
+  }
+
+  return rowsToSort.slice().sort((a, b) => {
     let cmp = 0;
     if (sortKey === "method") {
       cmp = cmpText(String(a?.method || "").toUpperCase(), String(b?.method || "").toUpperCase());
@@ -1451,7 +1507,7 @@ export function filterCaptureRecords(records, opts = {}) {
     } else if (sortKey === "duration") {
       cmp = Number(a?.duration_ms ?? -1) - Number(b?.duration_ms ?? -1);
     } else if (sortKey === "time") {
-      cmp = cmpText(a?.started_at || "", b?.started_at || "");
+      cmp = cmpText(recordTimeKey(a), recordTimeKey(b));
     } else {
       cmp = Number(a?.seq || 0) - Number(b?.seq || 0);
     }

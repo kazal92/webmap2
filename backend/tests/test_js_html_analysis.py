@@ -1380,6 +1380,171 @@ def test_project_wide_reanalyze_across_multiple_domains(client: TestClient):
     assert "/api/beta/submit" in beta_routes
 
 
+def test_rolldown_cross_chunk_import_order_and_standalone_fallback(client: TestClient):
+    """Rolldown code-split chunks resolve baseURL across chunks regardless of capture order."""
+    lib_chunk = (
+        'import{a as e}from"./vendor-axios.js";'
+        'const w=e.create({baseURL:"/api"});'
+        'export{w};'
+    )
+    feature_chunk = (
+        'import{r as e}from"./rolldown-runtime-QTnfLwEv.js";'
+        'import{w as l}from"./zod.lib-BvaO6ERA.js";'
+        'async function p(e,{userName:t,deptName:n}){'
+        'let{data:r}=await l.get(`/admin/bi-user`,{params:{searchType:e,...t&&{userName:t},...n&&{deptName:n}}});'
+        'return r;}'
+        'export{p};'
+    )
+
+    # 1. Capture feature chunk BEFORE lib chunk (dependent refresh must update /admin/bi-user -> /api/admin/bi-user)
+    sess = create_session(client, scope_origin="https://rolldown.example.com", include_subdomains=True)
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://rolldown.example.com/assets/bi-user-Cz9fMK7L.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": feature_chunk,
+        },
+    )
+    fl1 = client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+    assert fl1.status_code == 200
+
+    site_id = next(
+        s["id"]
+        for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]
+        if s["origin"] == "https://rolldown.example.com"
+    )
+    standalone_routes = {
+        (r["method"], r["path_template"]): r
+        for r in client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    }
+    assert ("GET", "/admin/bi-user") in standalone_routes
+    bi_only = standalone_routes[("GET", "/admin/bi-user")]
+    assert bi_only["has_call"] is True
+    assert set(bi_only["params"].get("query", [])) >= {"searchType", "userName", "deptName"}
+
+    # Capture lib chunk afterwards -> dependent refresh picks up baseURL="/api"
+    post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://rolldown.example.com/assets/zod.lib-BvaO6ERA.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": lib_chunk,
+        },
+    )
+    fl2 = client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+    assert fl2.status_code == 200
+
+    merged_routes = {
+        (r["method"], r["path_template"]): r
+        for r in client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    }
+    assert ("GET", "/api/admin/bi-user") in merged_routes
+    api_route = merged_routes[("GET", "/api/admin/bi-user")]
+    assert api_route["has_call"] is True
+    assert set(api_route["params"].get("query", [])) >= {"searchType", "userName", "deptName"}
+
+    # 2. Full project reanalyze uses topological sort so lib chunk always runs before feature chunk
+    re_resp = client.post(f"/api/v1/chrome/sites/{site_id}/reanalyze?project_id=default", headers=UI_SYNC_HEADERS)
+    assert re_resp.status_code == 200
+    after_re = {
+        (r["method"], r["path_template"]): r
+        for r in client.get(f"/api/v1/chrome/sites/{site_id}/routes?project_id=default").json()["routes"]
+    }
+    assert ("GET", "/api/admin/bi-user") in after_re
+    assert ("GET", "/admin/bi-user") not in after_re
+
+
+def test_universal_js_syntax_normalization_duck_typing_and_guards():
+    """Bundler idioms, cross-chunk constants, duck-typing, TemplateLiteral net, and false-positive guards."""
+    code = r"""
+    import { c as extClient } from "./shared-client.js";
+    import { ENDPOINTS, API_PREFIX } from "./constants.js";
+
+    const cond = Math.random() > 0.5;
+    const basePart = "/api";
+
+    async function callAll() {
+      // 1. Indirect sequence call (0, client.post) + ternary spread + Object.assign
+      await (0, extClient.post)(["/api", "v2", "users"].join("/"), Object.assign({}, { role: "admin" }, cond ? { teamId: 1 } : { orgId: 2 }));
+
+      // 2. .concat() + imported constant
+      await extClient.get(basePart.concat("/items"));
+      await extClient.get(API_PREFIX.concat(ENDPOINTS.AUDIT));
+
+      // 3. Webpack numeric module chunk call().method
+      await r(8492).post("/v1/orders", { orderId: 1, currency: "KRW" });
+
+      // 4. Config-object HTTP helper without explicit baseURL (method + headers)
+      httpReq({ url: "/v1/submit", method: "POST", headers: { "X-Test": "1" }, data: { submitToken: "x" } });
+
+      // 5. Dynamic template literal backup net
+      const dynUrl = `/v1/users/${userId}/roles`;
+      customMysteryInvoker(dynUrl);
+    }
+
+    // 6. Local wrapper must still propagate via Sink -> Caller (not duck-typed as /list)
+    const innerApi = axios.create({ baseURL: "" });
+    const userApi = {
+      get(p) {
+        return innerApi.get("/internal" + p);
+      }
+    };
+    function runLocal() {
+      return userApi.get("/list");
+    }
+
+    // 7. False positives that MUST NOT produce HTTP CALL refs or noisy STRINGs
+    const m = new Map();
+    m.get("/not-an-api");
+    router.get("/health", (req, res) => res.send("ok"));
+    openModal({ url: "/help-modal" });
+    const styled = css`/a/b`;
+    const badDyn = `/${anything}`;
+    """
+
+    res = analyze_js_code(
+        code,
+        imported_symbols={
+            "./shared-client.js": {"c": {"kind": "axios", "baseURL": ""}},
+            "./constants.js": {
+                "API_PREFIX": {"kind": "string", "value": "/v3"},
+                "ENDPOINTS": {"kind": "object", "props": {"AUDIT": "/audit"}},
+            },
+        },
+    )
+    refs_by_target = {(r["method"], r["raw_target"]): r for r in res["refs"]}
+    str_targets = {s["raw_target"] for s in res["strings"]}
+
+    assert ("POST", "/api/v2/users") in refs_by_target
+    assert set(refs_by_target[("POST", "/api/v2/users")]["fields"]) >= {"role", "teamId", "orgId"}
+    assert ("GET", "/api/items") in refs_by_target
+    assert ("GET", "/v3/audit") in refs_by_target
+    assert ("POST", "/v1/orders") in refs_by_target
+    assert set(refs_by_target[("POST", "/v1/orders")]["fields"]) >= {"orderId", "currency"}
+    assert ("POST", "/v1/submit") in refs_by_target
+    assert "submitToken" in refs_by_target[("POST", "/v1/submit")]["fields"]
+    assert ("GET", "/internal/list") in refs_by_target
+    assert ("GET", "/list") not in refs_by_target
+
+    # Dynamic backtick backup net caught dynUrl
+    assert "/v1/users/${userId}/roles" in str_targets
+
+    # Rejected false positives
+    assert ("GET", "/not-an-api") not in refs_by_target
+    assert ("GET", "/health") not in refs_by_target
+    assert ("GET", "/help-modal") not in refs_by_target
+    assert "/a/b" not in str_targets
+    assert "/${anything}" not in str_targets
+
+
+
 
 
 

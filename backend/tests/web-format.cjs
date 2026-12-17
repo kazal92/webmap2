@@ -1310,3 +1310,93 @@ test("prettyFormatCode anchorOffsets locates exact minified target call line for
   const slice = formatted.text.slice(mappedStart, mappedEnd);
   assert.ok(slice.includes("v1/front/captcha/verify-captcha"), slice);
 });
+
+test("filterCaptureRecords folds duplicate JS assets and orders multi-session records chronologically", async () => {
+  const { filterCaptureRecords } = await loadFormatModule();
+  const multiRecs = [
+    {
+      id: "js-old",
+      seq: 9,
+      method: "GET",
+      url: "https://app.example/assets/bi-user.js",
+      path: "/assets/bi-user.js",
+      mime_type: "application/javascript",
+      script_source_kind: "js",
+      status: 200,
+      analysis_status: "done",
+      started_at: "2026-12-17T03:46:04Z",
+    },
+    {
+      id: "api-1",
+      seq: 1,
+      method: "GET",
+      url: "https://app.example/api/profile",
+      path: "/api/profile",
+      mime_type: "application/json",
+      resource_type: "Fetch",
+      status: 200,
+      analysis_status: "",
+      started_at: "2026-12-17T03:54:02Z",
+    },
+    {
+      id: "js-mid",
+      seq: 6,
+      method: "GET",
+      url: "https://app.example/assets/bi-user.js",
+      path: "/assets/bi-user.js",
+      mime_type: "application/javascript",
+      script_source_kind: "js",
+      status: 200,
+      analysis_status: "done",
+      started_at: "2026-12-17T03:48:42Z",
+    },
+    {
+      id: "api-2",
+      seq: 2,
+      method: "GET",
+      url: "https://app.example/api/profile",
+      path: "/api/profile",
+      mime_type: "application/json",
+      resource_type: "Fetch",
+      status: 200,
+      analysis_status: "",
+      started_at: "2026-12-17T03:55:13Z",
+    },
+    {
+      id: "js-new",
+      seq: 3,
+      method: "GET",
+      url: "https://app.example/assets/bi-user.js",
+      path: "/assets/bi-user.js",
+      mime_type: "application/javascript",
+      script_source_kind: "js",
+      status: 200,
+      analysis_status: "done",
+      started_at: "2026-12-17T03:55:10Z",
+    },
+  ];
+
+  const folded = filterCaptureRecords(multiRecs, {
+    sortKey: "time",
+    order: "desc",
+    collapseDuplicateAssets: true,
+  });
+  // API rows stay separate; 3 identical JS rows collapse to newest 1 with _dupCount=3
+  assert.deepEqual(
+    folded.map((r) => r.id),
+    ["api-2", "js-new", "api-1"]
+  );
+  const jsRow = folded.find((r) => r.id === "js-new");
+  assert.equal(jsRow._dupCount, 3);
+  assert.deepEqual(jsRow._dupIds, ["js-new", "js-mid", "js-old"]);
+
+  const unfolded = filterCaptureRecords(multiRecs, {
+    sortKey: "time",
+    order: "desc",
+    collapseDuplicateAssets: false,
+  });
+  assert.deepEqual(
+    unfolded.map((r) => r.id),
+    ["api-2", "js-new", "api-1", "js-mid", "js-old"]
+  );
+});

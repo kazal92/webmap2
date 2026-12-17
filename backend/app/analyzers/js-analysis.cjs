@@ -23,6 +23,64 @@ const traverse = require("@babel/traverse").default;
 
 const HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
 const AXIOS_SIGNATURE_PROPS = new Set(["AxiosHeaders", "AxiosError", "isAxiosError", "HttpStatusCode", "getAdapter"]);
+const NON_HTTP_GLOBALS = new Set([
+  "Map",
+  "WeakMap",
+  "Set",
+  "WeakSet",
+  "Headers",
+  "URLSearchParams",
+  "FormData",
+  "Reflect",
+  "Object",
+  "Array",
+  "Math",
+  "JSON",
+  "Date",
+  "RegExp",
+  "Promise",
+  "Symbol",
+  "Proxy",
+  "console",
+  "window",
+  "document",
+  "localStorage",
+  "sessionStorage",
+  "caches",
+  "history",
+  "location",
+  "navigator",
+  "process",
+  "Buffer",
+  "Intl",
+  "crypto",
+  "performance",
+  "screen",
+  "URL",
+  "Error",
+  "Number",
+  "String",
+  "Boolean",
+  "BigInt",
+  "Atomics",
+  "WebAssembly",
+]);
+const NON_HTTP_CHAIN_PROPS = new Set(["searchParams", "headers", "cookies", "dataset", "classList", "style"]);
+const HTTP_ONLY_OPTION_KEYS = new Set([
+  "params",
+  "headers",
+  "responsetype",
+  "withcredentials",
+  "timeout",
+  "baseurl",
+  "prefixurl",
+  "signal",
+  "onuploadprogress",
+  "ondownloadprogress",
+  "searchparams",
+]);
+const STRICT_CONFIG_OBJ_KEYS = new Set(["headers", "responsetype", "withcredentials", "baseurl", "prefixurl"]);
+const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|cjs|css|scss|less|map|png|jpe?g|gif|svg|webp|ico|bmp|woff2?|ttf|eot|otf|mp3|mp4|webm|pdf|zip)(?:\?|$|#)/i;
 const GENERIC_METHOD_NAMES = new Set([
   "get",
   "set",
@@ -103,26 +161,64 @@ function parseSource(code) {
   }
 }
 
+function isPureSequencePrefix(node) {
+  if (!node) return false;
+  if (
+    node.type === "NumericLiteral" ||
+    node.type === "StringLiteral" ||
+    node.type === "BooleanLiteral" ||
+    node.type === "NullLiteral"
+  ) {
+    return true;
+  }
+  return node.type === "UnaryExpression" && node.operator === "void";
+}
+
 function unwrapExpr(node) {
   let cur = node;
-  while (
-    cur &&
-    (cur.type === "TSAsExpression" ||
+  while (cur) {
+    if (
+      cur.type === "TSAsExpression" ||
       cur.type === "TSTypeAssertion" ||
       cur.type === "TSNonNullExpression" ||
       cur.type === "TSSatisfiesExpression" ||
-      cur.type === "ParenthesizedExpression")
-  ) {
-    cur = cur.expression;
+      cur.type === "ParenthesizedExpression"
+    ) {
+      cur = cur.expression;
+      continue;
+    }
+    if (
+      cur.type === "SequenceExpression" &&
+      Array.isArray(cur.expressions) &&
+      cur.expressions.length >= 2 &&
+      cur.expressions.slice(0, -1).every(isPureSequencePrefix)
+    ) {
+      cur = cur.expressions[cur.expressions.length - 1];
+      continue;
+    }
+    break;
   }
   return cur;
+}
+
+function getStaticString(rawNode) {
+  const n = unwrapExpr(rawNode);
+  if (!n) return null;
+  if (n.type === "StringLiteral") return n.value;
+  if (n.type === "TemplateLiteral" && (!n.expressions || n.expressions.length === 0)) {
+    let out = "";
+    for (const q of n.quasis || []) {
+      out += (q.value && (q.value.cooked ?? q.value.raw)) || "";
+    }
+    return out;
+  }
+  return null;
 }
 
 function getPropName(node) {
   if (!node) return null;
   if (node.type === "Identifier") return node.name;
-  if (node.type === "StringLiteral") return node.value;
-  return null;
+  return getStaticString(node);
 }
 
 function makeSnippet(code, node) {
@@ -179,6 +275,17 @@ function looksLikeEndpointString(str) {
   if (s.startsWith("/") && s.length > 1 && !s.startsWith("//")) return true;
   if ((s.startsWith("./") || s.startsWith("../")) && s.length > 2) return true;
   if (/\.(?:do|jsp|jspx|aspx|asp|php|action)(?:\?|$)/i.test(s)) return true;
+  return false;
+}
+
+function looksLikeDuckTypeUrl(val, dynamic = false) {
+  if (!val || typeof val !== "string") return false;
+  const s = val.trim();
+  if (!looksLikeEndpointString(s)) return false;
+  if (STATIC_ASSET_EXT_RE.test(s)) return false;
+  if (s.startsWith("/") && !s.startsWith("//")) return true;
+  if (/^https?:\/\//i.test(s)) return true;
+  if (dynamic && /\/[A-Za-z0-9._-]+/.test(s)) return true;
   return false;
 }
 
@@ -254,7 +361,116 @@ function isFnExprNode(node) {
   return Boolean(node && (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression"));
 }
 
-function collectSymbolTables(ast) {
+function isImportBinding(binding) {
+  return Boolean(
+    binding &&
+      binding.path &&
+      (binding.path.isImportSpecifier() ||
+        binding.path.isImportDefaultSpecifier() ||
+        binding.path.isImportNamespaceSpecifier())
+  );
+}
+
+function isCallRootedMember(node) {
+  let cur = unwrapExpr(node);
+  while (cur && cur.type === "MemberExpression") {
+    cur = unwrapExpr(cur.object);
+  }
+  return Boolean(cur && cur.type === "CallExpression");
+}
+
+function objectHasAnyKey(rawNode, keySet, tables = null, depth = 0) {
+  if (depth > 4) return false;
+  let obj = unwrapExpr(rawNode);
+  if (!obj) return false;
+  if (
+    obj.type === "Identifier" &&
+    tables &&
+    tables.objectExprNodes &&
+    (tables.varDefCounts.get(obj.name) || 0) <= 1
+  ) {
+    obj = tables.objectExprNodes.get(obj.name) || null;
+  }
+  if (!obj || obj.type !== "ObjectExpression") return false;
+  for (const prop of obj.properties || []) {
+    if (prop.type === "ObjectProperty" || prop.type === "ObjectMethod") {
+      const k = getPropName(prop.key);
+      if (k && keySet.has(k.toLowerCase())) return true;
+    } else if (prop.type === "SpreadElement") {
+      if (objectHasAnyKey(prop.argument, keySet, tables, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function evalArrayJoinOrConcat(node, evalFn) {
+  if (!node || node.type !== "CallExpression") return null;
+  const callee = unwrapExpr(node.callee);
+  if (!callee || callee.type !== "MemberExpression" || callee.computed) return null;
+  const prop = getPropName(callee.property);
+  const args = node.arguments || [];
+  if (prop === "join") {
+    const arr = unwrapExpr(callee.object);
+    if (!arr || arr.type !== "ArrayExpression") return null;
+    let sep = ",";
+    if (args.length >= 1) {
+      const sepStr = getStaticString(args[0]);
+      if (sepStr !== null) {
+        sep = sepStr;
+      } else {
+        const sepEv = evalFn(args[0]);
+        if (!sepEv || sepEv.dynamic) return null;
+        sep = sepEv.value;
+      }
+    }
+    const parts = [];
+    let dynamic = false;
+    let hasStaticPart = false;
+    for (const el of arr.elements || []) {
+      if (!el || el.type === "SpreadElement") return null;
+      const ev = evalFn(el);
+      if (ev && !ev.dynamic) {
+        parts.push(ev.value);
+        if (String(ev.value).trim()) hasStaticPart = true;
+      } else if (ev && ev.dynamic && ev.value) {
+        dynamic = true;
+        parts.push(ev.value);
+      } else {
+        dynamic = true;
+        const u = unwrapExpr(el);
+        const hint = u && u.type === "Identifier" ? u.name : "param";
+        parts.push(`\${${hint}}`);
+      }
+    }
+    if (!hasStaticPart || parts.length === 0) return null;
+    return { value: parts.join(sep), dynamic };
+  }
+  if (prop === "concat") {
+    const recvEv = evalFn(callee.object);
+    if (!recvEv) return null;
+    let out = recvEv.value;
+    let dynamic = Boolean(recvEv.dynamic);
+    for (const arg of args) {
+      if (!arg || arg.type === "SpreadElement") return null;
+      const ev = evalFn(arg);
+      if (ev && !ev.dynamic) {
+        out += ev.value;
+      } else if (ev && ev.dynamic && ev.value) {
+        dynamic = true;
+        out += ev.value;
+      } else {
+        dynamic = true;
+        const u = unwrapExpr(arg);
+        const hint = u && u.type === "Identifier" ? u.name : "param";
+        out += `\${${hint}}`;
+      }
+    }
+    return { value: out, dynamic };
+  }
+  return null;
+}
+
+function collectSymbolTables(ast, importedSymbols = {}) {
   const stringVars = new Map();
   const uniqueVarInits = new Map();
   const objectVars = new Map();
@@ -289,6 +505,13 @@ function collectSymbolTables(ast) {
   const thisStringProps = new Map();
   const thisPropDefCounts = new Map();
   const classThisProps = new WeakMap();
+  const importedBindings = new Map();
+  const namespaceImports = new Map();
+  const nonHttpVars = new Set();
+  const exportBindings = new Map();
+  const reexportedSymbols = new Map();
+  const inferredHttpImports = new Set();
+  let directDefaultExportNode = null;
 
   function recordThisProp(classNode, propName, val) {
     if (!propName || typeof val !== "string" || !val) return;
@@ -506,6 +729,9 @@ function collectSymbolTables(ast) {
         if (binding.path && binding.path.isVariableDeclarator() && binding.path.node.init) {
           return evalSimpleExpr(binding.path.node.init, binding.path.scope, depth + 1, nextVisited);
         }
+        if (isImportBinding(binding) && stringVars.has(node.name)) {
+          return { value: stringVars.get(node.name), dynamic: false };
+        }
         return null;
       }
       if ((varDefCounts.get(node.name) || 0) <= 1) {
@@ -548,8 +774,10 @@ function collectSymbolTables(ast) {
       if (!node.computed) {
         const objNode = unwrapExpr(node.object);
         if (objNode && objNode.type === "Identifier" && prop) {
-          const hasBinding = scope ? Boolean(scope.getBinding(objNode.name)) : false;
-          if (!hasBinding && (varDefCounts.get(objNode.name) || 0) <= 1) {
+          const binding = scope ? scope.getBinding(objNode.name) : null;
+          const canUseStaticMap =
+            isImportBinding(binding) || (!binding && (varDefCounts.get(objNode.name) || 0) <= 1);
+          if (canUseStaticMap) {
             const obj = objectVars.get(objNode.name);
             if (obj && obj.has(prop)) {
               return { value: obj.get(prop), dynamic: false };
@@ -558,6 +786,9 @@ function collectSymbolTables(ast) {
         }
       }
       return null;
+    }
+    if (node.type === "CallExpression") {
+      return evalArrayJoinOrConcat(node, (sub) => evalSimpleExpr(sub, scope, depth + 1, visitedIds));
     }
     if (node.type === "LogicalExpression" && (node.operator === "||" || node.operator === "??")) {
       const l = evalSimpleExpr(node.left, scope, depth + 1, visitedIds);
@@ -611,18 +842,51 @@ function collectSymbolTables(ast) {
     return null;
   }
 
-  function extractKeysFromObjectExpr(rawObjNode, outSet) {
-    const objNode = unwrapExpr(rawObjNode);
-    if (!objNode || objNode.type !== "ObjectExpression") return;
-    for (const prop of objNode.properties) {
-      if (prop.type === "ObjectProperty" || prop.type === "ObjectMethod") {
-        const k = getPropName(prop.key);
-        if (k) outSet.add(k);
-      } else if (prop.type === "SpreadElement") {
-        const arg = unwrapExpr(prop.argument);
-        if (arg && arg.type === "Identifier" && (varDefCounts.get(arg.name) || 0) <= 1) {
-          const keys = objectKeysVars.get(arg.name);
-          if (keys) keys.forEach((k) => outSet.add(k));
+  function extractKeysFromObjectExpr(rawNode, outSet, depth = 0, visited = new Set()) {
+    if (depth > 8 || !rawNode) return;
+    const n = unwrapExpr(rawNode);
+    if (!n || visited.has(n)) return;
+    visited.add(n);
+
+    if (n.type === "ObjectExpression") {
+      for (const prop of n.properties) {
+        if (prop.type === "ObjectProperty" || prop.type === "ObjectMethod") {
+          const k = getPropName(prop.key);
+          if (k) outSet.add(k);
+        } else if (prop.type === "SpreadElement") {
+          extractKeysFromObjectExpr(prop.argument, outSet, depth + 1, visited);
+        }
+      }
+      return;
+    }
+    if (n.type === "Identifier" && (varDefCounts.get(n.name) || 0) <= 1) {
+      const ok = objectKeysVars.get(n.name);
+      if (ok) ok.forEach((k) => outSet.add(k));
+      const fd = formDataVars.get(n.name);
+      if (fd) fd.forEach((k) => outSet.add(k));
+      const us = urlSearchVars.get(n.name);
+      if (us) us.forEach((k) => outSet.add(k));
+      return;
+    }
+    if (n.type === "LogicalExpression") {
+      if (n.operator === "&&") {
+        extractKeysFromObjectExpr(n.right, outSet, depth + 1, visited);
+      } else if (n.operator === "||" || n.operator === "??") {
+        extractKeysFromObjectExpr(n.left, outSet, depth + 1, visited);
+        extractKeysFromObjectExpr(n.right, outSet, depth + 1, visited);
+      }
+      return;
+    }
+    if (n.type === "ConditionalExpression") {
+      extractKeysFromObjectExpr(n.consequent, outSet, depth + 1, visited);
+      extractKeysFromObjectExpr(n.alternate, outSet, depth + 1, visited);
+      return;
+    }
+    if (n.type === "CallExpression") {
+      const ch = getMemberChain(n.callee);
+      if (ch && ch.join(".") === "Object.assign") {
+        for (const arg of n.arguments || []) {
+          extractKeysFromObjectExpr(arg, outSet, depth + 1, visited);
         }
       }
     }
@@ -637,6 +901,178 @@ function collectSymbolTables(ast) {
   }
 
   traverse(ast, {
+    ImportDeclaration(path) {
+      const src = path.node.source ? path.node.source.value : "";
+      const modExports =
+        src && importedSymbols && typeof importedSymbols[src] === "object" && importedSymbols[src]
+          ? importedSymbols[src]
+          : null;
+      for (const spec of path.node.specifiers || []) {
+        const localName = spec.local ? spec.local.name : "";
+        if (!localName) continue;
+        if (spec.type === "ImportNamespaceSpecifier") {
+          importedBindings.set(localName, { source: src, importedName: "*" });
+          if (modExports) {
+            namespaceImports.set(localName, modExports);
+            const strProps = new Map();
+            for (const [k, sym] of Object.entries(modExports)) {
+              if (sym && sym.kind === "string" && typeof sym.value === "string") {
+                strProps.set(k, sym.value);
+              }
+            }
+            if (strProps.size > 0) objectVars.set(localName, strProps);
+          }
+          continue;
+        }
+        const expName =
+          spec.type === "ImportDefaultSpecifier" ? "default" : getPropName(spec.imported);
+        if (!expName) continue;
+        importedBindings.set(localName, { source: src, importedName: expName });
+        const sym = modExports ? modExports[expName] : null;
+        if (!sym || typeof sym !== "object") continue;
+        if (sym.kind === "axios") {
+          axiosInstances.set(localName, sym.baseURL || "");
+        } else if (sym.kind === "options_client") {
+          optionsClientInstances.set(localName, {
+            kind: sym.clientKind || "ofetch",
+            baseURL: sym.baseURL || "",
+          });
+        } else if (sym.kind === "destructured_client") {
+          destructuredClients.set(localName, {
+            client: src,
+            method: sym.method || "GET",
+            baseURL: sym.baseURL || "",
+          });
+        } else if (sym.kind === "string" && typeof sym.value === "string") {
+          stringVars.set(localName, sym.value);
+        } else if (sym.kind === "object" && sym.props && typeof sym.props === "object") {
+          const propMap = new Map();
+          const kSet = new Set();
+          for (const [pk, pv] of Object.entries(sym.props)) {
+            kSet.add(pk);
+            if (typeof pv === "string") propMap.set(pk, pv);
+          }
+          if (propMap.size > 0) objectVars.set(localName, propMap);
+          if (kSet.size > 0) objectKeysVars.set(localName, kSet);
+        }
+      }
+    },
+    ExportNamedDeclaration(path) {
+      const node = path.node;
+      if (node.declaration) {
+        if (node.declaration.type === "VariableDeclaration") {
+          for (const decl of node.declaration.declarations || []) {
+            if (decl.id && decl.id.type === "Identifier") {
+              exportBindings.set(decl.id.name, decl.id.name);
+            }
+          }
+        } else if (node.declaration.type === "FunctionDeclaration" && node.declaration.id) {
+          exportBindings.set(node.declaration.id.name, node.declaration.id.name);
+        }
+        return;
+      }
+      if (node.source) {
+        const src = node.source.value;
+        const modExports = src && importedSymbols ? importedSymbols[src] : null;
+        if (modExports && typeof modExports === "object") {
+          for (const spec of node.specifiers || []) {
+            if (spec.type === "ExportSpecifier") {
+              const impName = getPropName(spec.local);
+              const expName = getPropName(spec.exported);
+              if (impName && expName && modExports[impName]) {
+                reexportedSymbols.set(expName, modExports[impName]);
+              }
+            } else if (spec.type === "ExportDefaultSpecifier" && modExports.default) {
+              const expName = getPropName(spec.exported);
+              if (expName) reexportedSymbols.set(expName, modExports.default);
+            }
+          }
+        }
+        return;
+      }
+      for (const spec of node.specifiers || []) {
+        if (spec.type === "ExportSpecifier" && spec.local && spec.local.type === "Identifier") {
+          const expName = getPropName(spec.exported);
+          if (expName) exportBindings.set(expName, spec.local.name);
+        }
+      }
+    },
+    ExportAllDeclaration(path) {
+      const src = path.node.source ? path.node.source.value : "";
+      const modExports = src && importedSymbols ? importedSymbols[src] : null;
+      if (modExports && typeof modExports === "object") {
+        for (const [k, sym] of Object.entries(modExports)) {
+          if (k !== "default" && sym) reexportedSymbols.set(k, sym);
+        }
+      }
+    },
+    ExportDefaultDeclaration(path) {
+      const decl = unwrapExpr(path.node.declaration);
+      if (!decl) return;
+      if (decl.type === "Identifier") {
+        exportBindings.set("default", decl.name);
+        return;
+      }
+      if (decl.type === "FunctionDeclaration" && decl.id && decl.id.name) {
+        exportBindings.set("default", decl.id.name);
+        return;
+      }
+      directDefaultExportNode = { node: decl, scope: path.scope };
+      const synName = "__default_export__";
+      exportBindings.set("default", synName);
+      const staticVal = getStaticString(decl);
+      if (staticVal !== null) {
+        stringVars.set(synName, staticVal);
+      } else if (decl.type === "ObjectExpression") {
+        objectExprNodes.set(synName, decl);
+        const keySet = new Set();
+        const strMap = new Map();
+        extractKeysFromObjectExpr(decl, keySet);
+        for (const prop of decl.properties) {
+          if (prop.type === "ObjectProperty") {
+            const k = getPropName(prop.key);
+            if (k) {
+              const val = unwrapExpr(prop.value);
+              if (val && !isFnExprNode(val)) {
+                const ev = evalSimpleExpr(val, path.scope);
+                if (ev && !ev.dynamic) strMap.set(k, ev.value);
+              }
+            }
+          }
+        }
+        objectKeysVars.set(synName, keySet);
+        if (strMap.size > 0) objectVars.set(synName, strMap);
+      } else if (decl.type === "CallExpression") {
+        const chain = getMemberChain(decl.callee);
+        if (chain && chain.length === 2 && (chain[1] === "create" || chain[1] === "extend")) {
+          const cRoot = chain[0];
+          if (cRoot === "ky" || cRoot === "ofetch" || cRoot === "$fetch") {
+            pendingOptionsClients.push({
+              varName: synName,
+              kind: cRoot === "ky" ? "ky" : "ofetch",
+              parentName: "",
+              cfgArg: decl.arguments[0],
+              scope: path.scope,
+            });
+          } else if (chain[1] === "extend") {
+            pendingOptionsClients.push({
+              varName: synName,
+              kind: "",
+              parentName: cRoot,
+              cfgArg: decl.arguments[0],
+              scope: path.scope,
+            });
+          } else if (chain[1] === "create") {
+            pendingCreateCalls.push({
+              varName: synName,
+              objName: cRoot,
+              cfgArg: decl.arguments[0],
+              scope: path.scope,
+            });
+          }
+        }
+      }
+    },
     Function(path) {
       for (const rawP of path.node.params || []) {
         const p = rawP.type === "TSParameterProperty" ? rawP.parameter : rawP;
@@ -737,11 +1173,17 @@ function collectSymbolTables(ast) {
         if (!uniqueVarInits.has(name)) {
           uniqueVarInits.set(name, { node: init, scope: path.scope });
         }
-        if (init.type === "StringLiteral") {
-          stringVars.set(name, init.value);
+        const staticStr = getStaticString(init);
+        if (staticStr !== null) {
+          stringVars.set(name, staticStr);
           return;
         }
-        if (init.type === "TemplateLiteral" || init.type === "BinaryExpression" || init.type === "NewExpression") {
+        if (
+          init.type === "TemplateLiteral" ||
+          init.type === "BinaryExpression" ||
+          init.type === "NewExpression" ||
+          init.type === "CallExpression"
+        ) {
           const ev = evalSimpleExpr(init, path.scope);
           if (ev && !ev.dynamic) {
             stringVars.set(name, ev.value);
@@ -752,11 +1194,11 @@ function collectSymbolTables(ast) {
           objectExprNodes.set(name, init);
           const keySet = new Set();
           const strMap = new Map();
+          extractKeysFromObjectExpr(init, keySet);
           for (const prop of init.properties) {
             if (prop.type === "ObjectProperty") {
               const k = getPropName(prop.key);
               if (k) {
-                keySet.add(k);
                 const val = unwrapExpr(prop.value);
                 if (val && !isFnExprNode(val)) {
                   const ev = evalSimpleExpr(val, path.scope);
@@ -770,11 +1212,15 @@ function collectSymbolTables(ast) {
           return;
         }
         if (init.type === "NewExpression" && init.callee.type === "Identifier") {
-          if (init.callee.name === "FormData") {
+          const cName = init.callee.name;
+          if (NON_HTTP_GLOBALS.has(cName)) {
+            nonHttpVars.add(name);
+          }
+          if (cName === "FormData") {
             formDataVars.set(name, new Set());
             return;
           }
-          if (init.callee.name === "URLSearchParams") {
+          if (cName === "URLSearchParams") {
             const keys = new Set();
             if (init.arguments[0]) {
               const arg0 = unwrapExpr(init.arguments[0]);
@@ -861,6 +1307,16 @@ function collectSymbolTables(ast) {
     AssignmentExpression(path) {
       const left = unwrapExpr(path.node.left);
       if (left && left.type === "MemberExpression" && !left.computed) {
+        const lChain = getMemberChain(left);
+        if (lChain && lChain.length === 3 && lChain[1] === "defaults" && lChain[2] === "baseURL") {
+          const ev = evalSimpleExpr(path.node.right, path.scope);
+          if (ev && !ev.dynamic) {
+            axiosInstances.set(lChain[0], ev.value);
+          } else if (!axiosInstances.has(lChain[0])) {
+            axiosInstances.set(lChain[0], "");
+          }
+          return;
+        }
         const obj = unwrapExpr(left.object);
         const prop = getPropName(left.property);
         if (obj && obj.type === "Identifier" && prop && AXIOS_SIGNATURE_PROPS.has(prop)) {
@@ -876,14 +1332,63 @@ function collectSymbolTables(ast) {
       }
     },
     CallExpression(path) {
-      const chain = getMemberChain(path.node.callee);
-      if (!chain || chain.length !== 2) return;
-      const [objName, methodName] = chain;
-      if (methodName !== "append" && methodName !== "set") return;
-      const arg0 = unwrapExpr(path.node.arguments[0]);
-      if (!arg0 || arg0.type !== "StringLiteral") return;
-      if (formDataVars.has(objName)) formDataVars.get(objName).add(arg0.value);
-      if (urlSearchVars.has(objName)) urlSearchVars.get(objName).add(arg0.value);
+      const callee = unwrapExpr(path.node.callee);
+      const chain = getMemberChain(callee);
+      if (
+        chain &&
+        chain.length === 4 &&
+        chain[1] === "interceptors" &&
+        (chain[2] === "request" || chain[2] === "response") &&
+        chain[3] === "use"
+      ) {
+        if (!axiosInstances.has(chain[0])) {
+          axiosInstances.set(chain[0], "");
+        }
+      }
+      if (chain && chain.length === 2) {
+        const [objName, methodName] = chain;
+        if (methodName === "append" || methodName === "set") {
+          const keyStr = getStaticString(path.node.arguments[0]);
+          if (keyStr !== null) {
+            if (formDataVars.has(objName)) formDataVars.get(objName).add(keyStr);
+            if (urlSearchVars.has(objName)) urlSearchVars.get(objName).add(keyStr);
+          }
+        }
+      }
+      if (callee && callee.type === "MemberExpression" && !callee.computed) {
+        const objU = unwrapExpr(callee.object);
+        const tailProp = getPropName(callee.property);
+        const tailLower = tailProp ? tailProp.toLowerCase() : "";
+        if (
+          objU &&
+          objU.type === "Identifier" &&
+          importedBindings.has(objU.name) &&
+          HTTP_METHODS.has(tailLower)
+        ) {
+          const args = path.node.arguments || [];
+          if (args.length >= 1 && !isFnExprNode(unwrapExpr(args[1]))) {
+            const hasOpts =
+              objectHasAnyKey(args[1], HTTP_ONLY_OPTION_KEYS, { objectExprNodes, varDefCounts }) ||
+              objectHasAnyKey(args[2], HTTP_ONLY_OPTION_KEYS, { objectExprNodes, varDefCounts });
+            const isAwaitOrThen = Boolean(
+              path.parentPath &&
+                (path.parentPath.isAwaitExpression() ||
+                  (path.parentPath.isMemberExpression() &&
+                    !path.parentPath.node.computed &&
+                    ["then", "catch", "finally"].includes(getPropName(path.parentPath.node.property) || "")))
+            );
+            const isWrite = tailLower === "post" || tailLower === "put" || tailLower === "patch";
+            if (hasOpts) {
+              inferredHttpImports.add(objU.name);
+            } else if (isWrite || isAwaitOrThen) {
+              const ev0 = evalSimpleExpr(args[0], path.scope);
+              if (!ev0 || looksLikeDuckTypeUrl(ev0.value, ev0.dynamic)) {
+                inferredHttpImports.add(objU.name);
+              }
+            }
+          }
+        }
+      }
     },
   });
 
@@ -922,8 +1427,13 @@ function collectSymbolTables(ast) {
   }
 
   for (const item of pendingCreateCalls) {
-    if (axiosModuleNames.has(item.objName) || axiosInstances.has(item.objName)) {
-      axiosInstances.set(item.varName, extractBaseUrlFromCfg(item.cfgArg, item.scope));
+    const baseURL = extractBaseUrlFromCfg(item.cfgArg, item.scope);
+    if (
+      axiosModuleNames.has(item.objName) ||
+      axiosInstances.has(item.objName) ||
+      /^(?:https?:\/\/|\/)/i.test(baseURL)
+    ) {
+      axiosInstances.set(item.varName, baseURL);
     }
   }
 
@@ -945,12 +1455,19 @@ function collectSymbolTables(ast) {
     }
   }
 
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < 4; pass++) {
+    let changed = false;
     for (const [dst, src] of identAliases.entries()) {
+      if (axiosInstances.has(src) && !axiosInstances.has(dst)) {
+        axiosInstances.set(dst, axiosInstances.get(src) || "");
+        changed = true;
+      }
       if (optionsClientInstances.has(src) && !optionsClientInstances.has(dst)) {
         optionsClientInstances.set(dst, optionsClientInstances.get(src));
+        changed = true;
       }
     }
+    if (!changed) break;
   }
 
   for (const item of pendingPropCreateCalls) {
@@ -1051,13 +1568,28 @@ function collectSymbolTables(ast) {
         extractKeysFromObjectExpr(n, bodyFields);
         return;
       }
-      if (n.type === "StringLiteral") {
-        if (n.value.includes("=")) {
-          for (const part of n.value.split("&")) {
+      const staticStr = getStaticString(n);
+      if (staticStr !== null) {
+        if (staticStr.includes("=")) {
+          for (const part of staticStr.split("&")) {
             const eq = part.indexOf("=");
             if (eq > 0) bodyFields.add(part.slice(0, eq).trim());
           }
         }
+        return;
+      }
+      if (n.type === "LogicalExpression") {
+        if (n.operator === "&&") {
+          visitPayload(n.right, curEnv, curScope, depth + 1);
+        } else if (n.operator === "||" || n.operator === "??") {
+          visitPayload(n.left, curEnv, curScope, depth + 1);
+          visitPayload(n.right, curEnv, curScope, depth + 1);
+        }
+        return;
+      }
+      if (n.type === "ConditionalExpression") {
+        visitPayload(n.consequent, curEnv, curScope, depth + 1);
+        visitPayload(n.alternate, curEnv, curScope, depth + 1);
         return;
       }
       if (n.type === "NewExpression" && n.callee.type === "Identifier" && n.callee.name === "URLSearchParams") {
@@ -1066,8 +1598,13 @@ function collectSymbolTables(ast) {
       }
       if (n.type === "CallExpression") {
         const chain = getMemberChain(n.callee);
-        if (chain && chain.join(".") === "JSON.stringify" && n.arguments[0]) {
+        const full = chain ? chain.join(".") : "";
+        if (full === "JSON.stringify" && n.arguments[0]) {
           visitPayload(n.arguments[0], curEnv, curScope, depth + 1);
+        } else if (full === "Object.assign") {
+          for (const arg of n.arguments || []) {
+            visitPayload(arg, curEnv, curScope, depth + 1);
+          }
         }
       }
     }
@@ -1075,6 +1612,58 @@ function collectSymbolTables(ast) {
     visitPayload(rawNode, paramEnv || null, scope, 0);
     return { bodyFields, queryFields };
   }
+
+  function buildModuleExports() {
+    const exported = {};
+    let count = 0;
+    const MAX_EXPORTS = 200;
+
+    for (const [expName, sym] of reexportedSymbols.entries()) {
+      if (count >= MAX_EXPORTS) break;
+      exported[expName] = sym;
+      count += 1;
+    }
+
+    for (const [expName, localName] of exportBindings.entries()) {
+      if (count >= MAX_EXPORTS) break;
+      if (axiosInstances.has(localName) || axiosModuleNames.has(localName)) {
+        exported[expName] = { kind: "axios", baseURL: axiosInstances.get(localName) || "" };
+        count += 1;
+      } else if (optionsClientInstances.has(localName)) {
+        const oc = optionsClientInstances.get(localName);
+        exported[expName] = { kind: "options_client", clientKind: oc.kind || "ofetch", baseURL: oc.baseURL || "" };
+        count += 1;
+      } else if (destructuredClients.has(localName)) {
+        const dc = destructuredClients.get(localName);
+        exported[expName] = { kind: "destructured_client", method: dc.method || "GET", baseURL: dc.baseURL || "" };
+        count += 1;
+      } else if (stringVars.has(localName)) {
+        const val = stringVars.get(localName);
+        if (typeof val === "string" && val.length <= 300) {
+          exported[expName] = { kind: "string", value: val };
+          count += 1;
+        }
+      } else if (objectVars.has(localName)) {
+        const propMap = objectVars.get(localName);
+        const props = {};
+        let pCount = 0;
+        for (const [pk, pv] of propMap.entries()) {
+          if (pCount >= 80) break;
+          if (typeof pv === "string" && pv.length <= 300) {
+            props[pk] = pv;
+            pCount += 1;
+          }
+        }
+        if (pCount > 0) {
+          exported[expName] = { kind: "object", props };
+          count += 1;
+        }
+      }
+    }
+    return exported;
+  }
+
+  const exports = buildModuleExports();
 
   return {
     stringVars,
@@ -1100,6 +1689,11 @@ function collectSymbolTables(ast) {
     varDefCounts,
     thisStringProps,
     classThisProps,
+    importedBindings,
+    namespaceImports,
+    nonHttpVars,
+    inferredHttpImports,
+    exports,
     evalSimpleExpr,
     extractPayloadKeys,
   };
@@ -1160,7 +1754,7 @@ function collectLocalVarObjectAssignments(rootNode, varName, outExprs, depth = 0
   }
 }
 
-function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope = null) {
+function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope = null, isAwaitedOrChained = false) {
   const callee = unwrapExpr(callNode.callee);
   const args = callNode.arguments || [];
   const chain = getMemberChain(callee);
@@ -1303,6 +1897,9 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
       if (binding && binding.path && binding.path.isVariableDeclarator() && binding.path.node.init) {
         return resolveExpr(binding.path.node.init, curEnv, binding.path.scope, nextVisited, depth + 1);
       }
+      if (binding && isImportBinding(binding) && tables.stringVars.has(node.name)) {
+        return { value: tables.stringVars.get(node.name), dynamic: false };
+      }
       if (binding) return null;
     }
 
@@ -1326,7 +1923,21 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
         if (lu.found) {
           return resolveExpr(lu.valueNode, lu.env, lu.scope, visited, depth + 1);
         }
+        if (objExpr && objExpr.type === "Identifier" && propName && tables.objectVars.has(objExpr.name)) {
+          const objB = curScope ? curScope.getBinding(objExpr.name) : null;
+          if (isImportBinding(objB) || (!objB && (tables.varDefCounts.get(objExpr.name) || 0) <= 1)) {
+            const objMap = tables.objectVars.get(objExpr.name);
+            if (objMap && objMap.has(propName)) {
+              return { value: objMap.get(propName), dynamic: false };
+            }
+          }
+        }
       }
+    }
+
+    if (node.type === "CallExpression") {
+      const joined = evalArrayJoinOrConcat(node, (sub) => resolveExpr(sub, curEnv, curScope, visited, depth + 1));
+      if (joined) return joined;
     }
 
     if (node.type === "ConditionalExpression") {
@@ -1415,6 +2026,8 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     let urlEnv = curEnv;
     let urlScope = curScope;
     let baseURL = "";
+    let hasValidHttpMethod = false;
+    let hasStrictHttpKey = false;
     const fields = new Set();
     const queryFields = new Set();
 
@@ -1446,7 +2059,17 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     }
 
     if (!targetObj || targetObj.type !== "ObjectExpression") {
-      return { method, urlExpr, urlEnv, urlScope, baseURL, fields, queryFields };
+      return {
+        method,
+        urlExpr,
+        urlEnv,
+        urlScope,
+        baseURL,
+        hasValidHttpMethod,
+        hasStrictHttpKey,
+        fields,
+        queryFields,
+      };
     }
 
     const visitedOptObjs = new Set();
@@ -1471,9 +2094,17 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
         const key = getPropName(prop.key);
         if (!key) continue;
         const kl = key.toLowerCase();
+        if (STRICT_CONFIG_OBJ_KEYS.has(kl)) {
+          hasStrictHttpKey = true;
+        }
         if (kl === "method" || kl === "type") {
           const ev = resolveExpr(prop.value, objEnv, objScope);
-          if (ev && !ev.dynamic) method = ev.value.toUpperCase();
+          if (ev && !ev.dynamic) {
+            method = ev.value.toUpperCase();
+            if (HTTP_METHODS.has(method.toLowerCase())) {
+              hasValidHttpMethod = true;
+            }
+          }
         } else if (kl === "url") {
           urlExpr = prop.value;
           urlEnv = objEnv;
@@ -1492,7 +2123,17 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     }
 
     consumeOptionObj(targetObj, activeEnv, activeScope);
-    return { method, urlExpr, urlEnv, urlScope, baseURL, fields, queryFields };
+    return {
+      method,
+      urlExpr,
+      urlEnv,
+      urlScope,
+      baseURL,
+      hasValidHttpMethod,
+      hasStrictHttpKey,
+      fields,
+      queryFields,
+    };
   }
 
   function collectUrlSearchVarKeys(rawNode, scope, outSet, depth = 0) {
@@ -1684,7 +2325,14 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     const root = chain[0];
     const ownerChain = chain.slice(0, -1).join(".");
     const rootAxios = callee.type === "MemberExpression" ? resolveAxiosCallee(callee.object, callScope) : null;
-    const optClient = tables.optionsClientInstances.get(root);
+    const nsModExports = tables.namespaceImports ? tables.namespaceImports.get(root) : null;
+    const nsSym = nsModExports && chain.length >= 3 ? nsModExports[chain[1]] : null;
+    const nsAxiosBase =
+      nsSym && (nsSym.kind === "axios" || nsSym.kind === "options_client") ? nsSym.baseURL || "" : "";
+    const isNsClient = Boolean(
+      nsSym && (nsSym.kind === "axios" || nsSym.kind === "options_client")
+    );
+    const optClient = tables.optionsClientInstances.get(root) || (nsSym && nsSym.kind === "options_client" ? nsSym : null);
     const isClientRoot =
       root === "axios" ||
       root === "ky" ||
@@ -1692,6 +2340,7 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
       root === "got" ||
       root === "ofetch" ||
       root === "$fetch" ||
+      isNsClient ||
       Boolean(optClient) ||
       tables.axiosInstances.has(root) ||
       ownerChain === "this.http" ||
@@ -1702,7 +2351,12 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
       ownerChain === "this.api";
 
     if ((rootAxios || isClientRoot || tailLower === "request") && (HTTP_METHODS.has(tailLower) || tailLower === "request")) {
-      const base = (rootAxios && rootAxios.baseURL) || tables.axiosInstances.get(root) || (optClient && optClient.baseURL) || "";
+      const base =
+        (rootAxios && rootAxios.baseURL) ||
+        nsAxiosBase ||
+        tables.axiosInstances.get(root) ||
+        (optClient && optClient.baseURL) ||
+        "";
       const a0 = unwrapExpr(args[0]);
       if (
         tailLower === "request" &&
@@ -1863,21 +2517,136 @@ function analyzeSinkCall(callNode, tables, paramEnv, enclosingFnBody, callScope 
     }
   }
 
-  // 5) Config-object HTTP helper call with explicit `baseURL` + `url` (e.g. bundled Vite/Webpack axios)
+  // 4b) Conservative method duck-typing for unknown/imported/Webpack-chunk HTTP clients
+  if (callee && callee.type === "MemberExpression" && !callee.computed && args.length >= 1) {
+    const tail = getPropName(callee.property);
+    const tailLower = tail ? tail.toLowerCase() : "";
+    const arg1U = unwrapExpr(args[1]);
+    if (tail && HTTP_METHODS.has(tailLower) && !isFnExprNode(arg1U)) {
+      const isLocalDefined = Boolean(
+        chain && (tables.functions.has(chain.join(".")) || tables.factoryInstances.has(chain[0]))
+      );
+      let isExcludedReceiver = false;
+      if (chain) {
+        if (
+          NON_HTTP_GLOBALS.has(chain[0]) ||
+          tables.nonHttpVars.has(chain[0]) ||
+          chain.some((p) => NON_HTTP_CHAIN_PROPS.has(p))
+        ) {
+          isExcludedReceiver = true;
+        } else if (callScope) {
+          const b = callScope.getBinding(chain[0]);
+          if (b && b.path && b.path.isVariableDeclarator() && b.path.node.init) {
+            const initU = unwrapExpr(b.path.node.init);
+            if (initU && initU.type === "NewExpression" && initU.callee && initU.callee.type === "Identifier") {
+              if (NON_HTTP_GLOBALS.has(initU.callee.name)) isExcludedReceiver = true;
+            }
+          }
+        }
+      } else {
+        const objU = unwrapExpr(callee.object);
+        if (objU && objU.type === "NewExpression" && objU.callee && objU.callee.type === "Identifier") {
+          if (NON_HTTP_GLOBALS.has(objU.callee.name)) isExcludedReceiver = true;
+        }
+      }
+
+      if (!isLocalDefined && !isExcludedReceiver) {
+        const resolvedUrl = resolveExpr(args[0]);
+        if (resolvedUrl && resolvedUrl.value && looksLikeDuckTypeUrl(resolvedUrl.value, resolvedUrl.dynamic)) {
+          const method = tailLower.toUpperCase();
+          const hasBody = method === "POST" || method === "PUT" || method === "PATCH";
+          const DUCK_OPT_KEYS = new Set([
+            ...HTTP_ONLY_OPTION_KEYS,
+            "query",
+            "body",
+            "data",
+            "json",
+            "method",
+            "type",
+          ]);
+          const isArg1PureHttpOptsObj = Boolean(
+            hasBody &&
+              args.length === 2 &&
+              arg1U &&
+              arg1U.type === "ObjectExpression" &&
+              (arg1U.properties || []).length > 0 &&
+              (arg1U.properties || []).every((p) => {
+                if (p.type !== "ObjectProperty") return false;
+                const pk = getPropName(p.key);
+                return Boolean(pk && DUCK_OPT_KEYS.has(pk.toLowerCase()));
+              }) &&
+              objectHasAnyKey(arg1U, HTTP_ONLY_OPTION_KEYS, tables)
+          );
+          const optIdx = hasBody ? (isArg1PureHttpOptsObj ? 1 : 2) : 1;
+          const hasHttpOpts = objectHasAnyKey(args[optIdx], HTTP_ONLY_OPTION_KEYS, tables);
+          const isImportedHttp = Boolean(
+            chain &&
+              chain.length === 2 &&
+              tables.importedBindings.has(chain[0]) &&
+              (tables.inferredHttpImports.has(chain[0]) || isAwaitedOrChained)
+          );
+          const isCallRoot =
+            isCallRootedMember(callee.object) && (hasHttpOpts || hasBody || isAwaitedOrChained);
+
+          if (hasHttpOpts || hasBody || isImportedHttp || isCallRoot) {
+            const fields = new Set();
+            const queryFields = new Set();
+            const payloadArg = hasBody && !isArg1PureHttpOptsObj ? args[1] : null;
+            if (payloadArg) {
+              tables.extractPayloadKeys(payloadArg, paramEnv, callScope).bodyFields.forEach((f) => fields.add(f));
+            }
+            const opts = extractFromOptionsObject(args[optIdx]);
+            opts.fields.forEach((f) => fields.add(f));
+            opts.queryFields.forEach((f) => queryFields.add(f));
+            collectUrlSearchVarKeys(args[0], callScope, queryFields);
+            return {
+              isSink: true,
+              calleeName: chain ? chain.join(".") : `call().${tail}`,
+              resolved: resolvedUrl,
+              targetArg: args[0],
+              method,
+              baseURL: opts.baseURL || "",
+              fields,
+              queryFields,
+              payloadArg,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // 5) Config-object HTTP helper call (`{ baseURL, url }` or `{ url, method/headers/... }`)
   if (args.length >= 1) {
-    const cfgOpts = extractFromOptionsObject(args[0], paramEnv, callScope, false);
-    if (cfgOpts.urlExpr && cfgOpts.baseURL && /^(?:https?:\/\/|\/)/i.test(cfgOpts.baseURL)) {
-      return {
-        isSink: true,
-        calleeName: chain ? chain.join(".") : callee.name || "httpClient",
-        resolved: resolveExpr(cfgOpts.urlExpr, cfgOpts.urlEnv, cfgOpts.urlScope),
-        targetArg: cfgOpts.urlExpr,
-        method: cfgOpts.method || "GET",
-        baseURL: cfgOpts.baseURL,
-        fields: cfgOpts.fields,
-        queryFields: cfgOpts.queryFields,
-        payloadArg: null,
-      };
+    const isLocalWrapperCall = Boolean(
+      (callee.type === "Identifier" && tables.functions.has(callee.name)) ||
+        (chain && tables.functions.has(chain.join(".")))
+    );
+    if (!isLocalWrapperCall) {
+      const cfgOpts = extractFromOptionsObject(args[0], paramEnv, callScope, false);
+      if (cfgOpts.urlExpr) {
+        const hasExplicitBase = Boolean(cfgOpts.baseURL && /^(?:https?:\/\/|\/)/i.test(cfgOpts.baseURL));
+        const resolvedUrl = resolveExpr(cfgOpts.urlExpr, cfgOpts.urlEnv, cfgOpts.urlScope);
+        const hasDuckEvidence = Boolean(
+          resolvedUrl &&
+            resolvedUrl.value &&
+            looksLikeDuckTypeUrl(resolvedUrl.value, resolvedUrl.dynamic) &&
+            (cfgOpts.hasValidHttpMethod || cfgOpts.hasStrictHttpKey)
+        );
+        if (hasExplicitBase || hasDuckEvidence) {
+          return {
+            isSink: true,
+            calleeName: chain ? chain.join(".") : callee.name || "httpClient",
+            resolved: resolvedUrl,
+            targetArg: cfgOpts.urlExpr,
+            method: cfgOpts.method || "GET",
+            baseURL: cfgOpts.baseURL,
+            fields: cfgOpts.fields,
+            queryFields: cfgOpts.queryFields,
+            payloadArg: null,
+          };
+        }
+      }
     }
   }
 
@@ -1942,8 +2711,10 @@ function analyzeJs(input) {
   const code = typeof input.code === "string" ? input.code : "";
   const maxStringRefs = typeof input.maxStringRefs === "number" ? input.maxStringRefs : 2000;
   const knownPrefixes = normalizeKnownPrefixes(input.knownPrefixes);
+  const importedSymbols =
+    input.importedSymbols && typeof input.importedSymbols === "object" ? input.importedSymbols : {};
   const ast = parseSource(code);
-  const tables = collectSymbolTables(ast);
+  const tables = collectSymbolTables(ast, importedSymbols);
 
   const refs = [];
   const refsByKey = new Map();
@@ -1980,7 +2751,8 @@ function analyzeJs(input) {
   function isPureLiteral(rawNode) {
     const n = unwrapExpr(rawNode);
     if (!n) return false;
-    return n.type === "StringLiteral" || n.type === "NumericLiteral" || n.type === "NullLiteral" || n.type === "BooleanLiteral";
+    if (getStaticString(n) !== null) return true;
+    return n.type === "NumericLiteral" || n.type === "NullLiteral" || n.type === "BooleanLiteral";
   }
 
   function handlerChecksOrigin(fnNode) {
@@ -1992,11 +2764,36 @@ function analyzeJs(input) {
   function markTargetStrings(rawNode) {
     const node = unwrapExpr(rawNode);
     if (!node) return;
-    if (node.type === "StringLiteral" && typeof node.start === "number") {
+    if ((node.type === "StringLiteral" || node.type === "TemplateLiteral") && typeof node.start === "number") {
       sinkStringOffsets.add(node.start);
-    } else if (node.type === "BinaryExpression" && node.operator === "+") {
+      return;
+    }
+    if (node.type === "BinaryExpression" && node.operator === "+") {
       markTargetStrings(node.left);
       markTargetStrings(node.right);
+      return;
+    }
+    if (node.type === "NewExpression" && node.callee.type === "Identifier" && node.callee.name === "URL") {
+      markTargetStrings(node.arguments[0]);
+      markTargetStrings(node.arguments[1]);
+      return;
+    }
+    if (node.type === "CallExpression") {
+      const c = unwrapExpr(node.callee);
+      if (c && c.type === "MemberExpression" && !c.computed) {
+        const p = getPropName(c.property);
+        const arr = unwrapExpr(c.object);
+        if (p === "join" && arr && arr.type === "ArrayExpression") {
+          for (const el of arr.elements || []) {
+            markTargetStrings(el);
+          }
+        } else if (p === "concat") {
+          markTargetStrings(c.object);
+          for (const arg of node.arguments || []) {
+            markTargetStrings(arg);
+          }
+        }
+      }
     }
   }
 
@@ -2073,8 +2870,9 @@ function analyzeJs(input) {
     let curPrefix = parentPrefix;
     if (pathProp) {
       const pv = unwrapExpr(pathProp.value);
-      if (pv && pv.type === "StringLiteral") {
-        const combined = joinRoutePath(parentPrefix, pv.value);
+      const pvStr = getStaticString(pv);
+      if (pvStr !== null) {
+        const combined = joinRoutePath(parentPrefix, pvStr);
         if (combined) {
           curPrefix = combined;
           if (depth > 0) emitRouterPathString(combined, pv);
@@ -2103,8 +2901,15 @@ function analyzeJs(input) {
       const enc = enclosingNamedFunction(path, tables.fnKeyByFnNode);
       const parentFnName = enc.key;
       const scopeRoot = enc.fnPath ? enc.fnPath.node.body : ast.program;
+      const isAwaitedOrChained = Boolean(
+        path.parentPath &&
+          (path.parentPath.isAwaitExpression() ||
+            (path.parentPath.isMemberExpression() &&
+              !path.parentPath.node.computed &&
+              ["then", "catch", "finally"].includes(getPropName(path.parentPath.node.property) || "")))
+      );
 
-      const sink = analyzeSinkCall(path.node, tables, null, scopeRoot, path.scope);
+      const sink = analyzeSinkCall(path.node, tables, null, scopeRoot, path.scope, isAwaitedOrChained);
       if (sink.isSink) {
         let chainPath = path;
         for (let step = 0; step < 5; step++) {
@@ -2264,8 +3069,8 @@ function analyzeJs(input) {
               "메시지 핸들러에서 event.origin 화이트리스트 검증 여부를 점검하세요."
             );
           } else if (tailProp === "postMessage" && callArgs[1]) {
-            const targetOrig = unwrapExpr(callArgs[1]);
-            if (targetOrig && targetOrig.type === "StringLiteral" && targetOrig.value === "*") {
+            const targetOrigStr = getStaticString(callArgs[1]);
+            if (targetOrigStr === "*") {
               addSastHint(path.node, "postmessage_wildcard_target", "medium", 'postMessage(..., "*") 와일드카드 전송', "민감 데이터가 임의의 수신 창으로 노출될 수 있습니다.");
             }
           } else if (fullChain === "location.assign" || fullChain === "location.replace" || fullChain === "window.location.assign" || fullChain === "window.location.replace" || fullChain === "window.open") {
@@ -2293,17 +3098,17 @@ function analyzeJs(input) {
               );
             }
           } else if ((fullChain === "localStorage.setItem" || fullChain === "sessionStorage.setItem") && callArgs[0]) {
-            const kNode = unwrapExpr(callArgs[0]);
-            if (kNode && kNode.type === "StringLiteral" && TOKEN_KEY_RE.test(kNode.value)) {
-              addSastHint(path.node, "token_storage", "medium", `브라우저 스토리지 인증/토큰 저장: ${fullChain}("${kNode.value}")`, "XSS 발생 시 localStorage/sessionStorage에 저장된 토큰이 탈취될 수 있습니다.");
+            const keyStr = getStaticString(callArgs[0]);
+            if (keyStr && TOKEN_KEY_RE.test(keyStr)) {
+              addSastHint(path.node, "token_storage", "medium", `브라우저 스토리지 인증/토큰 저장: ${fullChain}("${keyStr}")`, "XSS 발생 시 localStorage/sessionStorage에 저장된 토큰이 탈취될 수 있습니다.");
             }
           } else if (tailProp === "html" && callArgs[0] && !isPureLiteral(callArgs[0]) && callee.object && callee.object.type === "CallExpression" && callee.object.callee && callee.object.callee.name === "$") {
             addSastHint(path.node, "dom_xss_sink", "medium", "jQuery .html() 동적 DOM 삽입", "사용자 입력이 $(...).html()에 전달되면 DOM XSS가 발생할 수 있습니다.");
           }
         }
         if ((tailProp === "attr" || tailProp === "prop") && callArgs.length >= 2) {
-          const arg0 = unwrapExpr(callArgs[0]);
-          if (arg0 && arg0.type === "StringLiteral" && arg0.value.toLowerCase() === "action") {
+          const arg0Str = getStaticString(callArgs[0]);
+          if (arg0Str && arg0Str.toLowerCase() === "action") {
             const actEv = tables.evalSimpleExpr(callArgs[1], path.scope);
             if (actEv && actEv.value && looksLikeEndpointString(actEv.value)) {
               markTargetStrings(callArgs[1]);
@@ -2473,8 +3278,9 @@ function analyzeJs(input) {
             hasSortedPages = true;
             for (const el of arr.elements || []) {
               const u = unwrapExpr(el);
-              if (u && u.type === "StringLiteral") {
-                emitManifestRoute(u.value, u);
+              const uStr = getStaticString(u);
+              if (uStr !== null) {
+                emitManifestRoute(uStr, u);
               }
             }
           }
@@ -2506,41 +3312,92 @@ function analyzeJs(input) {
       if (typeof path.node.start === "number" && sinkStringOffsets.has(path.node.start)) {
         return;
       }
+      if (isSkippedStringParent(path.parent)) return;
       const val = path.node.value;
+      const t = val.trim();
+      if ((t.startsWith("./") || t.startsWith("../")) && STATIC_ASSET_EXT_RE.test(t)) return;
       const isEndpoint = looksLikeEndpointString(val);
       const matchedOrigin = !isEndpoint ? matchKnownPrefix(val, knownPrefixes) : null;
       if (!isEndpoint && !matchedOrigin) return;
-      if (
-        path.parent &&
-        (path.parent.type === "ImportDeclaration" ||
-          (path.parent.type === "CallExpression" &&
-            path.parent.callee.type === "Identifier" &&
-            path.parent.callee.name === "require"))
-      ) {
+      emitStringCandidate(val, path.node, matchedOrigin ? "prefix-match" : "", matchedOrigin || "");
+    },
+    TemplateLiteral(path) {
+      if (typeof path.node.start === "number" && sinkStringOffsets.has(path.node.start)) {
         return;
       }
-      totalStringCandidates += 1;
-      if (maxStringRefs > 0 && strings.length >= maxStringRefs) {
-        limited = true;
+      if (isSkippedStringParent(path.parent)) return;
+      const exprs = path.node.expressions || [];
+      if (exprs.length === 0) {
+        const val = getStaticString(path.node);
+        if (!val) return;
+        const t = val.trim();
+        if ((t.startsWith("./") || t.startsWith("../")) && STATIC_ASSET_EXT_RE.test(t)) return;
+        const isEndpoint = looksLikeEndpointString(val);
+        const matchedOrigin = !isEndpoint ? matchKnownPrefix(val, knownPrefixes) : null;
+        if (!isEndpoint && !matchedOrigin) return;
+        emitStringCandidate(val, path.node, matchedOrigin ? "prefix-match" : "", matchedOrigin || "");
         return;
       }
-      const loc = locFromNode(path.node, code);
-      const key = `${val}@${loc.line}:${loc.col}`;
-      if (seenStrings.has(key)) return;
-      seenStrings.add(key);
-      strings.push({
-        ref_kind: "STRING",
-        method: "GET",
-        raw_target: val,
-        base_url: matchedOrigin || "",
-        fields: [],
-        query_fields: parseQueryKeys(val),
-        callee: matchedOrigin ? "prefix-match" : "",
-        confidence: matchedOrigin ? "medium" : "low",
-        ...loc,
-      });
+
+      const q0 = (path.node.quasis[0]?.value?.cooked ?? path.node.quasis[0]?.value?.raw ?? "").trim();
+      if (!q0) return;
+      const hasStaticRootPrefix = /^\/[A-Za-z0-9._-]{2,}(?:[/?]|$)/.test(q0);
+      const hasSchemePrefix = /^(?:https?|wss?):\/\/[^\s/]+/i.test(q0);
+      const kpOrigin = !hasStaticRootPrefix && !hasSchemePrefix ? matchKnownPrefix(q0, knownPrefixes) : null;
+      if (!hasStaticRootPrefix && !hasSchemePrefix && !kpOrigin) return;
+
+      const ev = tables.evalSimpleExpr(path.node, path.scope);
+      if (!ev || !ev.value || STATIC_ASSET_EXT_RE.test(ev.value) || !looksLikeEndpointString(ev.value)) {
+        return;
+      }
+      emitStringCandidate(
+        ev.value,
+        path.node,
+        kpOrigin ? "prefix-match" : "template-literal",
+        kpOrigin || ""
+      );
     },
   });
+
+  function isSkippedStringParent(parent) {
+    if (!parent) return false;
+    if (
+      parent.type === "TaggedTemplateExpression" ||
+      parent.type === "ImportDeclaration" ||
+      parent.type === "ExportNamedDeclaration" ||
+      parent.type === "ExportAllDeclaration"
+    ) {
+      return true;
+    }
+    if (parent.type === "CallExpression" && parent.callee) {
+      if (parent.callee.type === "Identifier" && parent.callee.name === "require") return true;
+      if (parent.callee.type === "Import") return true;
+    }
+    return false;
+  }
+
+  function emitStringCandidate(val, node, calleeLabel, matchedOrigin) {
+    totalStringCandidates += 1;
+    if (maxStringRefs > 0 && strings.length >= maxStringRefs) {
+      limited = true;
+      return;
+    }
+    const loc = locFromNode(node, code);
+    const key = `${val}@${loc.line}:${loc.col}`;
+    if (seenStrings.has(key)) return;
+    seenStrings.add(key);
+    strings.push({
+      ref_kind: "STRING",
+      method: "GET",
+      raw_target: val,
+      base_url: matchedOrigin || "",
+      fields: [],
+      query_fields: parseQueryKeys(val),
+      callee: calleeLabel || "",
+      confidence: matchedOrigin ? "medium" : "low",
+      ...loc,
+    });
+  }
 
   function emitSinkRef(sinkInfo, nodeForLoc, callerFields = [], confidence = "high", sinkCallStart = null) {
     if (!sinkInfo.resolved || !sinkInfo.resolved.value) return null;
@@ -2816,6 +3673,7 @@ function analyzeJs(input) {
     strings: finalStrings,
     sast_hints: sastHints,
     unresolved_sinks: unresolvedSinks,
+    exports: tables.exports || {},
     stats: {
       ref_count: finalRefs.length,
       string_count: finalStrings.length,

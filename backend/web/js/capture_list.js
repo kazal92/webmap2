@@ -332,6 +332,7 @@ export function initCaptureList({
   let btnDiff = null;
   let btnExpand = null;
   let btnCollapse = null;
+  let btnCollapseDupJs = null;
   const typeBtns = [];
 
   function ensureShell() {
@@ -431,10 +432,20 @@ export function initCaptureList({
       renderBodyOnly();
     });
 
+    btnCollapseDupJs = document.createElement("button");
+    btnCollapseDupJs.type = "button";
+    btnCollapseDupJs.className = "chip";
+    btnCollapseDupJs.textContent = "JS 중복 접기";
+    btnCollapseDupJs.title = "세션마다 반복 캡처된 동일 JS 파일을 최신 1건으로 접어 표시";
+    btnCollapseDupJs.addEventListener("click", () => {
+      state.captureFilters.collapseDuplicateAssets = !state.captureFilters.collapseDuplicateAssets;
+      renderBodyOnly();
+    });
+
     countBadge = document.createElement("span");
     countBadge.className = "badge src-STRING";
 
-    toolbarHost.append(searchInput, countBadge);
+    toolbarHost.append(btnCollapseDupJs, searchInput, countBadge);
     panel.append(summaryHost, toolbarHost, bodyHost);
   }
 
@@ -447,6 +458,10 @@ export function initCaptureList({
     if (btnDiff) btnDiff.classList.toggle("active", isDiff);
     btnExpand.classList.toggle("hidden", !isTree);
     btnCollapse.classList.toggle("hidden", !isTree);
+    if (btnCollapseDupJs) {
+      btnCollapseDupJs.classList.toggle("hidden", isDiff);
+      btnCollapseDupJs.classList.toggle("active", Boolean(state.captureFilters.collapseDuplicateAssets));
+    }
     for (const btn of typeBtns) {
       btn.classList.toggle("hidden", isDiff);
       btn.classList.toggle("active", btn.dataset.captureType === state.captureFilters.type);
@@ -474,16 +489,13 @@ export function initCaptureList({
     return ab;
   }
 
-  function resolveLeafAuditInfo(leafItem, auditMap) {
-    if (!leafItem || !auditMap || auditMap.size === 0) return null;
-    const ids = Array.isArray(leafItem.recordIds) && leafItem.recordIds.length > 0
-      ? leafItem.recordIds
-      : leafItem.latest?.id
-        ? [leafItem.latest.id]
-        : [];
+  function mergeRecordAuditInfos(recordIds, auditMap) {
+    if (!auditMap || auditMap.size === 0 || !Array.isArray(recordIds) || recordIds.length === 0) {
+      return null;
+    }
     const merged = [];
     const seen = new Set();
-    for (const rid of ids) {
+    for (const rid of recordIds) {
       const info = auditMap.get(rid);
       if (!info) continue;
       for (const f of info.findings || []) {
@@ -500,6 +512,16 @@ export function initCaptureList({
       maxSeverity: String(merged[0].severity || "info").toLowerCase(),
       topFindingId: merged[0].id || "",
     };
+  }
+
+  function resolveLeafAuditInfo(leafItem, auditMap) {
+    if (!leafItem) return null;
+    const ids = Array.isArray(leafItem.recordIds) && leafItem.recordIds.length > 0
+      ? leafItem.recordIds
+      : leafItem.latest?.id
+        ? [leafItem.latest.id]
+        : [];
+    return mergeRecordAuditInfos(ids, auditMap);
   }
 
   function renderTreeLeafRow(leaf, auditMap) {
@@ -967,7 +989,7 @@ export function initCaptureList({
 
       const thead = document.createElement("thead");
       const hr = document.createElement("tr");
-      const curSortKey = state.captureFilters.sortKey || "seq";
+      const curSortKey = state.captureFilters.sortKey || "time";
       const curOrder = state.captureFilters.order === "asc" ? "asc" : "desc";
       const toggleColumnSort = (col) => {
         if (state.captureFilters.sortKey === col.key) {
@@ -1008,22 +1030,39 @@ export function initCaptureList({
       const tbody = document.createElement("tbody");
       for (const rec of filtered) {
         const tr = document.createElement("tr");
-        const textCells = [
+        for (const val of [
           String(rec.seq),
           rec.method,
           rec.status != null ? String(rec.status) : "-",
-          rec.path + (rec.query_string ? `?${rec.query_string}` : ""),
-          rec.mime_type || "-",
-        ];
-        for (const val of textCells) {
+        ]) {
           const td = document.createElement("td");
           td.textContent = val;
           tr.appendChild(td);
         }
 
+        const pathTd = document.createElement("td");
+        pathTd.textContent = rec.path + (rec.query_string ? `?${rec.query_string}` : "");
+        if (Number(rec._dupCount || 1) > 1) {
+          const dupB = document.createElement("span");
+          dupB.className = "badge src-STRING";
+          dupB.style.marginLeft = "6px";
+          dupB.textContent = `×${rec._dupCount}`;
+          dupB.title = `동일 JS 파일 ${rec._dupCount}회 캡처됨 (최신 1건 표시)`;
+          pathTd.appendChild(dupB);
+        }
+        tr.appendChild(pathTd);
+
+        const mimeTd = document.createElement("td");
+        mimeTd.textContent = rec.mime_type || "-";
+        tr.appendChild(mimeTd);
+
         const statusTd = document.createElement("td");
         renderStatusContent(statusTd, rec, { compact: false });
-        const auditBtn = createAuditBadgeButton(auditMap.get(rec.id));
+        const auditInfo = mergeRecordAuditInfos(
+          Array.isArray(rec._dupIds) && rec._dupIds.length > 0 ? rec._dupIds : [rec.id],
+          auditMap
+        );
+        const auditBtn = createAuditBadgeButton(auditInfo);
         if (auditBtn) {
           auditBtn.style.marginLeft = "6px";
           statusTd.appendChild(auditBtn);

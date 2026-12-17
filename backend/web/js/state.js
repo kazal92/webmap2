@@ -43,8 +43,9 @@ export const state = {
   captureFilters: {
     type: "all", // "all" | "api" | "script" | "errors" | "analyzing"
     search: "",
-    sortKey: "seq", // "seq" | "method" | "status" | "path" | "mime" | "analysis" | "duration" | "time"
+    sortKey: "time", // "seq" | "method" | "status" | "path" | "mime" | "analysis" | "duration" | "time"
     order: "desc", // "desc" | "asc"
+    collapseDuplicateAssets: true,
   },
   captureDiffSessions: [],
   captureDiffSessionA: "",

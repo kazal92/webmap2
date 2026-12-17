@@ -432,6 +432,14 @@ def insert_record(
     if existing:
         return str(existing["id"]), True
 
+    effective_seq = int(seq or 0)
+    if effective_seq <= 0:
+        seq_row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM chrome_records WHERE site_id = ?",
+            (site_id,),
+        ).fetchone()
+        effective_seq = int(seq_row["max_seq"] or 0) + 1
+
     rec_id = uuid.uuid4().hex
     now = utc_now_iso()
     conn.execute(
@@ -448,7 +456,7 @@ def insert_record(
             rec_id,
             site_id,
             session_id,
-            seq,
+            effective_seq,
             method.upper(),
             url,
             path,
@@ -935,7 +943,7 @@ def get_latest_site_auth_headers(conn: sqlite3.Connection, site_id: str) -> dict
         SELECT wire_request_headers_json, request_headers_json
         FROM chrome_records
         WHERE site_id = ?
-        ORDER BY seq DESC, created_at DESC
+        ORDER BY created_at DESC, seq DESC
         LIMIT 30
         """,
         (site_id,),
@@ -1018,7 +1026,7 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
         f"""
         SELECT * FROM chrome_records
         WHERE site_id = ? AND path_template IN ({path_placeholders}) AND method = ?
-        ORDER BY seq DESC, created_at DESC
+        ORDER BY created_at DESC, seq DESC
         LIMIT 50
         """,
         (site_id, *detail_path_templates, route["method"]),
@@ -1269,7 +1277,7 @@ def list_records(
             AND r.path_template = rec.path_template
             AND r.method = rec.method
         WHERE rec.site_id = ?
-        ORDER BY rec.created_at ASC, rec.seq ASC
+        ORDER BY rec.created_at DESC, rec.seq DESC
         LIMIT ? OFFSET ?
         """,
         (site_id, max(1, min(limit, 2000)), max(0, offset)),
@@ -1347,7 +1355,7 @@ def list_site_capture_sessions(conn: sqlite3.Connection, site_id: str) -> list[d
         SELECT session_id, method, path_template, wire_request_headers_json, request_headers_json, created_at
         FROM chrome_records
         WHERE site_id = ? AND session_id IS NOT NULL AND session_id != ''
-        ORDER BY seq DESC, created_at DESC
+        ORDER BY created_at DESC, seq DESC
         """,
         (site_id,),
     ).fetchall()
@@ -1404,7 +1412,7 @@ def compare_site_sessions(
         SELECT session_id, seq, method, path_template, url, status, response_body, created_at
         FROM chrome_records
         WHERE site_id = ? AND session_id IN (?, ?)
-        ORDER BY seq DESC, created_at DESC
+        ORDER BY created_at DESC, seq DESC
         """,
         (site_id, session_a, session_b),
     ).fetchall()

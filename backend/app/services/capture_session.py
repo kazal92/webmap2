@@ -352,18 +352,26 @@ class CaptureSessionManager:
             else:
                 targets.append((path_tpl, http_params, [], ""))
 
+            resp_body_hash = (
+                hashlib.sha256(resp_body.encode("utf-8", errors="replace")).hexdigest()[:16]
+                if resp_body
+                else "empty"
+            )
+            url_no_hash = raw_url.split("#", 1)[0]
             for idx, (tpl, t_params, t_tags, op_label) in enumerate(targets):
-                dedupe_raw = (
-                    f"{sess.id}|{method}|{target_origin}{tpl}|{','.join(query_keys)}|"
-                    f"{status_int}|{req_body_hash}|{op_label}"
-                )
+                if doc_kind == "js":
+                    dedupe_raw = f"js_asset|{method}|{url_no_hash}|{status_int}|{resp_body_hash}"
+                else:
+                    dedupe_raw = (
+                        f"{sess.id}|{method}|{target_origin}{tpl}|{','.join(query_keys)}|"
+                        f"{status_int}|{req_body_hash}|{op_label}"
+                    )
                 dedupe_key = hashlib.sha256(dedupe_raw.encode("utf-8")).hexdigest()[:32]
-                sess.seq_counter += 1
                 rec_id, was_deduped = insert_record(
                     conn,
                     site_id=site_id,
                     session_id=sess.id,
-                    seq=sess.seq_counter,
+                    seq=0,
                     method=method,
                     url=raw_url,
                     path=path,
@@ -420,6 +428,7 @@ class CaptureSessionManager:
                     first_route_id = route_id
                 if not was_deduped:
                     any_new_record = True
+                    sess.seq_counter += 1
                     sess.captured += 1
                 else:
                     sess.deduped += 1
