@@ -2193,3 +2193,39 @@ body.is-resizing * {
     justify-content: flex-end;
   }
 }
+
+.matched-path-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.matched-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-subcard);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.matched-path-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.matched-path-text {
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.matched-path-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}

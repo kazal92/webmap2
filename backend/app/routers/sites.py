@@ -7,7 +7,11 @@ import asyncio
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from ..services.reanalyze import get_script_progress, reanalyze_project_or_site_sync
+from ..services.reanalyze import (
+    get_project_reanalyze_progress,
+    get_script_progress,
+    reanalyze_project_or_site_sync,
+)
 from ..store.page_store import list_pages_with_routes, update_page_menu_name
 from ..store.route_store import (
     build_attack_surface_graph,
@@ -432,6 +436,33 @@ async def reanalyze_site(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"site_id": site_id, "summary": summary}
+
+
+@router.post("/reanalyze")
+async def reanalyze_project(
+    request: Request,
+    project_id: str = Query("default"),
+) -> dict:
+    _resolve_db_path(request, project_id)
+    store = request.app.state.project_store
+    cfg = request.app.state.config.analysis
+    summary = await asyncio.to_thread(
+        reanalyze_project_or_site_sync,
+        store,
+        project_id=project_id,
+        analysis_cfg=cfg,
+        site_id=None,
+    )
+    return {"project_id": project_id, "summary": summary}
+
+
+@router.get("/reanalyze/status")
+def get_reanalyze_status(
+    request: Request,
+    project_id: str = Query("default"),
+) -> dict:
+    _resolve_db_path(request, project_id)
+    return {"project_id": project_id, "progress": get_project_reanalyze_progress(project_id)}
 
 
 @router.get("/sites/{site_id}/sourcemaps")

@@ -28,6 +28,7 @@ const projectSelect = document.getElementById("projectSelect");
 const btnEditProject = document.getElementById("btnEditProject");
 const btnDeleteProject = document.getElementById("btnDeleteProject");
 const btnReanalyze = document.getElementById("btnReanalyze");
+const btnReanalyzeAll = document.getElementById("btnReanalyzeAll");
 const btnExportMenu = document.getElementById("btnExportMenu");
 const exportDropdown = document.getElementById("exportDropdown");
 const projectModalBackdrop = document.getElementById("projectModalBackdrop");
@@ -652,6 +653,7 @@ function clearProjectWorkspace() {
   btnEditProject.disabled = true;
   btnDeleteProject.disabled = true;
   btnReanalyze.disabled = true;
+  if (btnReanalyzeAll) btnReanalyzeAll.disabled = true;
   sessionPill.className = "session-pill";
   sessionPill.textContent = "세션 없음";
   lastSignatures.session = null;
@@ -673,6 +675,7 @@ async function loadProjects() {
   btnEditProject.disabled = false;
   btnDeleteProject.disabled = false;
   btnReanalyze.disabled = false;
+  if (btnReanalyzeAll) btnReanalyzeAll.disabled = false;
 
   if (!state.projects.some((p) => p.id === state.projectId)) {
     state.projectId = state.projects[0].id;
@@ -1472,34 +1475,74 @@ btnDeleteProject.addEventListener("click", async () => {
   }
 });
 
-document.getElementById("btnReanalyze").addEventListener("click", async () => {
-  if (!state.siteId) {
+async function runReanalyze({ allSites = false } = {}) {
+  if (!state.projectId) {
+    showToast("재분석할 프로젝트를 선택하세요.", true);
+    return;
+  }
+  if (!allSites && !state.siteId) {
     showToast("재분석할 사이트를 선택하세요.", true);
     return;
   }
-  const btn = document.getElementById("btnReanalyze");
-  btn.disabled = true;
-  btn.textContent = "재분석 중...";
+
+  const activeBtn = allSites ? btnReanalyzeAll : btnReanalyze;
+  const idleLabel = allSites ? "전체 재분석" : "재분석";
+  btnReanalyze.disabled = true;
+  if (btnReanalyzeAll) btnReanalyzeAll.disabled = true;
+  if (activeBtn) activeBtn.textContent = `${idleLabel} 중...`;
+
+  let pollTimer = null;
+  let stopped = false;
+  const pollProgress = async () => {
+    if (stopped || !activeBtn) return;
+    try {
+      const st = await apiJson(
+        `/api/v1/chrome/reanalyze/status?project_id=${encodeURIComponent(state.projectId)}`
+      );
+      const pg = st?.progress;
+      if (!stopped && pg && pg.status === "running" && pg.total > 0) {
+        activeBtn.textContent = `${idleLabel} ${pg.processed}/${pg.total}...`;
+      }
+    } catch {
+      // Ignore transient status poll errors while reanalysis runs
+    }
+  };
+  pollTimer = setInterval(pollProgress, 500);
+
   try {
-    const res = await apiJson(
-      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/reanalyze?project_id=${encodeURIComponent(state.projectId)}`,
-      { method: "POST", action: "sync" }
-    );
+    const endpoint = allSites
+      ? `/api/v1/chrome/reanalyze?project_id=${encodeURIComponent(state.projectId)}`
+      : `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/reanalyze?project_id=${encodeURIComponent(state.projectId)}`;
+    const res = await apiJson(endpoint, { method: "POST", action: "sync" });
     state.graphData = null;
     state.reportPreview = null;
     resetViewSignatures();
     await loadSites();
     if (state.selectedRouteId) await loadRouteDetail(state.selectedRouteId);
+    const sum = res.summary || {};
+    const siteInfo = allSites && sum.sites_count != null ? `Origin ${sum.sites_count}곳 · ` : "";
+    const errInfo = sum.errors > 0 ? ` (오류 ${sum.errors}건)` : "";
     showToast(
-      `재분석 완료: 문서 ${res.summary.analyzed}건, 호출/폼 ${res.summary.refs_added}건`
+      `${idleLabel} 완료: ${siteInfo}문서 ${sum.analyzed || 0}건, 호출/폼 ${sum.refs_added || 0}건${errInfo}`,
+      sum.errors > 0
     );
   } catch (err) {
-    showToast(`재분석 실패: ${err.message}`, true);
+    showToast(`${idleLabel} 실패: ${err.message}`, true);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "재분석";
+    stopped = true;
+    if (pollTimer) clearInterval(pollTimer);
+    btnReanalyze.disabled = false;
+    if (btnReanalyzeAll) btnReanalyzeAll.disabled = false;
+    if (activeBtn) activeBtn.textContent = idleLabel;
   }
-});
+}
+
+if (btnReanalyze) {
+  btnReanalyze.addEventListener("click", () => runReanalyze({ allSites: false }));
+}
+if (btnReanalyzeAll) {
+  btnReanalyzeAll.addEventListener("click", () => runReanalyze({ allSites: true }));
+}
 
 function closeExportMenu() {
   if (!exportDropdown) return;

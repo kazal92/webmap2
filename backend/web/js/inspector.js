@@ -174,15 +174,6 @@ export function initInspector({
       }
     }
 
-    if (Array.isArray(route.matched_paths) && route.matched_paths.length > 0) {
-      const mp = document.createElement("span");
-      mp.className = "badge src-STRING";
-      const extra = route.matched_paths.length > 1 ? ` +${route.matched_paths.length - 1}` : "";
-      mp.textContent = `실제: ${route.matched_paths[0]}${extra}`;
-      mp.title = `템플릿으로 병합된 경로:\n${route.matched_paths.join("\n")}`;
-      titleWrap.appendChild(mp);
-    }
-
     const autoTags = Array.isArray(route.auto_tags) ? route.auto_tags : [];
     if (autoTags.includes("UNINVOKED")) {
       const ub = document.createElement("span");
@@ -312,7 +303,101 @@ export function initInspector({
     }
   }
 
+  function appendMatchedPathsCard(route, siteOrigin) {
+    const matched = Array.isArray(route?.matched_paths) ? route.matched_paths : [];
+    if (matched.length === 0) return;
+
+    const card = document.createElement("div");
+    card.className = "card";
+
+    const head = document.createElement("div");
+    head.className = "card-header";
+    const titleWrap = document.createElement("div");
+    titleWrap.style.display = "flex";
+    titleWrap.style.alignItems = "center";
+    titleWrap.style.gap = "8px";
+
+    const title = document.createElement("div");
+    title.className = "card-title";
+    title.textContent = "매칭된 실제 경로";
+
+    const cntBadge = document.createElement("span");
+    cntBadge.className = "badge src-STRING";
+    cntBadge.textContent = `${matched.length}건`;
+    titleWrap.append(title, cntBadge);
+    head.appendChild(titleWrap);
+    card.appendChild(head);
+
+    const sub = document.createElement("div");
+    sub.style.fontSize = "12px";
+    sub.style.color = "var(--text-muted)";
+    sub.style.marginBottom = "10px";
+    sub.textContent =
+      "템플릿 경로에 자동 병합된 실제 경로 목록입니다. 각 경로를 바로 복사하거나 새 탭으로 열 수 있습니다.";
+    card.appendChild(sub);
+
+    const list = document.createElement("div");
+    list.className = "matched-path-list";
+    for (const mp of matched) {
+      const fullUrl = buildRouteUrl(siteOrigin, mp);
+      const row = document.createElement("div");
+      row.className = "matched-path-row";
+
+      const left = document.createElement("div");
+      left.className = "matched-path-left";
+
+      const mBadge = document.createElement("span");
+      mBadge.className = `badge m-${route.method}`;
+      mBadge.textContent = route.method;
+
+      const pathSpan = document.createElement("span");
+      pathSpan.className = "matched-path-text";
+      pathSpan.textContent = mp;
+      pathSpan.title = fullUrl;
+
+      left.append(mBadge, pathSpan);
+      if (matched.length > 1 && mp === route.sample_path) {
+        const rep = document.createElement("span");
+        rep.className = "badge src-SPA";
+        rep.textContent = "대표";
+        left.appendChild(rep);
+      }
+
+      const right = document.createElement("div");
+      right.className = "matched-path-actions";
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-ghost btn-xs";
+      copyBtn.textContent = "복사";
+      copyBtn.title = fullUrl;
+      copyBtn.addEventListener("click", () => copyText(fullUrl, onToast, "URL"));
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn btn-ghost btn-xs";
+      openBtn.textContent = "새 탭";
+      openBtn.title = `새 탭에서 열기: ${fullUrl}`;
+      openBtn.disabled = !isSafeHttpUrl(fullUrl);
+      openBtn.addEventListener("click", () => {
+        if (!isSafeHttpUrl(fullUrl)) {
+          onToast("열 수 있는 HTTP/HTTPS URL이 아닙니다.", true);
+          return;
+        }
+        window.open(fullUrl, "_blank", "noopener,noreferrer");
+      });
+
+      right.append(copyBtn, openBtn);
+      row.append(left, right);
+      list.appendChild(row);
+    }
+
+    card.appendChild(list);
+    panel.appendChild(card);
+  }
+
   function renderHttpSubTab(activeRecord, records, ctx = {}) {
+    appendMatchedPathsCard(ctx.route, ctx.siteOrigin || "");
     if (!activeRecord) {
       const { route, locations = [], siteOrigin = "", siteAuthHeaders = {}, spaPage = null } = ctx;
       const authKeys = Object.keys(siteAuthHeaders || {});

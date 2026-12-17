@@ -1321,6 +1321,66 @@ def test_round5_template_concrete_merge_and_screen_route_filtering(client: TestC
     assert "UNINVOKED" not in restored["tags"]
 
 
+def test_project_wide_reanalyze_across_multiple_domains(client: TestClient):
+    """POST /reanalyze re-analyzes scripts across all distinct domains in the project and tracks status."""
+    s_alpha = create_session(client, scope_origin="https://alpha.example.com", include_subdomains=True)
+    post_capture_record(
+        client,
+        s_alpha,
+        {
+            "url": "https://alpha.example.com/app.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": 'fetch("/api/alpha/ping");',
+        },
+    )
+    client.post(f"/api/v1/chrome/sessions/{s_alpha['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    s_beta = create_session(client, scope_origin="https://beta.other.org", include_subdomains=True)
+    post_capture_record(
+        client,
+        s_beta,
+        {
+            "url": "https://beta.other.org/main.js",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/javascript",
+            "response_body": 'axios.post("/api/beta/submit", { item: 1 });',
+        },
+    )
+    client.post(f"/api/v1/chrome/sessions/{s_beta['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    re_resp = client.post("/api/v1/chrome/reanalyze?project_id=default", headers=UI_SYNC_HEADERS)
+    assert re_resp.status_code == 200, re_resp.text
+    summary = re_resp.json()["summary"]
+    assert summary["sites_count"] == 2
+    assert summary["analyzed"] >= 2
+    assert summary["errors"] == 0
+
+    st_resp = client.get("/api/v1/chrome/reanalyze/status?project_id=default")
+    assert st_resp.status_code == 200
+    prog = st_resp.json()["progress"]
+    assert prog is not None
+    assert prog["status"] == "done"
+    assert prog["scope"] == "project"
+    assert prog["percent"] == 100
+    assert prog["sites_count"] == 2
+
+    sites = {s["origin"]: s for s in client.get("/api/v1/chrome/sites?project_id=default").json()["sites"]}
+    alpha_routes = {
+        r["path_template"]
+        for r in client.get(f"/api/v1/chrome/sites/{sites['https://alpha.example.com']['id']}/routes?project_id=default").json()["routes"]
+    }
+    beta_routes = {
+        r["path_template"]
+        for r in client.get(f"/api/v1/chrome/sites/{sites['https://beta.other.org']['id']}/routes?project_id=default").json()["routes"]
+    }
+    assert "/api/alpha/ping" in alpha_routes
+    assert "/api/beta/submit" in beta_routes
+
+
+
 
 
 

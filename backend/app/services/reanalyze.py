@@ -31,6 +31,54 @@ SAST_SCHEMA_VERSION = 3
 
 _PROGRESS_LOCK = threading.Lock()
 _SCRIPT_PROGRESS: dict[tuple[str, str], dict[str, Any]] = {}
+_PROJECT_REANALYZE_PROGRESS: dict[str, dict[str, Any]] = {}
+
+
+def _set_project_reanalyze_progress(
+    project_id: str,
+    *,
+    status: str,
+    scope: str,
+    processed: int,
+    total: int,
+    analyzed: int,
+    errors: int,
+    sites_count: int,
+    current_url: str,
+    started_ts: float,
+) -> None:
+    now = time.monotonic()
+    pct = 100 if status == "done" else (int((processed * 100) / max(1, total)) if total > 0 else 0)
+    with _PROGRESS_LOCK:
+        _PROJECT_REANALYZE_PROGRESS[project_id] = {
+            "status": status,
+            "scope": scope,
+            "processed": int(processed),
+            "total": int(total),
+            "analyzed": int(analyzed),
+            "errors": int(errors),
+            "sites_count": int(sites_count),
+            "current_url": current_url,
+            "percent": max(0, min(100, pct)),
+            "started_ts": started_ts,
+            "updated_ts": now,
+        }
+
+
+def get_project_reanalyze_progress(project_id: str) -> dict[str, Any] | None:
+    """Return live progress snapshot for project-wide or site-scoped reanalysis."""
+    if not project_id:
+        return None
+    with _PROGRESS_LOCK:
+        snap = _PROJECT_REANALYZE_PROGRESS.get(project_id)
+        if not snap:
+            return None
+        out = dict(snap)
+    started = float(out.pop("started_ts", 0.0) or 0.0)
+    updated = float(out.pop("updated_ts", 0.0) or 0.0)
+    elapsed = (updated - started) if out["status"] in ("done", "error") else (time.monotonic() - started)
+    out["elapsed_sec"] = round(max(0.0, elapsed), 1)
+    return out
 
 
 def _set_script_progress(
@@ -479,6 +527,7 @@ def reanalyze_project_or_site_sync(
     include_subdomains: bool = True,
 ) -> dict[str, Any]:
     """Re-analyze all JS/HTML documents in project (or site + same-domain subdomains)."""
+    started_ts = time.monotonic()
     db_path = project_store.db_path(project_id)
     with db_session(db_path) as conn:
         if site_id:
@@ -488,32 +537,60 @@ def reanalyze_project_or_site_sync(
             target_domain = site_domain(host_of(row["origin"]))
             rows = conn.execute(
                 """
-                SELECT sc.id, s.origin, s.site_domain
+                SELECT sc.id, sc.url, s.origin, s.site_domain
                 FROM chrome_scripts sc
                 JOIN chrome_sites s ON s.id = sc.site_id
                 """
             ).fetchall()
             targets = [
-                (str(r["id"]), str(r["origin"]))
+                (str(r["id"]), str(r["origin"]), str(r["url"] or ""))
                 for r in rows
                 if str(r["site_domain"]) == target_domain
             ]
         else:
             rows = conn.execute(
                 """
-                SELECT sc.id, s.origin
+                SELECT sc.id, sc.url, s.origin
                 FROM chrome_scripts sc
                 JOIN chrome_sites s ON s.id = sc.site_id
                 """
             ).fetchall()
-            targets = [(str(r["id"]), str(r["origin"])) for r in rows]
+            targets = [(str(r["id"]), str(r["origin"]), str(r["url"] or "")) for r in rows]
 
+    sites_count = len({origin for _, origin, _ in targets})
+    scope_label = "site" if site_id else "project"
+    total = len(targets)
     analyzed = 0
     errors = 0
     refs_total = 0
     strings_total = 0
 
-    for sc_id, sc_origin in targets:
+    _set_project_reanalyze_progress(
+        project_id,
+        status="running" if total > 0 else "done",
+        scope=scope_label,
+        processed=0,
+        total=total,
+        analyzed=0,
+        errors=0,
+        sites_count=sites_count,
+        current_url=targets[0][2] if total > 0 else "",
+        started_ts=started_ts,
+    )
+
+    for idx, (sc_id, sc_origin, sc_url) in enumerate(targets):
+        _set_project_reanalyze_progress(
+            project_id,
+            status="running",
+            scope=scope_label,
+            processed=idx,
+            total=total,
+            analyzed=analyzed,
+            errors=errors,
+            sites_count=sites_count,
+            current_url=sc_url,
+            started_ts=started_ts,
+        )
         out = analyze_single_script_sync(
             project_store,
             project_id=project_id,
@@ -528,9 +605,35 @@ def reanalyze_project_or_site_sync(
             strings_total += out["strings_added"]
         elif out["status"] == "error":
             errors += 1
+        _set_project_reanalyze_progress(
+            project_id,
+            status="running",
+            scope=scope_label,
+            processed=idx + 1,
+            total=total,
+            analyzed=analyzed,
+            errors=errors,
+            sites_count=sites_count,
+            current_url=sc_url,
+            started_ts=started_ts,
+        )
+
+    _set_project_reanalyze_progress(
+        project_id,
+        status="done",
+        scope=scope_label,
+        processed=total,
+        total=total,
+        analyzed=analyzed,
+        errors=errors,
+        sites_count=sites_count,
+        current_url="",
+        started_ts=started_ts,
+    )
 
     return {
-        "scripts_processed": len(targets),
+        "scripts_processed": total,
+        "sites_count": sites_count,
         "analyzed": analyzed,
         "errors": errors,
         "refs_added": refs_total,
