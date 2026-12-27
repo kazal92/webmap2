@@ -14,6 +14,11 @@ class CreateSessionBody(BaseModel):
     project_id: str = "default"
     scope_origin: str
     include_subdomains: bool = True
+    role_label: str = ""
+
+
+class UpdateSessionRoleBody(BaseModel):
+    role_label: str = ""
 
 
 @router.post("")
@@ -24,6 +29,7 @@ def create_session(request: Request, body: CreateSessionBody) -> dict:
             project_id=body.project_id,
             scope_origin=body.scope_origin,
             include_subdomains=body.include_subdomains,
+            role_label=body.role_label,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -43,6 +49,18 @@ def get_session(request: Request, session_id: str) -> dict:
         sess = mgr.get_session(session_id)
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"session": sess.to_dict(include_token=False)}
+
+
+@router.post("/{session_id}/role")
+def update_session_role(request: Request, session_id: str, body: UpdateSessionRoleBody) -> dict:
+    mgr = request.app.state.session_manager
+    try:
+        sess = mgr.set_session_role(session_id, body.role_label)
+    except SessionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SessionStoppedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"session": sess.to_dict(include_token=False)}
 
 

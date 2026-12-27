@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS project_meta (
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS chrome_records (
     id TEXT PRIMARY KEY,
     site_id TEXT NOT NULL REFERENCES chrome_sites(id) ON DELETE CASCADE,
     session_id TEXT,
+    role_label TEXT NOT NULL DEFAULT '',
     seq INTEGER NOT NULL DEFAULT 0,
     method TEXT NOT NULL,
     url TEXT NOT NULL,
@@ -292,9 +293,12 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     if "has_page" not in cols:
         conn.execute("ALTER TABLE chrome_routes ADD COLUMN has_page INTEGER NOT NULL DEFAULT 0")
     rec_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_records)").fetchall()}
-    for col_name in ("page_url", "menu_name", "trigger_label", "audited_at"):
+    for col_name in ("page_url", "menu_name", "trigger_label", "audited_at", "role_label"):
         if col_name not in rec_cols:
             conn.execute(f"ALTER TABLE chrome_records ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_records_site_role ON chrome_records(site_id, role_label, created_at)"
+    )
     sc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_scripts)").fetchall()}
     if "audited_at" not in sc_cols:
         conn.execute("ALTER TABLE chrome_scripts ADD COLUMN audited_at TEXT NOT NULL DEFAULT ''")

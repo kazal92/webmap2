@@ -643,6 +643,14 @@ def get_site(conn: sqlite3.Connection, site_id: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+def sanitize_role_label(raw: Any) -> str:
+    """Normalize an explicit user-assigned role label (max 40 chars)."""
+    if raw is None:
+        return ""
+    cleaned = re.sub(r"\s+", " ", str(raw)).strip()
+    return cleaned[:40]
+
+
 def insert_record(
     conn: sqlite3.Connection,
     *,
@@ -671,6 +679,7 @@ def insert_record(
     page_url: str = "",
     menu_name: str = "",
     trigger_label: str = "",
+    role_label: str = "",
 ) -> tuple[str, bool]:
     existing = conn.execute(
         "SELECT id FROM chrome_records WHERE site_id = ? AND dedupe_key = ?",
@@ -689,20 +698,22 @@ def insert_record(
 
     rec_id = uuid.uuid4().hex
     now = utc_now_iso()
+    norm_role = sanitize_role_label(role_label)
     conn.execute(
         """
         INSERT INTO chrome_records(
-            id, site_id, session_id, seq, method, url, path, path_template, query_string,
+            id, site_id, session_id, role_label, seq, method, url, path, path_template, query_string,
             status, mime_type, resource_type, request_headers_json, wire_request_headers_json,
             request_body, response_headers_json, response_body, body_truncated,
             redirect_chain_json, initiator_url, page_url, menu_name, trigger_label,
             started_at, duration_ms, dedupe_key, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             rec_id,
             site_id,
             session_id,
+            norm_role,
             effective_seq,
             method.upper(),
             url,
@@ -1295,6 +1306,7 @@ def get_route_detail(conn: sqlite3.Connection, site_id: str, route_id: str) -> d
                 "id": rec["id"],
                 "site_id": rec["site_id"],
                 "session_id": rec["session_id"],
+                "role_label": str(rec["role_label"] or "") if "role_label" in rec.keys() else "",
                 "seq": rec["seq"],
                 "method": rec["method"],
                 "url": rec["url"],
@@ -1610,7 +1622,7 @@ def list_records(
     rows = conn.execute(
         """
         SELECT
-            rec.id, rec.site_id, rec.session_id, rec.seq, rec.method, rec.url,
+            rec.id, rec.site_id, rec.session_id, rec.role_label, rec.seq, rec.method, rec.url,
             rec.path, rec.path_template, rec.query_string, rec.status, rec.mime_type,
             rec.resource_type, rec.started_at, rec.duration_ms, rec.audited_at AS record_audited_at,
             rec.created_at,
@@ -1914,6 +1926,246 @@ def compare_site_sessions(
         "site_id": site_id,
         "session_a": session_a,
         "session_b": session_b,
+        "summary": counts,
+        "items": items,
+    }
+
+
+def list_site_roles(conn: sqlite3.Connection, site_id: str) -> list[dict[str, Any]]:
+    """List explicitly user-labeled capture roles for a site (excludes unlabeled captures)."""
+    rows = conn.execute(
+        """
+        SELECT role_label, session_id, method, path_template, wire_request_headers_json,
+               request_headers_json, created_at
+        FROM chrome_records
+        WHERE site_id = ? AND TRIM(COALESCE(role_label, '')) != ''
+        ORDER BY created_at DESC, seq DESC
+        """,
+        (site_id,),
+    ).fetchall()
+
+    roles_map: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        label = sanitize_role_label(row["role_label"])
+        if not label:
+            continue
+        method = str(row["method"] or "GET").upper()
+        ptpl = str(row["path_template"] or "/")
+        if is_pure_static_js_route(method, ptpl, {}):
+            continue
+        created_at = str(row["created_at"] or "")
+        entry = roles_map.get(label)
+        if entry is None:
+            wire_h = _json_loads(row["wire_request_headers_json"], {})
+            req_h = _json_loads(row["request_headers_json"], {})
+            entry = {
+                "role_label": label,
+                "record_count": 0,
+                "routes_set": set(),
+                "sessions_set": set(),
+                "auth_hint": _describe_auth_hint(wire_h, req_h),
+                "first_seen_at": created_at,
+                "last_seen_at": created_at,
+            }
+            roles_map[label] = entry
+        entry["record_count"] += 1
+        entry["routes_set"].add((method, ptpl))
+        sid = str(row["session_id"] or "").strip()
+        if sid:
+            entry["sessions_set"].add(sid)
+        if created_at and (not entry["first_seen_at"] or created_at < entry["first_seen_at"]):
+            entry["first_seen_at"] = created_at
+        if created_at and created_at > entry["last_seen_at"]:
+            entry["last_seen_at"] = created_at
+
+    out = [
+        {
+            "role_label": e["role_label"],
+            "record_count": e["record_count"],
+            "route_count": len(e["routes_set"]),
+            "session_count": len(e["sessions_set"]),
+            "auth_hint": e["auth_hint"],
+            "first_seen_at": e["first_seen_at"],
+            "last_seen_at": e["last_seen_at"],
+        }
+        for e in roles_map.values()
+    ]
+    out.sort(key=lambda item: (item["last_seen_at"], item["role_label"]), reverse=True)
+    return out
+
+
+def compare_site_roles(
+    conn: sqlite3.Connection,
+    site_id: str,
+    role_a: str,
+    role_b: str,
+) -> dict[str, Any]:
+    """Compare endpoints and statuses between two explicitly labeled roles across all sessions."""
+    label_a = sanitize_role_label(role_a)
+    label_b = sanitize_role_label(role_b)
+    rows = conn.execute(
+        """
+        SELECT role_label, seq, method, path_template, url, status, response_body, created_at
+        FROM chrome_records
+        WHERE site_id = ? AND role_label IN (?, ?)
+        ORDER BY created_at DESC, seq DESC
+        """,
+        (site_id, label_a, label_b),
+    ).fetchall()
+
+    route_rows = conn.execute(
+        """
+        SELECT
+            r.*,
+            rev.status AS review_status,
+            rev.priority AS review_priority,
+            rev.note AS review_note,
+            (SELECT COUNT(*) FROM chrome_locations loc WHERE loc.route_id = r.id) AS location_count,
+            0 AS vendor_only
+        FROM chrome_routes r
+        LEFT JOIN chrome_reviews rev ON rev.route_id = r.id
+        WHERE r.site_id = ?
+        """,
+        (site_id,),
+    ).fetchall()
+    route_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for rr in route_rows:
+        fmt = _format_route_row(rr)
+        route_by_key[(fmt["method"], fmt["path_template"])] = fmt
+
+    def _agg_role(target_label: str) -> dict[tuple[str, str], dict[str, Any]]:
+        bucket: dict[tuple[str, str], dict[str, Any]] = {}
+        for rec in rows:
+            if sanitize_role_label(rec["role_label"]) != target_label:
+                continue
+            method = str(rec["method"] or "GET").upper()
+            ptpl = str(rec["path_template"] or "/")
+            rmeta = route_by_key.get((method, ptpl))
+            if is_pure_static_js_route(method, ptpl, rmeta.get("params") if rmeta else {}):
+                continue
+            key = (method, ptpl)
+            body_len = len(str(rec["response_body"] or ""))
+            status = int(rec["status"]) if rec["status"] is not None else None
+            seq = int(rec["seq"] or 0)
+            created_at = str(rec["created_at"] or "")
+            cur = bucket.get(key)
+            if cur is None:
+                bucket[key] = {
+                    "hit_count": 1,
+                    "latest_at": created_at,
+                    "latest_seq": seq,
+                    "status": status,
+                    "body_len": body_len,
+                    "url": str(rec["url"] or ""),
+                }
+            else:
+                cur["hit_count"] += 1
+                if (created_at, seq) > (cur["latest_at"], cur["latest_seq"]):
+                    cur["latest_at"] = created_at
+                    cur["latest_seq"] = seq
+                    cur["status"] = status
+                    cur["body_len"] = body_len
+                    cur["url"] = str(rec["url"] or "")
+        return bucket
+
+    map_a = _agg_role(label_a)
+    map_b = _agg_role(label_b)
+
+    def _is_2xx(st: int | None) -> bool:
+        return st is not None and 200 <= st < 300
+
+    def _is_denied(st: int | None) -> bool:
+        return st in (302, 401, 403)
+
+    all_keys = sorted(set(map_a.keys()) | set(map_b.keys()), key=lambda k: (k[1], k[0]))
+    items: list[dict[str, Any]] = []
+    counts = {"total": 0, "only_a": 0, "only_b": 0, "status_diff": 0, "same_access": 0, "suspect_count": 0}
+
+    for method, ptpl in all_keys:
+        a = map_a.get((method, ptpl))
+        b = map_b.get((method, ptpl))
+        rmeta = route_by_key.get((method, ptpl))
+        auto_tags = list(rmeta["auto_tags"]) if rmeta else []
+        triage_score = int(rmeta["triage_score"]) if rmeta else 0
+        route_id = str(rmeta["id"]) if rmeta else ""
+
+        st_a = a["status"] if a else None
+        st_b = b["status"] if b else None
+
+        suspect = False
+        suspect_reason = ""
+        if a and not b:
+            diff_kind = "only_a"
+            counts["only_a"] += 1
+            if _is_2xx(st_a):
+                suspect = True
+                suspect_reason = f"{label_a}만 2xx({st_a}) 호출 — {label_b} 미호출(권한 분리·강제 브라우징 점검)"
+        elif b and not a:
+            diff_kind = "only_b"
+            counts["only_b"] += 1
+            if _is_2xx(st_b):
+                suspect = True
+                suspect_reason = f"{label_b}만 2xx({st_b}) 호출 — {label_a} 미호출(역방향 권한 점검)"
+        elif st_a != st_b:
+            diff_kind = "status_diff"
+            counts["status_diff"] += 1
+            if (_is_2xx(st_a) and _is_denied(st_b)) or (_is_2xx(st_b) and _is_denied(st_a)):
+                suspect = True
+                suspect_reason = f"접근 제어 상태 불일치 ({label_a} {st_a} vs {label_b} {st_b})"
+            else:
+                suspect = True
+                suspect_reason = f"응답 상태 차이 ({label_a} {st_a} vs {label_b} {st_b})"
+        else:
+            diff_kind = "same_access"
+            counts["same_access"] += 1
+            len_a = a["body_len"] if a else 0
+            len_b = b["body_len"] if b else 0
+            max_len = max(len_a, len_b)
+            if _is_2xx(st_a):
+                if any(t in ("ADMIN", "IDOR", "FILE") for t in auto_tags) or method in ("POST", "PUT", "PATCH", "DELETE"):
+                    suspect = True
+                    suspect_reason = f"{label_a}·{label_b} 모두 2xx — 민감·상태변경 API 인가 재검증 권장"
+                elif max_len > 0 and abs(len_a - len_b) >= 100 and (abs(len_a - len_b) / max_len) >= 0.35:
+                    suspect = True
+                    suspect_reason = f"동일 상태({st_a})이나 본문 크기 차이 ({label_a} {len_a}B vs {label_b} {len_b}B)"
+
+        if suspect:
+            counts["suspect_count"] += 1
+        counts["total"] += 1
+
+        items.append(
+            {
+                "route_id": route_id,
+                "method": method,
+                "path_template": ptpl,
+                "diff_kind": diff_kind,
+                "suspect": suspect,
+                "suspect_reason": suspect_reason,
+                "triage_score": triage_score,
+                "auto_tags": auto_tags,
+                "role_a_status": st_a,
+                "role_a_hits": a["hit_count"] if a else 0,
+                "role_a_body_len": a["body_len"] if a else 0,
+                "role_b_status": st_b,
+                "role_b_hits": b["hit_count"] if b else 0,
+                "role_b_body_len": b["body_len"] if b else 0,
+            }
+        )
+
+    diff_rank = {"status_diff": 0, "only_a": 1, "only_b": 2, "same_access": 3}
+    items.sort(
+        key=lambda x: (
+            0 if x["suspect"] else 1,
+            diff_rank.get(x["diff_kind"], 4),
+            -x["triage_score"],
+            x["path_template"],
+            x["method"],
+        )
+    )
+    return {
+        "site_id": site_id,
+        "role_a": label_a,
+        "role_b": label_b,
         "summary": counts,
         "items": items,
     }

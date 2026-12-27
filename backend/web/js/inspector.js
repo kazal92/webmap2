@@ -676,8 +676,9 @@ export function initInspector({
       pill.type = "button";
       pill.className = `chip ${idx === selectedRecordIdx ? "active" : ""}`;
       const stTxt = rec.status != null ? rec.status : "-";
+      const roleTxt = rec.role_label ? ` · [${rec.role_label}]` : "";
       const trigTxt = rec.trigger_label ? ` · ${rec.trigger_label}` : "";
-      pill.textContent = `#${rec.seq} · ${stTxt} · ${rec.duration_ms ?? 0}ms${trigTxt}`;
+      pill.textContent = `#${rec.seq}${roleTxt} · ${stTxt} · ${rec.duration_ms ?? 0}ms${trigTxt}`;
       pill.addEventListener("click", () => {
         selectedRecordIdx = idx;
         render();

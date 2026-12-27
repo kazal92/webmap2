@@ -22,7 +22,7 @@ from ..launcher_config import AnalysisConfig
 from ..settings import http_origin_of, in_capture_scope, normalize_origin, origin_of
 from ..store.page_store import link_page_route, normalize_page_path, upsert_page
 from ..store.project_store import ProjectStore
-from ..store.route_store import ensure_site, insert_record, upsert_route
+from ..store.route_store import ensure_site, insert_record, sanitize_role_label, upsert_route
 from ..store.script_store import upsert_sourcemap, upsert_script
 from ..store.sqlite_base import db_session, utc_now_iso
 from ..store.ws_store import insert_ws_frame
@@ -44,6 +44,7 @@ class CaptureSession:
     scope_origin: str
     include_subdomains: bool
     browser_token: str
+    role_label: str = ""
     status: str = "active"  # active | paused | stopped
     created_at: str = field(default_factory=utc_now_iso)
     paused_at: str | None = None
@@ -67,6 +68,7 @@ class CaptureSession:
             "project_id": self.project_id,
             "scope_origin": self.scope_origin,
             "include_subdomains": self.include_subdomains,
+            "role_label": self.role_label,
             "status": self.status,
             "created_at": self.created_at,
             "paused_at": self.paused_at,
@@ -103,6 +105,7 @@ class CaptureSessionManager:
         project_id: str,
         scope_origin: str,
         include_subdomains: bool = True,
+        role_label: str = "",
     ) -> CaptureSession:
         norm_scope = normalize_origin(scope_origin)
         if not norm_scope:
@@ -116,8 +119,16 @@ class CaptureSessionManager:
             scope_origin=norm_scope,
             include_subdomains=bool(include_subdomains),
             browser_token=token,
+            role_label=sanitize_role_label(role_label),
         )
         self._sessions[sid] = sess
+        return sess
+
+    def set_session_role(self, session_id: str, role_label: str) -> CaptureSession:
+        sess = self.get_session(session_id)
+        if sess.status == "stopped":
+            raise SessionStoppedError("Cannot update role of a stopped session")
+        sess.role_label = sanitize_role_label(role_label)
         return sess
 
     def get_session(self, session_id: str) -> CaptureSession:
@@ -357,13 +368,18 @@ class CaptureSessionManager:
                 if resp_body
                 else "empty"
             )
+            effective_role = (
+                sanitize_role_label(payload.get("role_label"))
+                if "role_label" in payload
+                else sess.role_label
+            )
             url_no_hash = raw_url.split("#", 1)[0]
             for idx, (tpl, t_params, t_tags, op_label) in enumerate(targets):
                 if doc_kind == "js":
                     dedupe_raw = f"js_asset|{method}|{url_no_hash}|{status_int}|{resp_body_hash}"
                 else:
                     dedupe_raw = (
-                        f"{sess.id}|{method}|{target_origin}{tpl}|{','.join(query_keys)}|"
+                        f"{sess.id}|{effective_role}|{method}|{target_origin}{tpl}|{','.join(query_keys)}|"
                         f"{status_int}|{req_body_hash}|{op_label}"
                     )
                 dedupe_key = hashlib.sha256(dedupe_raw.encode("utf-8")).hexdigest()[:32]
@@ -394,6 +410,7 @@ class CaptureSessionManager:
                     page_url=raw_page_url,
                     menu_name=page_menu_name,
                     trigger_label=trigger_label,
+                    role_label=effective_role,
                 )
                 route_id = ""
                 if not (doc_kind == "js" and is_pure_static_js_route(method, tpl, t_params)):

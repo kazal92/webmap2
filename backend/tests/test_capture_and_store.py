@@ -1476,4 +1476,227 @@ def test_delete_routes_single_batch_and_template_cascade(client: TestClient) -> 
     assert len(client.get(f"/api/v1/chrome/sites/{site_id}/scripts?project_id=default").json()["scripts"]) == 1
 
 
+def test_explicit_role_label_capture_switch_and_diff(client: TestClient, isolated_projects_dir) -> None:
+    from backend.app.store.sqlite_base import SCHEMA_VERSION, db_session
+
+    ext_origin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+    create_resp = client.post(
+        "/api/v1/chrome/sessions",
+        headers={**UI_SYNC_HEADERS, "Origin": ext_origin},
+        json={
+            "project_id": "default",
+            "scope_origin": "https://role.example.test",
+            "include_subdomains": False,
+            "role_label": "  관리자  ",
+        },
+    )
+    assert create_resp.status_code == 200
+    sess = create_resp.json()["session"]
+    assert sess["role_label"] == "관리자"
+
+    # 1. Capture under 관리자
+    r1 = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://role.example.test/api/me",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "request_headers": {"Authorization": "Bearer admin"},
+            "response_body": '{"role":"admin"}',
+        },
+    )
+    assert r1.status_code == 200
+    assert r1.json()["deduped"] is False
+    site_id = r1.json()["site_id"]
+
+    assert (
+        post_capture_record(
+            client,
+            sess,
+            {
+                "url": "https://role.example.test/api/admin/users",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/json",
+                "request_headers": {"Authorization": "Bearer admin"},
+                "response_body": '[{"id":1}]',
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        post_capture_record(
+            client,
+            sess,
+            {
+                "url": "https://role.example.test/assets/app.js",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/javascript",
+                "response_body": "console.log('hi');",
+            },
+        ).status_code
+        == 200
+    )
+
+    # 2. Switch role mid-session via POST /role (CORS-compatible with Chrome extension)
+    role_resp = client.post(
+        f"/api/v1/chrome/sessions/{sess['id']}/role",
+        headers={**UI_SYNC_HEADERS, "Origin": ext_origin},
+        json={"role_label": "일반사용자"},
+    )
+    assert role_resp.status_code == 200
+    assert role_resp.headers.get("access-control-allow-origin") == ext_origin
+    assert role_resp.json()["session"]["role_label"] == "일반사용자"
+
+    # Same endpoint & 200 status after role switch MUST NOT be deduped
+    r2 = post_capture_record(
+        client,
+        sess,
+        {
+            "url": "https://role.example.test/api/me",
+            "method": "GET",
+            "status": 200,
+            "mime_type": "application/json",
+            "request_headers": {"Authorization": "Bearer user"},
+            "response_body": '{"role":"user"}',
+        },
+    )
+    assert r2.status_code == 200
+    assert r2.json()["deduped"] is False
+
+    assert (
+        post_capture_record(
+            client,
+            sess,
+            {
+                "url": "https://role.example.test/api/admin/users",
+                "method": "GET",
+                "status": 403,
+                "mime_type": "application/json",
+                "request_headers": {"Authorization": "Bearer user"},
+                "response_body": '{"error":"forbidden"}',
+            },
+        ).status_code
+        == 200
+    )
+
+    # In-flight payload snapshot with explicit role_label overrides current session role
+    assert (
+        post_capture_record(
+            client,
+            sess,
+            {
+                "url": "https://role.example.test/api/admin/audit",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/json",
+                "role_label": "관리자",
+                "response_body": '[]',
+            },
+        ).status_code
+        == 200
+    )
+
+    # 3. Unlabeled session should NOT pollute /roles list
+    unlabeled_sess = create_session(client, scope_origin="https://role.example.test", include_subdomains=False)
+    assert (
+        post_capture_record(
+            client,
+            unlabeled_sess,
+            {
+                "url": "https://role.example.test/api/public",
+                "method": "GET",
+                "status": 200,
+                "mime_type": "application/json",
+                "response_body": '{"ok":true}',
+            },
+        ).status_code
+        == 200
+    )
+
+    # 4. Verify /roles excludes unlabeled and pure-static JS
+    roles_resp = client.get(f"/api/v1/chrome/sites/{site_id}/roles?project_id=default")
+    assert roles_resp.status_code == 200
+    roles = roles_resp.json()["roles"]
+    assert {r["role_label"] for r in roles} == {"관리자", "일반사용자"}
+    by_role = {r["role_label"]: r for r in roles}
+    assert by_role["관리자"]["route_count"] == 3  # /api/me, /api/admin/users, /api/admin/audit (no /assets/app.js)
+    assert by_role["일반사용자"]["route_count"] == 2  # /api/me, /api/admin/users
+
+    # 5. Same role diff rejected
+    assert (
+        client.get(
+            f"/api/v1/chrome/sites/{site_id}/roles/diff?project_id=default&role_a=관리자&role_b=관리자"
+        ).status_code
+        == 400
+    )
+
+    # 6. Verify /roles/diff compares accurately with role names and excludes static JS
+    diff_resp = client.get(
+        f"/api/v1/chrome/sites/{site_id}/roles/diff?project_id=default&role_a=관리자&role_b=일반사용자"
+    )
+    assert diff_resp.status_code == 200
+    diff = diff_resp.json()
+    assert diff["role_a"] == "관리자"
+    assert diff["role_b"] == "일반사용자"
+    items_by_path = {it["path_template"]: it for it in diff["items"]}
+    assert "/assets/app.js" not in items_by_path
+    assert "/api/public" not in items_by_path
+    assert items_by_path["/api/me"]["diff_kind"] == "same_access"
+    assert items_by_path["/api/admin/users"]["diff_kind"] == "status_diff"
+    assert items_by_path["/api/admin/users"]["suspect"] is True
+    assert "관리자" in items_by_path["/api/admin/users"]["suspect_reason"]
+    assert "일반사용자" in items_by_path["/api/admin/users"]["suspect_reason"]
+    assert items_by_path["/api/admin/audit"]["diff_kind"] == "only_a"
+    assert items_by_path["/api/admin/audit"]["suspect"] is True
+
+    # 7. Verify list_records & get_route_detail return role_label
+    recs = client.get(f"/api/v1/chrome/sites/{site_id}/records?project_id=default").json()["records"]
+    me_recs = [r for r in recs if r["path"] == "/api/me"]
+    assert {r["role_label"] for r in me_recs} == {"관리자", "일반사용자"}
+    me_route_id = me_recs[0]["route_id"]
+    detail = client.get(
+        f"/api/v1/chrome/sites/{site_id}/routes/{me_route_id}?project_id=default"
+    ).json()
+    assert {r["role_label"] for r in detail["records"]} == {"관리자", "일반사용자"}
+
+    # 8. Verify v9 -> v10 migration adds role_label cleanly without index error
+    v9_db = isolated_projects_dir / "legacy_v9.sqlite3"
+    raw = sqlite3.connect(str(v9_db))
+    raw.executescript(
+        """
+        CREATE TABLE project_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO project_meta(key, value) VALUES ('schema_version', '9');
+        CREATE TABLE chrome_sites (
+            id TEXT PRIMARY KEY, origin TEXT UNIQUE NOT NULL, site_domain TEXT NOT NULL,
+            hidden INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE chrome_records (
+            id TEXT PRIMARY KEY, site_id TEXT NOT NULL, session_id TEXT,
+            seq INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL, url TEXT NOT NULL,
+            path TEXT NOT NULL, path_template TEXT NOT NULL, query_string TEXT NOT NULL DEFAULT '',
+            status INTEGER, mime_type TEXT NOT NULL DEFAULT '', resource_type TEXT NOT NULL DEFAULT '',
+            request_headers_json TEXT NOT NULL DEFAULT '{}', wire_request_headers_json TEXT NOT NULL DEFAULT '{}',
+            request_body TEXT NOT NULL DEFAULT '', response_headers_json TEXT NOT NULL DEFAULT '{}',
+            response_body TEXT NOT NULL DEFAULT '', body_truncated INTEGER NOT NULL DEFAULT 0,
+            redirect_chain_json TEXT NOT NULL DEFAULT '[]', initiator_url TEXT NOT NULL DEFAULT '',
+            page_url TEXT NOT NULL DEFAULT '', menu_name TEXT NOT NULL DEFAULT '',
+            trigger_label TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL,
+            duration_ms REAL NOT NULL DEFAULT 0, dedupe_key TEXT NOT NULL,
+            audited_at TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+        );
+        """
+    )
+    raw.commit()
+    raw.close()
+    with db_session(v9_db) as conn:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(chrome_records)").fetchall()}
+        assert "role_label" in cols
+        ver = conn.execute("SELECT value FROM project_meta WHERE key = 'schema_version'").fetchone()["value"]
+        assert int(ver) == SCHEMA_VERSION
+
+
 

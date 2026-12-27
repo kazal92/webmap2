@@ -631,3 +631,181 @@ def test_menu_map_edit_triggers_and_delete_pages_and_links(client: TestClient) -
     assert clr_pages.json()["deleted_pages"] == 1
     assert client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"] == []
 
+
+def test_single_url_spa_groups_actions_and_counts_shared_triggers(client: TestClient) -> None:
+    """Single-URL state-based SPA tracks shared_trigger_count and orders routes grouped by trigger_label."""
+    sess = create_session(client, scope_origin="https://dash.example.co.kr")
+    reqs = [
+        ("페이지 로드", "load", "GET", "/api/overview"),
+        ("Advocacy Overview", "click", "POST", "/api/page"),
+        ("Advocacy Overview", "click", "GET", "/api/p/overview"),
+        ("Brand Ranking", "click", "POST", "/api/page"),
+        ("Brand Ranking", "click", "GET", "/api/p/top10"),
+        ("KPI Detail", "click", "POST", "/api/page"),
+        ("KPI Detail", "click", "GET", "/api/p/kpi"),
+    ]
+    site_id = ""
+    for trig_lbl, trig_kind, method, path in reqs:
+        resp = post_capture_record(
+            client,
+            sess,
+            {
+                "url": f"https://dash.example.co.kr{path}",
+                "method": method,
+                "status": 200,
+                "mime_type": "application/json",
+                "resource_type": "Fetch",
+                "response_body": "{}",
+                "page_context": {
+                    "page_url": "https://dash.example.co.kr/",
+                    "menu_name": "Dashboard",
+                    "trigger_label": trig_lbl,
+                    "trigger_kind": trig_kind,
+                },
+            },
+        )
+        assert resp.status_code == 200
+        site_id = resp.json()["site_id"]
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    pages = client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"]
+    assert len(pages) == 1
+    routes = pages[0]["routes"]
+    # '페이지 로드' comes first, and same trigger_label items stay contiguous
+    assert routes[0]["trigger_label"] == "페이지 로드"
+    trig_seq = [r["trigger_label"] for r in routes]
+    seen_done: set[str] = set()
+    prev = ""
+    for lbl in trig_seq:
+        if lbl != prev:
+            assert lbl not in seen_done, f"trigger_label '{lbl}' was split across rows: {trig_seq}"
+            if prev:
+                seen_done.add(prev)
+            prev = lbl
+
+    page_api_links = [r for r in routes if r["path_template"] == "/api/page"]
+    assert len(page_api_links) == 3
+    assert all(r["shared_trigger_count"] == 3 for r in page_api_links)
+    kpi_link = next(r for r in routes if r["path_template"] == "/api/p/kpi")
+    assert kpi_link["shared_trigger_count"] == 1
+
+
+def test_reorganize_page_triggers_and_toplevel_shared_trigger_count(client: TestClient) -> None:
+    """Top-level shared_trigger_count avoids hiding sub-tab APIs and reorganize merges cleanly."""
+    sess = create_session(client, scope_origin="https://dash2.example.co.kr")
+    reqs = [
+        ("Brand Performance", "POST", "/api/page"),
+        ("Brand Performance", "GET", "/api/p/perf"),
+        ("Brand Ranking", "POST", "/api/page"),
+        ("KPI Detail", "POST", "/api/page"),
+        ("캠페인", "GET", "/api/p/perf"),
+        ("인플루언서", "GET", "/api/p/perf"),
+        ("제품", "GET", "/api/p/perf"),
+        ("티어", "GET", "/api/p/perf"),
+    ]
+    site_id = ""
+    for trig_lbl, method, path in reqs:
+        resp = post_capture_record(
+            client,
+            sess,
+            {
+                "url": f"https://dash2.example.co.kr{path}",
+                "method": method,
+                "status": 200,
+                "mime_type": "application/json",
+                "resource_type": "Fetch",
+                "response_body": "{}",
+                "page_context": {
+                    "page_url": "https://dash2.example.co.kr/",
+                    "menu_name": "Dashboard",
+                    "trigger_label": trig_lbl,
+                    "trigger_kind": "click",
+                },
+            },
+        )
+        assert resp.status_code == 200
+        site_id = resp.json()["site_id"]
+    client.post(f"/api/v1/chrome/sessions/{sess['id']}/flush", headers=UI_SYNC_HEADERS)
+
+    pages = client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"]
+    page_id = pages[0]["id"]
+
+    # Before reorganization: /api/p/perf appears under 5 flat top-level triggers
+    before_perf = [r for r in pages[0]["routes"] if r["path_template"] == "/api/p/perf"]
+    assert all(r["shared_trigger_count"] == 5 for r in before_perf)
+
+    # Move flat sub-tabs under Brand Performance
+    move_resp = client.post(
+        f"/api/v1/chrome/pages/{page_id}/triggers/reorganize?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={
+            "source_triggers": ["캠페인", "인플루언서", "제품", "티어"],
+            "target_parent": "Brand Performance",
+        },
+    )
+    assert move_resp.status_code == 200
+    assert move_resp.json()["updated_links"] == 4
+
+    after_pages = client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"]
+    after_routes = after_pages[0]["routes"]
+
+    # Now all /api/p/perf links belong to 1 top-level group ('Brand Performance'), NOT falsely hidden!
+    after_perf = [r for r in after_routes if r["path_template"] == "/api/p/perf"]
+    assert len(after_perf) == 5
+    assert all(r["shared_trigger_count"] == 1 for r in after_perf)
+    # Meanwhile /api/page still spans 3 top-level menus
+    after_page_api = [r for r in after_routes if r["path_template"] == "/api/page"]
+    assert all(r["shared_trigger_count"] == 3 for r in after_page_api)
+
+    # Rename parent cascades to children
+    rename_resp = client.post(
+        f"/api/v1/chrome/pages/{page_id}/triggers/reorganize?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={
+            "source_triggers": ["Brand Performance"],
+            "rename_to": "브랜드 성과",
+        },
+    )
+    assert rename_resp.status_code == 200
+    assert rename_resp.json()["updated_links"] == 6
+
+    renamed_pages = client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"]
+    labels = {r["trigger_label"] for r in renamed_pages[0]["routes"]}
+    assert "브랜드 성과" in labels
+    assert "브랜드 성과 > 캠페인" in labels
+    assert "Brand Performance > 캠페인" not in labels
+
+    # Ungroup one child back to top-level
+    ungroup_resp = client.post(
+        f"/api/v1/chrome/pages/{page_id}/triggers/reorganize?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={
+            "source_triggers": ["브랜드 성과 > 티어"],
+            "target_parent": "",
+        },
+    )
+    assert ungroup_resp.status_code == 200
+    assert ungroup_resp.json()["updated_links"] == 1
+    final_pages = client.get(f"/api/v1/chrome/sites/{site_id}/pages?project_id=default&all_sites=false").json()["pages"]
+    assert "티어" in {r["trigger_label"] for r in final_pages[0]["routes"]}
+
+    # Duplicate merge: moving 티어 back under 브랜드 성과 when 브랜드 성과 > 캠페인 already exists
+    dup_resp = client.post(
+        f"/api/v1/chrome/pages/{page_id}/triggers/reorganize?project_id=default",
+        headers=UI_REVIEW_HEADERS,
+        json={
+            "source_triggers": ["티어"],
+            "rename_to": "브랜드 성과 > 캠페인",
+        },
+    )
+    assert dup_resp.status_code == 200
+    assert dup_resp.json()["merged_links"] == 1
+    assert (
+        client.post(
+            f"/api/v1/chrome/pages/nonexistent/triggers/reorganize?project_id=default",
+            headers=UI_REVIEW_HEADERS,
+            json={"source_triggers": ["x"], "target_parent": "y"},
+        ).status_code
+        == 404
+    )
+

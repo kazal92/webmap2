@@ -50,7 +50,7 @@ const btnToggleLeftPane = document.getElementById("btnToggleLeftPane");
 const leftPane = document.getElementById("leftPane");
 const splitter = document.getElementById("paneSplitter");
 
-let leftPaneOpen = true;
+let leftPaneOpen = false;
 function setLeftPaneOpen(open) {
   leftPaneOpen = Boolean(open);
   if (workspaceEl) {
@@ -204,7 +204,7 @@ function syncBrowserHistory(tabName, { mode = "push" } = {}) {
   }
 }
 
-function switchTab(tabName, { historyMode = "push" } = {}) {
+function switchTab(tabName, { historyMode = "push", leftPane = null } = {}) {
   const safeTab = TAB_ORDER.includes(tabName) ? tabName : "inspector";
   state.activeTab = safeTab;
   for (const btn of document.querySelectorAll(".tab-btn")) {
@@ -220,7 +220,11 @@ function switchTab(tabName, { historyMode = "push" } = {}) {
   document.getElementById("tabAudit").classList.toggle("active", safeTab === "audit");
   document.getElementById("tabGraph").classList.toggle("active", safeTab === "graph");
   document.getElementById("tabReport").classList.toggle("active", safeTab === "report");
-  setLeftPaneOpen(safeTab === "inspector");
+  if (typeof leftPane === "boolean") {
+    setLeftPaneOpen(leftPane);
+  } else if (safeTab !== "inspector") {
+    setLeftPaneOpen(false);
+  }
   saveUiSessionState();
   syncBrowserHistory(safeTab, { mode: historyMode });
 }
@@ -418,6 +422,29 @@ const pagesView = initPages({
       showToast(`액션 라벨 수정 실패: ${err.message}`, true);
     }
   },
+  onReorganizePageTriggers: async (pageId, payload) => {
+    try {
+      const res = await apiJson(
+        `/api/v1/chrome/pages/${encodeURIComponent(pageId)}/triggers/reorganize?project_id=${encodeURIComponent(state.projectId)}`,
+        {
+          method: "POST",
+          action: "review",
+          body: JSON.stringify(payload || {}),
+        }
+      );
+      await loadPages();
+      if (state.selectedRouteId) await loadRouteDetail(state.selectedRouteId);
+      const updated = Number(res?.updated_links || 0);
+      const merged = Number(res?.merged_links || 0);
+      showToast(
+        merged > 0
+          ? `액션 계층 정리 완료 (${updated}건 변경 · 중복 ${merged}건 병합)`
+          : `액션 계층을 정리했습니다 (${updated}건 변경).`
+      );
+    } catch (err) {
+      showToast(`액션 계층 정리 실패: ${err.message}`, true);
+    }
+  },
   onDeletePageRoute: async (linkId, routePath = "") => {
     if (!window.confirm(`이 화면에서 '${routePath || linkId}' 연결을 제거할까요?`)) return;
     try {
@@ -590,11 +617,11 @@ const captureList = initCaptureList({
     switchTab("audit");
     auditView.render();
   },
-  onLoadCaptureSessions: async () => {
-    await loadCaptureDiffSessions();
+  onLoadCaptureRoles: async () => {
+    await loadCaptureDiffRoles();
   },
-  onRunSessionDiff: async (sessionA, sessionB) => {
-    await runCaptureSessionDiff(sessionA, sessionB);
+  onRunRoleDiff: async (roleA, roleB) => {
+    await runCaptureRoleDiff(roleA, roleB);
   },
   onDeleteRecords: async (recordIds, label = "") => {
     if (!state.siteId || !Array.isArray(recordIds) || recordIds.length === 0) return;
@@ -854,9 +881,9 @@ function resetProjectDependentState() {
   state.sourcemapSearchResults = null;
   state.records = [];
   state.recordsAnalysisSummary = null;
-  state.captureDiffSessions = [];
-  state.captureDiffSessionA = "";
-  state.captureDiffSessionB = "";
+  state.captureDiffRoles = [];
+  state.captureDiffRoleA = "";
+  state.captureDiffRoleB = "";
   state.captureDiffData = null;
   state.captureDiffLoading = false;
   state.wsConnections = [];
@@ -1138,53 +1165,59 @@ async function loadRecords({ fromPolling = false } = {}) {
   updateTabBadges();
 }
 
-async function loadCaptureDiffSessions() {
+async function loadCaptureDiffRoles() {
   if (!state.siteId) return;
   try {
     const data = await apiJson(
-      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/sessions?project_id=${encodeURIComponent(state.projectId)}`
+      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/roles?project_id=${encodeURIComponent(state.projectId)}`
     );
-    const list = data.sessions || [];
-    state.captureDiffSessions = list;
+    const list = data.roles || [];
+    state.captureDiffRoles = list;
     if (list.length >= 2) {
-      if (!list.some((s) => s.session_id === state.captureDiffSessionA)) {
-        state.captureDiffSessionA = list[0].session_id;
+      if (!list.some((r) => r.role_label === state.captureDiffRoleA)) {
+        state.captureDiffRoleA = list[0].role_label;
       }
       if (
-        !list.some((s) => s.session_id === state.captureDiffSessionB) ||
-        state.captureDiffSessionB === state.captureDiffSessionA
+        !list.some((r) => r.role_label === state.captureDiffRoleB) ||
+        state.captureDiffRoleB === state.captureDiffRoleA
       ) {
-        const alt = list.find((s) => s.session_id !== state.captureDiffSessionA) || list[1];
-        state.captureDiffSessionB = alt.session_id;
+        const alt = list.find((r) => r.role_label !== state.captureDiffRoleA) || list[1];
+        state.captureDiffRoleB = alt.role_label;
       }
       if (!state.captureDiffData) {
-        await runCaptureSessionDiff(state.captureDiffSessionA, state.captureDiffSessionB);
+        await runCaptureRoleDiff(state.captureDiffRoleA, state.captureDiffRoleB);
         return;
       }
+    } else {
+      state.captureDiffData = null;
     }
     captureList.render();
   } catch (err) {
-    showToast(`세션 목록 로드 실패: ${err.message}`, true);
+    showToast(`권한 목록 로드 실패: ${err.message}`, true);
   }
 }
 
-async function runCaptureSessionDiff(sessionA, sessionB) {
-  if (!state.siteId || !sessionA || !sessionB) return;
-  state.captureDiffSessionA = sessionA;
-  state.captureDiffSessionB = sessionB;
+async function runCaptureRoleDiff(roleA, roleB) {
+  if (!state.siteId || !roleA || !roleB) return;
+  if (roleA === roleB) {
+    showToast("서로 다른 두 권한을 선택하세요.", true);
+    return;
+  }
+  state.captureDiffRoleA = roleA;
+  state.captureDiffRoleB = roleB;
   state.captureDiffLoading = true;
   captureList.render();
   try {
     const qs = new URLSearchParams({
       project_id: state.projectId,
-      session_a: sessionA,
-      session_b: sessionB,
+      role_a: roleA,
+      role_b: roleB,
     });
     state.captureDiffData = await apiJson(
-      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/sessions/diff?${qs.toString()}`
+      `/api/v1/chrome/sites/${encodeURIComponent(state.siteId)}/roles/diff?${qs.toString()}`
     );
   } catch (err) {
-    showToast(`세션 비교 실패: ${err.message}`, true);
+    showToast(`권한 비교 실패: ${err.message}`, true);
   } finally {
     state.captureDiffLoading = false;
     captureList.render();
@@ -1385,8 +1418,9 @@ async function pollSessions({ skipRefresh = false } = {}) {
     const extras = [];
     if (c.sourcemaps_captured > 0) extras.push(`SM ${c.sourcemaps_captured}`);
     if (c.ws_frames > 0) extras.push(`WS ${c.ws_frames}`);
+    const roleTag = active.role_label ? ` [${active.role_label}]` : "";
     sessionPill.textContent =
-      `캡처 ${active.status.toUpperCase()} · 요청 ${c.captured} · 분석 ${c.analyzed_scripts}/${c.queued_scripts}${extras.length ? ` · ${extras.join(" · ")}` : ""}`;
+      `캡처 ${active.status.toUpperCase()}${roleTag} · 요청 ${c.captured} · 분석 ${c.analyzed_scripts}/${c.queued_scripts}${extras.length ? ` · ${extras.join(" · ")}` : ""}`;
 
     const nextSessionSig = buildSessionPollSignature(state.projectId, active);
     const prevSessionSig = lastSignatures.session;
@@ -1433,9 +1467,9 @@ projectSelect.addEventListener("change", async () => {
   state.selectedSourceId = "";
   state.selectedSource = null;
   state.sourcemapSearchResults = null;
-  state.captureDiffSessions = [];
-  state.captureDiffSessionA = "";
-  state.captureDiffSessionB = "";
+  state.captureDiffRoles = [];
+  state.captureDiffRoleA = "";
+  state.captureDiffRoleB = "";
   state.captureDiffData = null;
   state.captureDiffLoading = false;
   state.graphData = null;
@@ -1466,9 +1500,9 @@ siteSelect.addEventListener("change", async () => {
   state.selectedSourceId = "";
   state.selectedSource = null;
   state.sourcemapSearchResults = null;
-  state.captureDiffSessions = [];
-  state.captureDiffSessionA = "";
-  state.captureDiffSessionB = "";
+  state.captureDiffRoles = [];
+  state.captureDiffRoleA = "";
+  state.captureDiffRoleB = "";
   state.captureDiffData = null;
   state.captureDiffLoading = false;
   state.graphData = null;
@@ -1492,7 +1526,7 @@ siteSelect.addEventListener("change", async () => {
   graphView.render();
   reportView.render();
   if (state.activeTab === "captures" && state.captureViewMode === "diff") {
-    await loadCaptureDiffSessions();
+    await loadCaptureDiffRoles();
   }
   if (state.activeTab === "graph") await loadGraphData();
   if (state.activeTab === "report") await loadReportPreview();
@@ -1999,7 +2033,7 @@ function activateTabByName(tabName, { historyMode = "push" } = {}) {
   if (tabName === "captures") {
     loadRecords({ fromPolling: true }).catch(() => {});
     if (state.captureViewMode === "diff") {
-      loadCaptureDiffSessions().catch(() => {});
+      loadCaptureDiffRoles().catch(() => {});
     }
   } else if (tabName === "graph") {
     if (!state.graphData) loadGraphData();

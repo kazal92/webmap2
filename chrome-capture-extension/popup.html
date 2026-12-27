@@ -86,6 +86,46 @@
     .tab-controls .row { margin-top: 0; }
     .tab-controls button { padding: 5px 6px; font-size: 11px; }
     .check { display: flex; align-items: center; gap: 6px; margin: 8px 0; font-size: 12px; }
+    .role-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .role-row input[type="text"] {
+      flex: 1;
+      min-width: 0;
+    }
+    .role-apply-btn {
+      flex: 0 0 auto;
+      padding: 6px 10px;
+      font-size: 11px;
+    }
+    .role-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+    .role-chip {
+      flex: 0 0 auto;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      cursor: pointer;
+    }
+    .role-chip:hover {
+      border-color: #818cf8;
+      color: #fff;
+    }
+    .role-chip.active {
+      background: rgba(99, 102, 241, 0.28);
+      border-color: #818cf8;
+      color: #e0e7ff;
+    }
     .row { display: flex; gap: 6px; margin-top: 10px; }
     button {
       flex: 1;
@@ -136,6 +176,19 @@
 
   <label for="scopeOrigin">캡처 스코프 Origin</label>
   <input id="scopeOrigin" type="text" placeholder="https://app.example.co.kr" />
+
+  <label for="roleLabel">권한 라벨 (선택 · 권한 비교용)</label>
+  <div class="role-row">
+    <input id="roleLabel" type="text" maxlength="40" placeholder="비워두면 일반 캡처 (예: 관리자, 일반사용자)" />
+    <button id="btnApplyRole" type="button" class="secondary role-apply-btn">적용</button>
+  </div>
+  <div class="role-chips">
+    <button type="button" class="role-chip" data-role="">지정 안 함</button>
+    <button type="button" class="role-chip" data-role="비로그인">비로그인</button>
+    <button type="button" class="role-chip" data-role="일반사용자">일반사용자</button>
+    <button type="button" class="role-chip" data-role="관리자">관리자</button>
+  </div>
+
   <div class="check">
     <input id="includeSubdomains" type="checkbox" checked />
     <span>서브도메인 포함 (eTLD+1)</span>

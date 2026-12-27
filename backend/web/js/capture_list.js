@@ -331,8 +331,8 @@ export function initCaptureList({
   onRunAudit,
   onRunTargetAudit,
   onOpenAudit,
-  onLoadCaptureSessions,
-  onRunSessionDiff,
+  onLoadCaptureRoles,
+  onRunRoleDiff,
   onDeleteRecords,
   onClearSiteCaptures,
 }) {
@@ -404,14 +404,14 @@ export function initCaptureList({
     btnDiff = document.createElement("button");
     btnDiff.type = "button";
     btnDiff.className = "view-seg";
-    btnDiff.textContent = "세션 비교";
-    btnDiff.title = "서로 다른 캡처 세션 간 권한·응답 상태 차이 비교 (Role Diff)";
+    btnDiff.textContent = "권한 비교";
+    btnDiff.title = "확장 프로그램에서 지정한 권한 라벨별 API 노출·상태 코드 차이 비교 (Role Diff)";
     btnDiff.addEventListener("click", () => {
       if (state.captureViewMode === "diff") return;
       state.captureViewMode = "diff";
       renderBodyOnly();
-      if (onLoadCaptureSessions && state.siteId) {
-        onLoadCaptureSessions();
+      if (onLoadCaptureRoles && state.siteId) {
+        onLoadCaptureRoles();
       }
     });
     modeGroup.append(btnList, btnTree, btnDiff);
@@ -463,7 +463,7 @@ export function initCaptureList({
     searchInput.type = "search";
     searchInput.id = "captureSearchInput";
     searchInput.className = "search-input";
-    searchInput.placeholder = "경로, 메서드, MIME 검색 (/ )...";
+    searchInput.placeholder = "경로, 메서드, 권한, MIME 검색 (/ )...";
     searchInput.addEventListener("input", () => {
       state.captureFilters.search = searchInput.value;
       renderBodyOnly();
@@ -689,6 +689,22 @@ export function initCaptureList({
     pSpan.title = it.path;
     top.append(mB, pSpan);
 
+    if (Array.isArray(it.roles) && it.roles.length > 0) {
+      for (const rLabel of it.roles.slice(0, 2)) {
+        const rb = document.createElement("span");
+        rb.className = "badge role-badge";
+        rb.textContent = rLabel;
+        top.appendChild(rb);
+      }
+      if (it.roles.length > 2) {
+        const more = document.createElement("span");
+        more.className = "badge role-badge";
+        more.textContent = `+${it.roles.length - 2}`;
+        more.title = it.roles.join(", ");
+        top.appendChild(more);
+      }
+    }
+
     const statusWrap = document.createElement("div");
     statusWrap.className = "capture-leaf-meta";
 
@@ -830,49 +846,48 @@ export function initCaptureList({
   }
 
   function renderDiffView(rightPane, prevRightScrollTop) {
-    const sessions = Array.isArray(state.captureDiffSessions) ? state.captureDiffSessions : [];
+    const roles = Array.isArray(state.captureDiffRoles) ? state.captureDiffRoles : [];
     const ctrlCard = document.createElement("div");
     ctrlCard.className = "card diff-controls-card";
 
     const ctrlRow = document.createElement("div");
     ctrlRow.className = "diff-controls-bar";
 
-    const formatSessOpt = (s) => {
-      const shortId = String(s.session_id || "").slice(0, 8);
-      const t = (s.last_seen_at || "").replace("T", " ").slice(0, 16);
-      return `${shortId} (${s.route_count}경로 · ${s.record_count}요청 · ${s.auth_hint}${t ? ` · ${t}` : ""})`;
+    const formatRoleOpt = (r) => {
+      const t = (r.last_seen_at || "").replace("T", " ").slice(0, 16);
+      return `${r.role_label} (${r.route_count}경로 · ${r.record_count}요청 · ${r.auth_hint}${t ? ` · ${t}` : ""})`;
     };
 
     const lblA = document.createElement("span");
     lblA.className = "field-label";
-    lblA.textContent = "기준 A";
+    lblA.textContent = "권한 A";
 
     const selA = document.createElement("select");
     selA.className = "select select-sm";
-    for (const s of sessions) {
+    for (const r of roles) {
       const opt = document.createElement("option");
-      opt.value = s.session_id;
-      opt.textContent = formatSessOpt(s);
-      if (s.session_id === state.captureDiffSessionA) opt.selected = true;
+      opt.value = r.role_label;
+      opt.textContent = formatRoleOpt(r);
+      if (r.role_label === state.captureDiffRoleA) opt.selected = true;
       selA.appendChild(opt);
     }
-    selA.disabled = sessions.length === 0;
+    selA.disabled = roles.length === 0;
     selA.addEventListener("change", () => {
-      state.captureDiffSessionA = selA.value;
+      state.captureDiffRoleA = selA.value;
     });
 
     const swapBtn = document.createElement("button");
     swapBtn.type = "button";
     swapBtn.className = "btn btn-ghost btn-xs";
     swapBtn.textContent = "⇄";
-    swapBtn.title = "세션 A와 B 맞바꾸기";
-    swapBtn.disabled = sessions.length < 2 || state.captureDiffLoading;
+    swapBtn.title = "권한 A와 B 맞바꾸기";
+    swapBtn.disabled = roles.length < 2 || state.captureDiffLoading;
     swapBtn.addEventListener("click", () => {
-      const tmp = state.captureDiffSessionA;
-      state.captureDiffSessionA = state.captureDiffSessionB;
-      state.captureDiffSessionB = tmp;
-      if (onRunSessionDiff && state.captureDiffSessionA && state.captureDiffSessionB) {
-        onRunSessionDiff(state.captureDiffSessionA, state.captureDiffSessionB);
+      const tmp = state.captureDiffRoleA;
+      state.captureDiffRoleA = state.captureDiffRoleB;
+      state.captureDiffRoleB = tmp;
+      if (onRunRoleDiff && state.captureDiffRoleA && state.captureDiffRoleB) {
+        onRunRoleDiff(state.captureDiffRoleA, state.captureDiffRoleB);
       } else {
         renderBodyOnly();
       }
@@ -880,57 +895,57 @@ export function initCaptureList({
 
     const lblB = document.createElement("span");
     lblB.className = "field-label";
-    lblB.textContent = "비교 B";
+    lblB.textContent = "권한 B";
 
     const selB = document.createElement("select");
     selB.className = "select select-sm";
-    for (const s of sessions) {
+    for (const r of roles) {
       const opt = document.createElement("option");
-      opt.value = s.session_id;
-      opt.textContent = formatSessOpt(s);
-      if (s.session_id === state.captureDiffSessionB) opt.selected = true;
+      opt.value = r.role_label;
+      opt.textContent = formatRoleOpt(r);
+      if (r.role_label === state.captureDiffRoleB) opt.selected = true;
       selB.appendChild(opt);
     }
-    selB.disabled = sessions.length === 0;
+    selB.disabled = roles.length === 0;
     selB.addEventListener("change", () => {
-      state.captureDiffSessionB = selB.value;
+      state.captureDiffRoleB = selB.value;
     });
 
     const runDiffBtn = document.createElement("button");
     runDiffBtn.type = "button";
     runDiffBtn.className = "btn btn-primary btn-sm";
     runDiffBtn.textContent = state.captureDiffLoading ? "비교 중..." : "비교 실행";
-    runDiffBtn.disabled = sessions.length < 2 || state.captureDiffLoading;
+    runDiffBtn.disabled = roles.length < 2 || state.captureDiffLoading;
     runDiffBtn.addEventListener("click", () => {
-      if (onRunSessionDiff) {
-        onRunSessionDiff(selA.value || state.captureDiffSessionA, selB.value || state.captureDiffSessionB);
+      if (onRunRoleDiff) {
+        onRunRoleDiff(selA.value || state.captureDiffRoleA, selB.value || state.captureDiffRoleB);
       }
     });
 
-    const reloadSessBtn = document.createElement("button");
-    reloadSessBtn.type = "button";
-    reloadSessBtn.className = "btn btn-ghost btn-sm";
-    reloadSessBtn.textContent = "세션 새로고침";
-    reloadSessBtn.addEventListener("click", () => {
-      if (onLoadCaptureSessions) onLoadCaptureSessions({ forceReload: true });
+    const reloadRolesBtn = document.createElement("button");
+    reloadRolesBtn.type = "button";
+    reloadRolesBtn.className = "btn btn-ghost btn-sm";
+    reloadRolesBtn.textContent = "권한 새로고침";
+    reloadRolesBtn.addEventListener("click", () => {
+      if (onLoadCaptureRoles) onLoadCaptureRoles({ forceReload: true });
     });
 
-    ctrlRow.append(lblA, selA, swapBtn, lblB, selB, runDiffBtn, reloadSessBtn);
+    ctrlRow.append(lblA, selA, swapBtn, lblB, selB, runDiffBtn, reloadRolesBtn);
     ctrlCard.appendChild(ctrlRow);
     bodyHost.appendChild(ctrlCard);
 
-    if (sessions.length < 2) {
+    if (roles.length < 2) {
       syncToolbarState(0);
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const h = document.createElement("h3");
       h.textContent =
-        sessions.length === 0
-          ? "세션별 HTTP 캡처 기록이 없습니다"
-          : "세션 비교에는 2개 이상의 캡처 세션이 필요합니다";
+        roles.length === 0
+          ? "권한 라벨이 지정된 캡처 기록이 없습니다"
+          : `권한 비교에는 2개 이상의 권한 라벨이 필요합니다 (현재: ${roles[0].role_label})`;
       const p = document.createElement("p");
       p.textContent =
-        "Chrome 확장에서 1차 역할(예: 관리자)로 탐색 후 중지하고, 2차 역할(예: 일반 사용자/비로그인)로 새 캡처 세션을 실행하면 엔드포인트 노출 및 상태 코드 차이를 자동 분석합니다.";
+        "WebMap2 CDP Capture 확장 팝업에서 '권한 라벨'(예: 관리자, 일반사용자, 비로그인)을 지정해 탐색하세요. 캡처 중에도 권한을 바꾸고 '적용'을 누르면 바로 구분되며, 미지정 일반 캡처는 여기에 표시되지 않습니다.";
       empty.append(h, p);
       bodyHost.appendChild(empty);
       return;
@@ -942,12 +957,16 @@ export function initCaptureList({
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const h = document.createElement("h3");
-      h.textContent = state.captureDiffLoading ? "세션 비교 분석 중..." : "비교할 두 세션을 선택하고 '비교 실행'을 누르세요";
+      h.textContent = state.captureDiffLoading
+        ? "권한 비교 분석 중..."
+        : "비교할 두 권한을 선택하고 '비교 실행'을 누르세요";
       empty.appendChild(h);
       bodyHost.appendChild(empty);
       return;
     }
 
+    const roleAName = diffData.role_a || state.captureDiffRoleA || "권한 A";
+    const roleBName = diffData.role_b || state.captureDiffRoleB || "권한 B";
     const sum = diffData.summary || {};
     const chipRow = document.createElement("div");
     chipRow.className = "ws-toolbar";
@@ -955,8 +974,8 @@ export function initCaptureList({
       ["all", `전체 ${sum.total ?? 0}`],
       ["suspect", `점검 의심 ${sum.suspect_count ?? 0}`],
       ["status_diff", `상태 차이 ${sum.status_diff ?? 0}`],
-      ["only_a", `A 전용 ${sum.only_a ?? 0}`],
-      ["only_b", `B 전용 ${sum.only_b ?? 0}`],
+      ["only_a", `${roleAName} 전용 ${sum.only_a ?? 0}`],
+      ["only_b", `${roleBName} 전용 ${sum.only_b ?? 0}`],
       ["same_access", `동일 접근 ${sum.same_access ?? 0}`],
     ]) {
       const ch = document.createElement("button");
@@ -994,7 +1013,7 @@ export function initCaptureList({
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
-    for (const colLbl of ["메서드", "경로", "세션 A", "세션 B", "차이 · 분석"]) {
+    for (const colLbl of ["메서드", "경로", roleAName, roleBName, "차이 · 분석"]) {
       const th = document.createElement("th");
       th.textContent = colLbl;
       hr.appendChild(th);
@@ -1003,8 +1022,8 @@ export function initCaptureList({
 
     const tbody = document.createElement("tbody");
     const diffLabels = {
-      only_a: ["A 전용", "diff-badge-only-a"],
-      only_b: ["B 전용", "diff-badge-only-b"],
+      only_a: [`${roleAName} 전용`, "diff-badge-only-a"],
+      only_b: [`${roleBName} 전용`, "diff-badge-only-b"],
       status_diff: ["상태 차이", "diff-badge-status"],
       same_access: ["동일 접근", "src-STRING"],
     };
@@ -1022,7 +1041,7 @@ export function initCaptureList({
       const pTd = document.createElement("td");
       pTd.textContent = it.path_template;
 
-      const formatSessCell = (st, hits, bodyLen) => {
+      const formatRoleCell = (st, hits, bodyLen) => {
         const td = document.createElement("td");
         if (st == null && hits === 0) {
           td.style.color = "var(--text-muted)";
@@ -1042,8 +1061,8 @@ export function initCaptureList({
         return td;
       };
 
-      const aTd = formatSessCell(it.session_a_status, it.session_a_hits, it.session_a_body_len);
-      const bTd = formatSessCell(it.session_b_status, it.session_b_hits, it.session_b_body_len);
+      const aTd = formatRoleCell(it.role_a_status, it.role_a_hits, it.role_a_body_len);
+      const bTd = formatRoleCell(it.role_b_status, it.role_b_hits, it.role_b_body_len);
 
       const dTd = document.createElement("td");
       const [dLbl, dCls] = diffLabels[it.diff_kind] || [it.diff_kind, "src-STRING"];
@@ -1257,6 +1276,14 @@ export function initCaptureList({
 
         const pathTd = document.createElement("td");
         pathTd.textContent = rec.path + (rec.query_string ? `?${rec.query_string}` : "");
+        if (rec.role_label) {
+          const roleB = document.createElement("span");
+          roleB.className = "badge role-badge";
+          roleB.style.marginLeft = "6px";
+          roleB.textContent = rec.role_label;
+          roleB.title = `캡처 권한: ${rec.role_label}`;
+          pathTd.appendChild(roleB);
+        }
         if (Number(rec._dupCount || 1) > 1) {
           const dupB = document.createElement("span");
           dupB.className = "badge src-STRING";

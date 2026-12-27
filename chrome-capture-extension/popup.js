@@ -11,6 +11,9 @@ const els = {
   btnCreateProject: document.getElementById("btnCreateProject"),
   btnCancelNewProject: document.getElementById("btnCancelNewProject"),
   scopeOrigin: document.getElementById("scopeOrigin"),
+  roleLabel: document.getElementById("roleLabel"),
+  btnApplyRole: document.getElementById("btnApplyRole"),
+  roleChips: Array.from(document.querySelectorAll(".role-chip")),
   includeSubdomains: document.getElementById("includeSubdomains"),
   autoAttachNewTabs: document.getElementById("autoAttachNewTabs"),
   btnStart: document.getElementById("btnStart"),
@@ -46,6 +49,26 @@ function getAttachedTabIds(st) {
   if (!st) return [];
   if (Array.isArray(st.attachedTabIds)) return st.attachedTabIds.filter((id) => id != null);
   return st.tabId != null ? [st.tabId] : [];
+}
+
+function syncRoleChips(currentRole) {
+  const norm = String(currentRole || "").trim();
+  for (const chip of els.roleChips) {
+    chip.classList.toggle("active", (chip.dataset.role || "") === norm);
+  }
+}
+
+async function applyRoleLabel(roleText) {
+  const clean = String(roleText || "").replace(/\s+/g, " ").trim().slice(0, 40);
+  if (els.roleLabel) els.roleLabel.value = clean;
+  syncRoleChips(clean);
+  if (els.btnApplyRole) els.btnApplyRole.disabled = true;
+  try {
+    const res = await send({ type: "SET_ROLE", roleLabel: clean });
+    render(res);
+  } finally {
+    if (els.btnApplyRole) els.btnApplyRole.disabled = false;
+  }
 }
 
 function updateButtons() {
@@ -159,6 +182,11 @@ function render(res) {
   const q = res.queue || { active: 0, queued: 0 };
   if (st.serverUrl) els.serverUrl.value = st.serverUrl;
   if (st.scopeOrigin) els.scopeOrigin.value = st.scopeOrigin;
+  const savedRole = typeof st.roleLabel === "string" ? st.roleLabel : "";
+  if (els.roleLabel && document.activeElement !== els.roleLabel) {
+    els.roleLabel.value = savedRole;
+  }
+  syncRoleChips(savedRole);
   els.includeSubdomains.checked = Boolean(st.includeSubdomains);
   if (els.autoAttachNewTabs) els.autoAttachNewTabs.checked = Boolean(st.autoAttachNewTabs);
 
@@ -168,8 +196,9 @@ function render(res) {
   updateButtons();
 
   const tabCount = getAttachedTabIds(st).length;
+  const rolePart = savedRole ? `권한: ${savedRole} | ` : "";
   els.statusBox.textContent =
-    `상태: ${st.status} | 탭 ${tabCount}개 | 수집: ${st.captured} | 큐: ${q.active}/${q.queued} | 오류: ${st.errors}`;
+    `${rolePart}상태: ${st.status} | 탭 ${tabCount}개 | 수집: ${st.captured} | 큐: ${q.active}/${q.queued} | 오류: ${st.errors}`;
 }
 
 function setNewProjectBoxOpen(open) {
@@ -260,11 +289,36 @@ els.btnStart.addEventListener("click", async () => {
     serverUrl: els.serverUrl.value.trim(),
     projectId,
     scopeOrigin: els.scopeOrigin.value.trim(),
+    roleLabel: els.roleLabel ? els.roleLabel.value.trim() : "",
     includeSubdomains: els.includeSubdomains.checked,
     autoAttachNewTabs: Boolean(els.autoAttachNewTabs && els.autoAttachNewTabs.checked),
   });
   render(res);
 });
+
+if (els.btnApplyRole) {
+  els.btnApplyRole.addEventListener("click", () => {
+    applyRoleLabel(els.roleLabel ? els.roleLabel.value : "");
+  });
+}
+
+if (els.roleLabel) {
+  els.roleLabel.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      applyRoleLabel(els.roleLabel.value);
+    }
+  });
+  els.roleLabel.addEventListener("input", () => {
+    syncRoleChips(els.roleLabel.value);
+  });
+}
+
+for (const chip of els.roleChips) {
+  chip.addEventListener("click", () => {
+    applyRoleLabel(chip.dataset.role || "");
+  });
+}
 
 if (els.autoAttachNewTabs) {
   els.autoAttachNewTabs.addEventListener("change", async () => {

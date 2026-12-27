@@ -1371,6 +1371,158 @@ body.is-resizing * {
 }
 :root[data-theme="light"] .page-row:hover { background: rgba(15, 23, 42, 0.04); }
 :root[data-theme="light"] .page-group-header:hover { background: rgba(15, 23, 42, 0.05); }
+.page-row.has-active-child {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.06);
+}
+.page-sub-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 6px 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+.page-sub-actions.indented {
+  margin-left: 24px;
+}
+.page-sub-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 11px;
+}
+.page-sub-action-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+}
+.page-sub-action-row.active {
+  background: var(--accent-dim);
+  border-color: var(--accent);
+  color: var(--text-strong);
+  font-weight: 600;
+}
+.page-sub-action-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.page-sub-action-parent-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.page-sub-action-row.has-active-child {
+  color: var(--text);
+  background: rgba(56, 189, 248, 0.06);
+}
+.page-sub-action-caret {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 3px 0 0;
+  font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.page-sub-action-caret:hover {
+  color: var(--text);
+}
+.page-sub-action-children {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 1px 0 4px 12px;
+  padding-left: 7px;
+  border-left: 1px dashed var(--border);
+}
+.page-sub-action-row.is-child {
+  padding: 3px 7px;
+  font-size: 10.5px;
+}
+.page-trigger-chips.sub-tier {
+  background: rgba(56, 189, 248, 0.05);
+  border-top: 0;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+.page-trigger-group.is-child .page-trigger-group-head {
+  padding-left: 26px;
+  background: rgba(56, 189, 248, 0.03);
+}
+.page-trigger-group.is-child .page-api-row {
+  padding-left: 40px;
+}
+.page-trigger-org-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--bg-subcard);
+  border-bottom: 1px solid var(--border);
+}
+.page-trigger-org-bar .select {
+  max-width: 190px;
+}
+.page-trigger-org-bar .search-input {
+  flex: 1 1 160px;
+  min-width: 140px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+.page-trigger-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subcard);
+}
+.page-trigger-group {
+  border-bottom: 1px solid var(--border);
+}
+.page-trigger-group:last-child {
+  border-bottom: 0;
+}
+.page-trigger-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+}
+.page-trigger-group-head:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+.page-trigger-group .page-api-row {
+  padding-left: 24px;
+}
+:root[data-theme="light"] .page-sub-action-row:hover {
+  background: rgba(15, 23, 42, 0.04);
+}
+:root[data-theme="light"] .page-trigger-group-head {
+  background: rgba(15, 23, 42, 0.025);
+}
+:root[data-theme="light"] .page-trigger-group-head:hover {
+  background: rgba(15, 23, 42, 0.05);
+}
 
 /* Route Tree View & View Switcher */
 .filter-chips-primary {
@@ -2198,6 +2350,11 @@ body.is-resizing * {
   color: #fecaca;
   border: 1px solid rgba(239, 68, 68, 0.45);
 }
+.badge.role-badge {
+  background: rgba(99, 102, 241, 0.22);
+  color: #c7d2fe;
+  border: 1px solid rgba(129, 140, 248, 0.35);
+}
 .diff-row-suspect {
   background: rgba(239, 68, 68, 0.05);
 }
@@ -2205,6 +2362,7 @@ body.is-resizing * {
 :root[data-theme="light"] .diff-badge-only-b { background: #e0f2fe; color: #075985; }
 :root[data-theme="light"] .diff-badge-status { background: #f3e8ff; color: #6b21a8; }
 :root[data-theme="light"] .diff-badge-suspect { background: #fee2e2; color: #991b1b; }
+:root[data-theme="light"] .badge.role-badge { background: #e0e7ff; color: #3730a3; border-color: #a5b4fc; }
 
 /* Responsive mobile & tablet layout */
 @media (max-width: 960px) {

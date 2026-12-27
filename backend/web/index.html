@@ -49,7 +49,7 @@
   </header>
 
   <nav class="subnav" role="tablist">
-    <button id="btnToggleLeftPane" type="button" class="pane-toggle-btn active" title="좌측 경로 패널 열기/닫기 ([)" aria-pressed="true">◧ 경로</button>
+    <button id="btnToggleLeftPane" type="button" class="pane-toggle-btn" title="좌측 경로 패널 열기/닫기 ([)" aria-pressed="false">◧ 경로</button>
     <button class="tab-btn active" data-tab="inspector" role="tab" aria-selected="true">인스펙터</button>
     <button class="tab-btn" data-tab="pages" role="tab" aria-selected="false">메뉴 · 화면맵<span class="tab-count hidden" id="tabCountPages"></span></button>
     <button class="tab-btn" data-tab="scripts" role="tab" aria-selected="false">JS · HTML 원문<span class="tab-count hidden" id="tabCountScripts"></span></button>
@@ -105,7 +105,7 @@
     </div>
   </div>
 
-  <div class="workspace" id="workspace">
+  <div class="workspace left-collapsed" id="workspace">
     <aside class="left-pane" id="leftPane">
       <div class="pane-header">
         <input id="routeSearch" class="search-input" type="search" placeholder="경로, 메뉴명, 파라미터, 메모 검색 (/)" />

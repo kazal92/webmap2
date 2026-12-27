@@ -17,12 +17,14 @@ from ..store.page_store import (
     delete_page_route_link,
     delete_pages,
     list_pages_with_routes,
+    reorganize_page_triggers,
     update_page_menu_name,
     update_page_route_trigger,
 )
 from ..store.route_store import (
     build_attack_surface_graph,
     clear_site_captures,
+    compare_site_roles,
     compare_site_sessions,
     count_hidden_sites,
     delete_records,
@@ -33,6 +35,7 @@ from ..store.route_store import (
     list_records,
     list_routes,
     list_site_capture_sessions,
+    list_site_roles,
     list_sites,
     set_route_hidden,
     set_route_manual_tags,
@@ -86,6 +89,12 @@ class DeletePagesBody(BaseModel):
 
 class UpdatePageRouteTriggerBody(BaseModel):
     trigger_label: str = ""
+
+
+class ReorganizePageTriggersBody(BaseModel):
+    source_triggers: list[str] = []
+    target_parent: str | None = None
+    rename_to: str | None = None
 
 
 def _resolve_db_path(request: Request, project_id: str):
@@ -415,6 +424,44 @@ def get_site_sessions_diff(
         if not site:
             raise HTTPException(status_code=404, detail="Site not found")
         diff = compare_site_sessions(conn, site_id, session_a.strip(), session_b.strip())
+    return diff
+
+
+@router.get("/sites/{site_id}/roles")
+def get_site_roles(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        roles = list_site_roles(conn, site_id)
+    return {"site_id": site_id, "site": site, "roles": roles}
+
+
+@router.get("/sites/{site_id}/roles/diff")
+def get_site_roles_diff(
+    request: Request,
+    site_id: str,
+    project_id: str = Query("default"),
+    role_a: str = Query(...),
+    role_b: str = Query(...),
+) -> dict:
+    clean_a = role_a.strip()
+    clean_b = role_b.strip()
+    if not clean_a or not clean_b:
+        raise HTTPException(status_code=400, detail="role_a and role_b are required")
+    if clean_a == clean_b:
+        raise HTTPException(status_code=400, detail="role_a and role_b must be different")
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        site = get_site(conn, site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found")
+        diff = compare_site_roles(conn, site_id, clean_a, clean_b)
     return diff
 
 
@@ -748,6 +795,28 @@ def delete_all_site_pages(
             raise HTTPException(status_code=404, detail="Site not found")
         res = clear_site_pages(conn, site_id)
     return {"site_id": site_id, **res}
+
+
+@router.post("/pages/{page_id}/triggers/reorganize")
+def post_reorganize_page_triggers(
+    request: Request,
+    page_id: str,
+    body: ReorganizePageTriggersBody,
+    project_id: str = Query("default"),
+) -> dict:
+    db_path = _resolve_db_path(request, project_id)
+    with db_session(db_path) as conn:
+        exists = conn.execute("SELECT 1 FROM chrome_pages WHERE id = ?", (page_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Page not found")
+        res = reorganize_page_triggers(
+            conn,
+            page_id,
+            source_triggers=body.source_triggers,
+            target_parent=body.target_parent,
+            rename_to=body.rename_to,
+        )
+    return {"page_id": page_id, **res}
 
 
 @router.patch("/page-routes/{link_id}")

@@ -11,6 +11,10 @@ const {
   formatProjectOptionLabel,
   pickSelectedProjectId,
   sanitizeTriggerLabel,
+  composeHierarchicalTrigger,
+  hasActiveClassToken,
+  detectSiblingClassToggle,
+  sanitizeRoleLabel,
   normalizePageKey,
   isNavigationTargetUrl,
   transitionPageContext,
@@ -576,4 +580,105 @@ test("stopCaptureSession detaches all attached tabs even if one tab fails to det
   assert.equal(state.tabId, null);
   assert.equal(state.status, "stopped");
   assert.equal(state.lastError, "");
+});
+
+test("sanitizeRoleLabel trims, collapses spaces, handles empty/non-string, and caps at 40 chars", () => {
+  assert.equal(sanitizeRoleLabel("  관리자   계정  "), "관리자 계정");
+  assert.equal(sanitizeRoleLabel(""), "");
+  assert.equal(sanitizeRoleLabel(null), "");
+  assert.equal(sanitizeRoleLabel(undefined), "");
+  const long = "A".repeat(60);
+  assert.equal(sanitizeRoleLabel(long).length, 40);
+});
+
+test("composeHierarchicalTrigger and resolvePageContextForRequest build 2-level SPA action labels", () => {
+  assert.equal(
+    composeHierarchicalTrigger("Brand Performance", "캠페인"),
+    "Brand Performance > 캠페인"
+  );
+  assert.equal(
+    composeHierarchicalTrigger("Brand Performance", "Brand Performance", { isPrimaryView: true }),
+    "Brand Performance"
+  );
+  assert.equal(
+    composeHierarchicalTrigger("Brand Performance", "Brand Performance", { isPrimaryView: false }),
+    "Brand Performance"
+  );
+  assert.equal(
+    composeHierarchicalTrigger("Brand Performance", "플랫폼·콘텐츠유형"),
+    "Brand Performance > 플랫폼·콘텐츠유형"
+  );
+  assert.equal(
+    composeHierarchicalTrigger("환급 창구 안내", "서울", { pageMenuName: "Tourist > 환급 창구 안내" }),
+    "서울"
+  );
+  assert.equal(composeHierarchicalTrigger("", "로그인"), "로그인");
+
+  const spaPage = {
+    page_url: "https://dash.example.co.kr/",
+    page_key: "https://dash.example.co.kr/",
+    page_title: "Advocacy Dashboard",
+    heading: "Advocacy Dashboard",
+    active_view: "Brand Performance",
+    menu_name: "Advocacy Dashboard",
+  };
+  const subClick = resolvePageContextForRequest(
+    spaPage,
+    { label: "캠페인", kind: "click", is_primary_view: false, active_view: "Brand Performance", ts: 1000, page_key: "https://dash.example.co.kr/" },
+    1200,
+    { resourceType: "Fetch", documentUrl: "https://dash.example.co.kr/" }
+  );
+  assert.equal(subClick.trigger_label, "Brand Performance > 캠페인");
+  assert.equal(subClick.menu_name, "Advocacy Dashboard");
+
+  const primaryClick = resolvePageContextForRequest(
+    spaPage,
+    { label: "Brand Performance", kind: "nav", is_primary_view: true, active_view: "Brand Performance", ts: 1000, page_key: "https://dash.example.co.kr/" },
+    1150,
+    { resourceType: "Fetch", documentUrl: "https://dash.example.co.kr/" }
+  );
+  assert.equal(primaryClick.trigger_label, "Brand Performance");
+});
+
+test("hasActiveClassToken matches UI library active classes without false positives", () => {
+  assert.equal(hasActiveClassToken("MuiTab-root Mui-selected"), true);
+  assert.equal(hasActiveClassToken("ant-menu-item ant-menu-item-selected"), true);
+  assert.equal(hasActiveClassToken("ant-tabs-tab ant-tabs-tab-active"), true);
+  assert.equal(hasActiveClassToken("el-menu-item is-active"), true);
+  assert.equal(hasActiveClassToken("tab on"), true);
+  assert.equal(hasActiveClassToken("nav-item active"), true);
+  assert.equal(hasActiveClassToken("item--current"), true);
+
+  assert.equal(hasActiveClassToken("inactive"), false);
+  assert.equal(hasActiveClassToken("tab is-inactive"), false);
+  assert.equal(hasActiveClassToken("ant-menu-item-unselected"), false);
+  assert.equal(hasActiveClassToken("btn-primary"), false);
+  assert.equal(hasActiveClassToken("active-users-count"), false);
+  assert.equal(hasActiveClassToken(""), false);
+  assert.equal(hasActiveClassToken(null), false);
+});
+
+test("detectSiblingClassToggle learns Tailwind mutual tab toggles and rejects noise", () => {
+  const before = ["bg-blue-600 text-white", "text-gray-500", "text-gray-500"];
+  const after = ["text-gray-500", "bg-blue-600 text-white", "text-gray-500"];
+  assert.equal(detectSiblingClassToggle(before, after, 1), true);
+
+  // No class change
+  assert.equal(detectSiblingClassToggle(before, before, 1), false);
+  // Single standalone toggle (no sibling changed)
+  assert.equal(
+    detectSiblingClassToggle(before, ["bg-blue-600 text-white", "bg-blue-600 text-white", "text-gray-500"], 1),
+    false
+  );
+  // Bulk change affecting >2 siblings (e.g. theme/select-all)
+  assert.equal(
+    detectSiblingClassToggle(
+      ["a", "a", "a", "a"],
+      ["b", "b", "b", "b"],
+      0
+    ),
+    false
+  );
+  // Invalid length
+  assert.equal(detectSiblingClassToggle(["a"], ["b"], 0), false);
 });

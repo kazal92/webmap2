@@ -404,6 +404,145 @@ def update_page_route_trigger(
     }
 
 
+def _top_trigger_group(trigger_label: str) -> str:
+    """Return the top-level menu/action group name from a `Parent > Child` trigger label."""
+    clean = str(trigger_label or "").strip()
+    if not clean:
+        return "페이지 로드"
+    return clean.split(" > ", 1)[0].strip() or "페이지 로드"
+
+
+def _apply_page_route_label_update(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    next_label: str,
+    now: str,
+) -> bool:
+    """Rename a `chrome_page_routes` row, merging if `(page_id, route_id, next_label)` exists.
+
+    Returns True if merged into an existing duplicate row, False if updated in place.
+    """
+    link_id = str(row["id"])
+    page_id = str(row["page_id"])
+    route_id = str(row["route_id"])
+    dup = conn.execute(
+        """
+        SELECT id, hit_count, source_kind, last_status, last_seen_at
+        FROM chrome_page_routes
+        WHERE page_id = ? AND route_id = ? AND trigger_label = ? AND id != ?
+        """,
+        (page_id, route_id, next_label, link_id),
+    ).fetchone()
+    if dup:
+        merged_hits = int(dup["hit_count"] or 0) + int(row["hit_count"] or 0)
+        next_source = (
+            "RUNTIME"
+            if (dup["source_kind"] == "RUNTIME" or row["source_kind"] == "RUNTIME")
+            else "STATIC"
+        )
+        row_seen = str(row["last_seen_at"] or "")
+        dup_seen = str(dup["last_seen_at"] or "")
+        next_status = (
+            row["last_status"]
+            if (row_seen >= dup_seen and row["last_status"] is not None)
+            else dup["last_status"]
+        )
+        next_seen = max(row_seen, dup_seen, now)
+        conn.execute(
+            """
+            UPDATE chrome_page_routes
+            SET hit_count = ?, source_kind = ?, last_status = ?, last_seen_at = ?
+            WHERE id = ?
+            """,
+            (merged_hits, next_source, next_status, next_seen, str(dup["id"])),
+        )
+        conn.execute("DELETE FROM chrome_page_routes WHERE id = ?", (link_id,))
+        return True
+
+    conn.execute(
+        "UPDATE chrome_page_routes SET trigger_label = ?, last_seen_at = ? WHERE id = ?",
+        (next_label, now, link_id),
+    )
+    return False
+
+
+def reorganize_page_triggers(
+    conn: sqlite3.Connection,
+    page_id: str,
+    *,
+    source_triggers: list[str],
+    target_parent: str | None = None,
+    rename_to: str | None = None,
+) -> dict[str, int]:
+    """Move flat triggers under a parent group (`Parent > Child`) or rename a trigger/group."""
+    clean_sources: list[str] = []
+    seen_src: set[str] = set()
+    for raw in source_triggers or []:
+        lbl = str(raw or "").strip()[:80]
+        if lbl and lbl not in seen_src:
+            seen_src.add(lbl)
+            clean_sources.append(lbl)
+    if not clean_sources:
+        return {"updated_links": 0, "merged_links": 0}
+
+    now = utc_now_iso()
+    updated = 0
+    merged = 0
+
+    if rename_to is not None:
+        clean_rename = str(rename_to or "").strip()[:80]
+        if not clean_rename:
+            return {"updated_links": 0, "merged_links": 0}
+        src = clean_sources[0]
+        if src == clean_rename:
+            return {"updated_links": 0, "merged_links": 0}
+        rows = conn.execute(
+            """
+            SELECT * FROM chrome_page_routes
+            WHERE page_id = ? AND (trigger_label = ? OR trigger_label LIKE ?)
+            """,
+            (page_id, src, f"{src} > %"),
+        ).fetchall()
+        for row in rows:
+            cur_lbl = str(row["trigger_label"] or "")
+            if cur_lbl == src:
+                next_lbl = clean_rename
+            else:
+                rest = cur_lbl[len(src) + 3 :].strip()
+                next_lbl = f"{clean_rename} > {rest}"[:80] if rest else clean_rename
+            if next_lbl == cur_lbl:
+                continue
+            was_merged = _apply_page_route_label_update(conn, row, next_lbl, now)
+            updated += 1
+            if was_merged:
+                merged += 1
+        return {"updated_links": updated, "merged_links": merged}
+
+    if target_parent is None:
+        return {"updated_links": 0, "merged_links": 0}
+
+    clean_parent = str(target_parent or "").strip()[:60]
+    for src in clean_sources:
+        if clean_parent and src == clean_parent:
+            continue
+        leaf = src.split(" > ")[-1].strip()
+        if not leaf:
+            continue
+        next_lbl = f"{clean_parent} > {leaf}"[:80] if clean_parent else leaf[:80]
+        if next_lbl == src:
+            continue
+        rows = conn.execute(
+            "SELECT * FROM chrome_page_routes WHERE page_id = ? AND trigger_label = ?",
+            (page_id, src),
+        ).fetchall()
+        for row in rows:
+            was_merged = _apply_page_route_label_update(conn, row, next_lbl, now)
+            updated += 1
+            if was_merged:
+                merged += 1
+    return {"updated_links": updated, "merged_links": merged}
+
+
 def delete_page_route_link(conn: sqlite3.Connection, link_id: str) -> bool:
     """Remove a single action-to-API link from a screen/menu."""
     cur = conn.execute("DELETE FROM chrome_page_routes WHERE id = ?", (link_id,))
@@ -668,6 +807,21 @@ def list_pages_with_routes(
 
     page_ids = [str(p["id"]) for p in page_rows]
     placeholders = ",".join("?" for _ in page_ids)
+    shared_trigger_rows = conn.execute(
+        f"""
+        SELECT DISTINCT page_id, route_id, trigger_label
+        FROM chrome_page_routes
+        WHERE page_id IN ({placeholders})
+        """,
+        tuple(page_ids),
+    ).fetchall()
+    top_groups_by_page_route: dict[tuple[str, str], set[str]] = {}
+    for r in shared_trigger_rows:
+        key = (str(r["page_id"]), str(r["route_id"]))
+        top_groups_by_page_route.setdefault(key, set()).add(_top_trigger_group(str(r["trigger_label"] or "")))
+    shared_trigger_counts = {
+        key: len(groups) for key, groups in top_groups_by_page_route.items()
+    }
     route_filter_sql = " AND pr.route_site_id = ?" if filter_routes_to_site_id else ""
     link_args: list[Any] = list(page_ids)
     if filter_routes_to_site_id:
@@ -687,7 +841,11 @@ def list_pages_with_routes(
         JOIN chrome_sites rs ON rs.id = pr.route_site_id
         LEFT JOIN chrome_reviews rev ON rev.route_id = r.id
         WHERE pr.page_id IN ({placeholders}) AND r.hidden = 0{route_filter_sql}
-        ORDER BY pr.hit_count DESC, pr.trigger_label ASC, r.path_template ASC
+        ORDER BY
+            CASE WHEN pr.trigger_label = '페이지 로드' THEN 0 ELSE 1 END ASC,
+            pr.trigger_label ASC,
+            r.path_template ASC,
+            r.method ASC
         """,
         tuple(link_args),
     ).fetchall()
@@ -736,6 +894,7 @@ def list_pages_with_routes(
                 "review_priority": str(lr["review_priority"] or "normal"),
                 "review_note": str(lr["review_note"] or ""),
                 "shared_page_count": shared_counts.get(rid, 1),
+                "shared_trigger_count": shared_trigger_counts.get((str(lr["page_id"]), rid), 1),
                 "related_params": _related_for_route(rid, routes_by_id, param_index, max_results=2),
             }
         )

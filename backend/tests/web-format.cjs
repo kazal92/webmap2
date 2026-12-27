@@ -1456,3 +1456,96 @@ test("filterAuditTargets, target-filtered findings, and audit column sorting wor
     ["r3", "r2", "r1"]
   );
 });
+
+test("groupPageRoutesByTrigger groups actions cleanly and hideCommonApis hides >=3 shared triggers", async () => {
+  const { computeEffectivePageStats, groupPageRoutesByTrigger } = await loadFormatModule();
+  const page = {
+    route_count: 6,
+    high_risk_count: 1,
+    routes: [
+      { id: "l1", trigger_label: "KPI Detail", trigger_kind: "click", method: "POST", path_template: "/api/page", shared_page_count: 1, shared_trigger_count: 3, triage_score: 5 },
+      { id: "l2", trigger_label: "Advocacy Overview", trigger_kind: "click", method: "GET", path_template: "/api/p/overview", shared_page_count: 1, shared_trigger_count: 1, triage_score: 5 },
+      { id: "l3", trigger_label: "페이지 로드", trigger_kind: "load", method: "GET", path_template: "/api/me", shared_page_count: 1, shared_trigger_count: 2, triage_score: 30 },
+      { id: "l4", trigger_label: "KPI Detail", trigger_kind: "click", method: "GET", path_template: "/api/p/kpi", shared_page_count: 1, shared_trigger_count: 1, triage_score: 5 },
+      { id: "l5", trigger_label: "Advocacy Overview", trigger_kind: "click", method: "POST", path_template: "/api/page", shared_page_count: 1, shared_trigger_count: 3, triage_score: 5 },
+      { id: "l6", trigger_label: "Brand Ranking", trigger_kind: "click", method: "POST", path_template: "/api/page", shared_page_count: 1, shared_trigger_count: 3, triage_score: 5 },
+    ],
+  };
+
+  const groups = groupPageRoutesByTrigger(page.routes);
+  assert.deepEqual(
+    groups.map((g) => g.triggerLabel),
+    ["페이지 로드", "Advocacy Overview", "KPI Detail", "Brand Ranking"]
+  );
+  assert.equal(groups[0].highRiskCount, 1);
+  assert.deepEqual(
+    groups[1].routes.map((r) => r.path_template),
+    ["/api/p/overview", "/api/page"]
+  );
+
+  const stats = computeEffectivePageStats(page, { hideCommonApis: true });
+  assert.equal(stats.hiddenCommonCount, 3);
+  assert.equal(stats.routeCount, 3);
+  assert.deepEqual(
+    stats.shownRoutes.map((r) => r.path_template).sort(),
+    ["/api/me", "/api/p/kpi", "/api/p/overview"]
+  );
+});
+
+test("role_label support across filterCaptureRecords, signatures, and buildCaptureTree", async () => {
+  const {
+    buildCaptureTree,
+    buildRecordsSignature,
+    buildSessionPollSignature,
+    filterCaptureRecords,
+  } = await loadFormatModule();
+
+  const records = [
+    { id: "r1", seq: 1, method: "GET", path: "/api/me", status: 200, role_label: "관리자" },
+    { id: "r2", seq: 2, method: "GET", path: "/api/me", status: 200, role_label: "일반사용자" },
+    { id: "r3", seq: 3, method: "GET", path: "/api/public", status: 200, role_label: "" },
+  ];
+
+  assert.deepEqual(
+    filterCaptureRecords(records, { search: "관리자" }).map((r) => r.id),
+    ["r1"]
+  );
+  assert.notEqual(
+    buildRecordsSignature([records[0]]),
+    buildRecordsSignature([{ ...records[0], role_label: "일반사용자" }])
+  );
+  assert.notEqual(
+    buildSessionPollSignature("default", { id: "s1", status: "active", role_label: "관리자", counters: {} }),
+    buildSessionPollSignature("default", { id: "s1", status: "active", role_label: "일반사용자", counters: {} })
+  );
+
+  const tree = buildCaptureTree(records);
+  const apiDir = tree.children.find((d) => d.name === "api");
+  assert.ok(apiDir);
+  const meLeaf = apiDir.leafItems.find((l) => l.leafLabel === "me");
+  assert.ok(meLeaf);
+  assert.deepEqual(meLeaf.item.roles.sort(), ["관리자", "일반사용자"]);
+});
+
+test("buildPageActionTree organizes Parent > Child sub-tabs under single top-level menu", async () => {
+  const { buildPageActionTree } = await loadFormatModule();
+  const routes = [
+    { id: "l1", trigger_label: "페이지 로드", method: "GET", path_template: "/api/me", triage_score: 30 },
+    { id: "l2", trigger_label: "Brand Performance", method: "POST", path_template: "/api/page", triage_score: 5 },
+    { id: "l3", trigger_label: "Brand Performance", method: "GET", path_template: "/api/p/brand", triage_score: 5 },
+    { id: "l4", trigger_label: "Brand Performance > 캠페인", method: "GET", path_template: "/api/p/perf", triage_score: 5 },
+    { id: "l5", trigger_label: "Brand Performance > 티어", method: "GET", path_template: "/api/p/perf", triage_score: 30 },
+    { id: "l6", trigger_label: "Brand Ranking", method: "GET", path_template: "/api/p/top10", triage_score: 5 },
+  ];
+
+  const tree = buildPageActionTree(routes);
+  assert.deepEqual(tree.map((n) => n.label), ["페이지 로드", "Brand Performance", "Brand Ranking"]);
+
+  const bp = tree[1];
+  assert.equal(bp.routeCount, 4);
+  assert.equal(bp.highRiskCount, 1);
+  assert.deepEqual(bp.directRoutes.map((r) => r.path_template), ["/api/p/brand", "/api/page"]);
+  assert.deepEqual(bp.children.map((c) => c.label), ["캠페인", "티어"]);
+  assert.equal(bp.children[1].fullLabel, "Brand Performance > 티어");
+  assert.equal(bp.children[1].highRiskCount, 1);
+});

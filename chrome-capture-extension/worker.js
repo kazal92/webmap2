@@ -39,6 +39,56 @@ function sanitizeTriggerLabel(raw) {
   return raw.replace(/\s+/g, " ").trim().slice(0, 60);
 }
 
+function composeHierarchicalTrigger(
+  activeView,
+  rawLabel,
+  { isPrimaryView = false, pageMenuName = "" } = {}
+) {
+  const label = sanitizeTriggerLabel(rawLabel);
+  if (!label) return "";
+  const view = sanitizeTriggerLabel(activeView);
+  if (isPrimaryView || !view || view === label) return label;
+  if (label.startsWith(`${view} > `)) return label.slice(0, 100);
+  if (pageMenuName && (pageMenuName === view || pageMenuName.endsWith(` > ${view}`))) {
+    return label;
+  }
+  return `${view} > ${label}`.slice(0, 100);
+}
+
+function hasActiveClassToken(className) {
+  if (!className || typeof className !== "string") return false;
+  const tokens = className.trim().split(/\s+/);
+  for (const tok of tokens) {
+    if (!tok) continue;
+    if (/(?:in|de|un|non[-_]?)(?:active|selected)/i.test(tok)) continue;
+    if (/(?:^|[-_])(?:active|selected|current|on)$/i.test(tok)) return true;
+  }
+  return false;
+}
+
+function detectSiblingClassToggle(beforeClasses, afterClasses, clickedIdx) {
+  if (!Array.isArray(beforeClasses) || !Array.isArray(afterClasses)) return false;
+  const len = beforeClasses.length;
+  if (len < 2 || len > 10 || afterClasses.length !== len) return false;
+  if (clickedIdx < 0 || clickedIdx >= len) return false;
+  if (String(beforeClasses[clickedIdx] || "") === String(afterClasses[clickedIdx] || "")) {
+    return false;
+  }
+  let otherChanged = 0;
+  for (let i = 0; i < len; i += 1) {
+    if (i === clickedIdx) continue;
+    if (String(beforeClasses[i] || "") !== String(afterClasses[i] || "")) {
+      otherChanged += 1;
+    }
+  }
+  return otherChanged >= 1 && otherChanged <= 2;
+}
+
+function sanitizeRoleLabel(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\s+/g, " ").trim().slice(0, 40);
+}
+
 function normalizePageKey(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return "";
   try {
@@ -114,6 +164,7 @@ function transitionPageContext(prevPageCtx, prevTriggerCtx, nextUrl) {
         page_title: "",
         heading: "",
         active_nav: "",
+        active_view: "",
         breadcrumb: [],
         menu_name: "",
       },
@@ -197,8 +248,17 @@ function resolvePageContextForRequest(
     !effTrigger || !effTrigger.page_key || !pageKey || effTrigger.page_key === pageKey
   );
   const notNavCross = Boolean(!effTrigger || effTrigger.kind !== "nav_cross");
-  const trigLabel =
+  const rawTrigLabel =
     !isDoc && fresh && samePage && notNavCross ? sanitizeTriggerLabel(effTrigger.label || "") : "";
+  const activeView = sanitizeTriggerLabel(
+    (effTrigger && effTrigger.active_view) || effCtx.active_view || ""
+  );
+  const trigLabel = rawTrigLabel
+    ? composeHierarchicalTrigger(activeView, rawTrigLabel, {
+        isPrimaryView: Boolean(effTrigger && effTrigger.is_primary_view),
+        pageMenuName: menuName,
+      })
+    : "";
   const trigKind =
     !isDoc && fresh && samePage && notNavCross && trigLabel ? String(effTrigger.kind || "click") : "load";
 
@@ -714,6 +774,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     scopeOrigin: "",
     includeSubdomains: true,
     autoAttachNewTabs: false,
+    roleLabel: "",
     sessionId: null,
     browserToken: null,
     status: "idle", // idle | active | paused | stopped
@@ -739,6 +800,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         page_title: "",
         heading: "",
         active_nav: "",
+        active_view: "",
         breadcrumb: [],
         menu_name: "",
       },
@@ -929,16 +991,56 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
       }
       return out;
     };
-    const extractActiveNav = () => {
-      const els = Array.from(
-        document.querySelectorAll('[aria-current="page"], nav .active, nav a.selected, .sidebar .active, .menu .active')
-      );
-      for (const el of els) {
-        if (el.closest('.logo, [class*="logo"]')) continue;
-        const txt = visibleText(el);
-        if (txt && !/^logo$/i.test(txt)) return txt;
+    const PRIMARY_NAV_CONTAINER_SEL =
+      '.tabsbar, .tabbar, .gnb, .lnb, .snb, .sidebar, .sidenav, .main-nav, .side-nav, header nav, aside, nav, [role="navigation"], [role="menubar"], [class*="ant-menu"], [class*="el-menu"]';
+    const IN_PAGE_TAB_SEL =
+      '[role="tablist"], .tabs, .nav-tabs, [class*="tabs-nav"], [class*="ant-tabs-nav"], [class*="MuiTabs"], [class*="el-tabs__nav"]';
+    const CONTENT_SCOPED_SEL = 'main, article, .modal, [role="dialog"]';
+    const EXCLUDED_OVERLAY_SEL = '.modal, [role="dialog"], .dropdown-menu, .popover, [role="listbox"], .tooltip';
+    const ACTIONABLE_DESC_SEL = 'button, a, [role="tab"], [role="menuitem"], [role="treeitem"], .tab, .nav-item, li';
+    const PAGINATION_ONLY_RE = /^[0-9<>«»‹›·…]+$/;
+    let lastActiveView = "";
+    let lastViewPageKey = "";
+    let learnedTabContainer = null;
+    const syncViewPageKey = (curKey) => {
+      if (curKey && lastViewPageKey && curKey !== lastViewPageKey) {
+        lastActiveView = "";
+        learnedTabContainer = null;
       }
-      return "";
+      if (curKey) lastViewPageKey = curKey;
+    };
+    const hasActiveClassToken = (className) => {
+      if (!className || typeof className !== "string") return false;
+      const tokens = className.trim().split(/\s+/);
+      for (const tok of tokens) {
+        if (!tok) continue;
+        if (/(?:in|de|un|non[-_]?)(?:active|selected)/i.test(tok)) continue;
+        if (/(?:^|[-_])(?:active|selected|current|on)$/i.test(tok)) return true;
+      }
+      return false;
+    };
+    const detectSiblingClassToggle = (beforeClasses, afterClasses, clickedIdx) => {
+      if (!Array.isArray(beforeClasses) || !Array.isArray(afterClasses)) return false;
+      const len = beforeClasses.length;
+      if (len < 2 || len > 10 || afterClasses.length !== len) return false;
+      if (clickedIdx < 0 || clickedIdx >= len) return false;
+      if (String(beforeClasses[clickedIdx] || "") === String(afterClasses[clickedIdx] || "")) return false;
+      let otherChanged = 0;
+      for (let i = 0; i < len; i += 1) {
+        if (i === clickedIdx) continue;
+        if (String(beforeClasses[i] || "") !== String(afterClasses[i] || "")) otherChanged += 1;
+      }
+      return otherChanged >= 1 && otherChanged <= 2;
+    };
+    const isActiveEl = (el) => {
+      if (!el || !el.getAttribute) return false;
+      const ariaCur = el.getAttribute("aria-current");
+      if (ariaCur === "page" || ariaCur === "true") return true;
+      if (el.getAttribute("aria-selected") === "true") return true;
+      if (el.getAttribute("data-active") === "true") return true;
+      if (el.getAttribute("data-state") === "active") return true;
+      const cls = typeof el.className === "string" ? el.className : (el.className && el.className.baseVal) || "";
+      return hasActiveClassToken(cls);
     };
     const isCrossNavLink = (target) => {
       if (!target || !target.tagName) return false;
@@ -950,9 +1052,102 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
       const curKey = pageKeyOf(location.href);
       return Boolean(targetKey && curKey && targetKey !== curKey);
     };
+    const isCrossNavTarget = (el) => {
+      if (!el || !el.tagName) return false;
+      if (isCrossNavLink(el)) return true;
+      if (el.tagName.toLowerCase() === "li") {
+        const anchors = el.querySelectorAll ? Array.from(el.querySelectorAll("a[href]")) : [];
+        if (anchors.length === 1 && isCrossNavLink(anchors[0])) return true;
+      }
+      return false;
+    };
+    const isNavActionable = (el) => {
+      if (!el || !el.tagName) return false;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "button" || tag === "a") return true;
+      const role = String(el.getAttribute("role") || "").toLowerCase();
+      if (role === "tab" || role === "menuitem" || role === "treeitem") return true;
+      if (el.classList && (el.classList.contains("tab") || el.classList.contains("nav-item"))) return true;
+      if (tag === "li") {
+        if (el.querySelector && el.querySelector("ul, ol")) return false;
+        const txt = visibleText(el);
+        return Boolean(txt && txt.length <= 48);
+      }
+      return false;
+    };
+    const hasInPageViewItems = (container) => {
+      if (!container || !container.querySelectorAll) return false;
+      const seen = new Set();
+      let count = 0;
+      for (const el of Array.from(container.querySelectorAll(ACTIONABLE_DESC_SEL))) {
+        if (el.closest('.logo, [class*="logo"]')) continue;
+        if (el.closest(EXCLUDED_OVERLAY_SEL)) continue;
+        if (!isNavActionable(el) || isCrossNavTarget(el)) continue;
+        const txt = visibleText(el);
+        if (!txt || txt.length > 48 || /^logo$/i.test(txt)) continue;
+        if (seen.has(txt)) continue;
+        seen.add(txt);
+        count += 1;
+        if (count >= 2) return true;
+      }
+      return false;
+    };
+    const findPrimaryViewContainers = () => {
+      const outside = [];
+      for (const el of Array.from(document.querySelectorAll(PRIMARY_NAV_CONTAINER_SEL))) {
+        if (!isVisiblyRendered(el)) continue;
+        if (el.closest(CONTENT_SCOPED_SEL)) continue;
+        if (!hasInPageViewItems(el)) continue;
+        outside.push(el);
+      }
+      if (outside.length > 0) return outside;
+      for (const el of Array.from(document.querySelectorAll(IN_PAGE_TAB_SEL))) {
+        if (!isVisiblyRendered(el)) continue;
+        if (el.closest(EXCLUDED_OVERLAY_SEL)) continue;
+        if (!hasInPageViewItems(el)) continue;
+        return [el];
+      }
+      if (learnedTabContainer && document.contains(learnedTabContainer) && isVisiblyRendered(learnedTabContainer)) {
+        return [learnedTabContainer];
+      }
+      return [];
+    };
+    const isInPageViewElement = (target) => {
+      if (!target || isCrossNavTarget(target) || !isNavActionable(target)) return false;
+      const containers = findPrimaryViewContainers();
+      return containers.some((c) => c.contains(target));
+    };
+    const extractActiveView = () => {
+      const containers = findPrimaryViewContainers();
+      for (const container of containers) {
+        for (const el of Array.from(container.querySelectorAll(ACTIONABLE_DESC_SEL))) {
+          if (el.closest('.logo, [class*="logo"]')) continue;
+          if (!isActiveEl(el) || !isNavActionable(el) || isCrossNavTarget(el)) continue;
+          const txt = visibleText(el);
+          if (txt && txt.length <= 48 && !/^logo$/i.test(txt)) return txt;
+        }
+      }
+      return "";
+    };
+    const extractActiveNav = () => {
+      const els = Array.from(
+        document.querySelectorAll(
+          '[aria-current="page"], [role="tab"][aria-selected="true"], nav .active, nav a.selected, aside .active, .sidebar .active, .menu .active, [data-active="true"]'
+        )
+      );
+      for (const el of els) {
+        if (el.closest('.logo, [class*="logo"]')) continue;
+        const txt = visibleText(el);
+        if (txt && !/^logo$/i.test(txt)) return txt;
+      }
+      return "";
+    };
     const snap = () => {
       try {
         const key = pageKeyOf(location.href);
+        syncViewPageKey(key);
+        const curView = extractActiveView();
+        if (curView) lastActiveView = curView;
         send({
           kind: "page",
           page_url: location.href,
@@ -961,6 +1156,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
           page_title: clean(document.title),
           heading: extractHeading(),
           active_nav: extractActiveNav(),
+          active_view: curView || lastActiveView,
           breadcrumb: extractBreadcrumb()
         });
       } catch {}
@@ -982,19 +1178,72 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     };
     document.addEventListener("click", (ev) => {
       try {
-        const target = ev.target && ev.target.closest
-          ? ev.target.closest('button, a, [role="button"], [role="menuitem"], [role="tab"], input[type="submit"], input[type="button"]')
+        let target = ev.target && ev.target.closest
+          ? ev.target.closest('button, a, [role="button"], [role="menuitem"], [role="tab"], [role="treeitem"], input[type="submit"], input[type="button"]')
           : null;
+        if (!target && ev.target && ev.target.closest) {
+          const liCand = ev.target.closest('li[class*="menu"], li[class*="tab"], li[class*="nav"], [class*="ant-menu-item"], [class*="el-menu-item"]');
+          if (liCand && !(liCand.querySelector && liCand.querySelector("ul, ol"))) {
+            target = liCand;
+          }
+        }
         if (!target) return;
-        if (isCrossNavLink(target)) return;
+        if (isCrossNavTarget(target)) return;
         const lbl = labelFor(target);
         if (!lbl) return;
+        const curKey = pageKeyOf(location.href);
+        syncViewPageKey(curKey);
         const role = String(target.getAttribute("role") || "").toLowerCase();
         const tag = target.tagName.toLowerCase();
-        const kind = role === "tab" ? "tab" : (tag === "a" || role === "menuitem" ? "nav" : "click");
-        const curKey = pageKeyOf(location.href);
-        send({ kind: "trigger", label: lbl, trigger_kind: kind, page_url: location.href, page_key: curKey });
+        const isPrimary = isInPageViewElement(target);
+        const curView = isPrimary ? lbl : (extractActiveView() || lastActiveView);
+        if (isPrimary) lastActiveView = lbl;
+        const kind = isPrimary ? "nav" : (role === "tab" ? "tab" : (tag === "a" || role === "menuitem" ? "nav" : "click"));
+        send({
+          kind: "trigger",
+          label: lbl,
+          trigger_kind: kind,
+          is_primary_view: isPrimary,
+          active_view: curView,
+          page_url: location.href,
+          page_key: curKey
+        });
+        // Fallback learner for utility-class (Tailwind/CSS-in-JS) tab bars without semantic selectors
+        if (
+          !isPrimary &&
+          tag === "button" &&
+          findPrimaryViewContainers().length === 0 &&
+          !target.closest('table, tbody, form, .modal, [role="dialog"]') &&
+          target.parentElement
+        ) {
+          const parent = target.parentElement;
+          const sibs = Array.from(parent.children).filter(
+            (ch) => ch && ch.tagName && ch.tagName.toLowerCase() === "button" && isVisiblyRendered(ch)
+          );
+          if (sibs.length >= 2 && sibs.length <= 10) {
+            const sibLabels = sibs.map((b) => labelFor(b));
+            const allConciseTabs = sibLabels.every(
+              (t) => t && t.length <= 32 && !PAGINATION_ONLY_RE.test(t)
+            );
+            const clickedIdx = sibs.indexOf(target);
+            if (allConciseTabs && clickedIdx !== -1) {
+              const before = sibs.map((b) => (typeof b.className === "string" ? b.className : ""));
+              setTimeout(() => {
+                try {
+                  if (pageKeyOf(location.href) !== curKey) return;
+                  const after = sibs.map((b) => (typeof b.className === "string" ? b.className : ""));
+                  if (detectSiblingClassToggle(before, after, clickedIdx)) {
+                    learnedTabContainer = parent;
+                    lastActiveView = lbl;
+                    snap();
+                  }
+                } catch {}
+              }, 120);
+            }
+          }
+        }
         snap();
+        setTimeout(snap, 250);
       } catch {}
     }, true);
     document.addEventListener("submit", (ev) => {
@@ -1004,8 +1253,18 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         const subBtn = form.querySelector('button[type="submit"], button:not([type]), input[type="submit"]');
         const lbl = labelFor(subBtn) || "폼 제출";
         const curKey = pageKeyOf(location.href);
-        send({ kind: "trigger", label: lbl, trigger_kind: "submit", page_url: location.href, page_key: curKey });
+        send({
+          kind: "trigger",
+          label: lbl,
+          trigger_kind: "submit",
+          is_primary_view: false,
+          active_view: extractActiveView() || lastActiveView,
+          page_url: location.href,
+          page_key: curKey
+        });
         snap();
+        setTimeout(snap, 250);
+        setTimeout(snap, 700);
       } catch {}
     }, true);
     if (document.readyState === "loading") {
@@ -1123,6 +1382,33 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
     await chrome.storage.local.set({ webmap2State: runtimeState });
   }
 
+  const restoreStatePromise = (async () => {
+    try {
+      if (!chrome.storage || !chrome.storage.local || !chrome.storage.local.get) return;
+      const saved = await chrome.storage.local.get("webmap2State");
+      const st = saved && saved.webmap2State;
+      if (!st || typeof st !== "object") return;
+      if (runtimeState.status !== "idle") return;
+      if (typeof st.serverUrl === "string" && st.serverUrl.trim()) {
+        runtimeState.serverUrl = st.serverUrl.trim();
+      }
+      if (typeof st.projectId === "string" && st.projectId.trim()) {
+        runtimeState.projectId = st.projectId.trim();
+      }
+      if (typeof st.roleLabel === "string") {
+        runtimeState.roleLabel = sanitizeRoleLabel(st.roleLabel);
+      }
+      if (typeof st.includeSubdomains === "boolean") {
+        runtimeState.includeSubdomains = st.includeSubdomains;
+      }
+      if (typeof st.autoAttachNewTabs === "boolean") {
+        runtimeState.autoAttachNewTabs = st.autoAttachNewTabs;
+      }
+    } catch {
+      // ignore storage read error
+    }
+  })();
+
   function enqueueWsFrame(frame) {
     if (!frame || !inCaptureScope(frame.url, runtimeState.scopeOrigin, runtimeState.includeSubdomains)) {
       return;
@@ -1147,12 +1433,22 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
           const trigPageUrl = String(info.page_url || tabSess.latestPageCtx.page_url || "");
           const trigKey = String(info.page_key || normalizePageKey(trigPageUrl));
           if (!tabSess.latestPageCtx.page_key || !trigKey || trigKey === tabSess.latestPageCtx.page_key) {
+            const isPrimary = Boolean(info.is_primary_view);
+            const cleanLbl = sanitizeTriggerLabel(info.label);
+            const activeView = sanitizeTriggerLabel(
+              isPrimary ? cleanLbl : (info.active_view || tabSess.latestPageCtx.active_view || "")
+            );
             tabSess.latestTriggerCtx = {
-              label: sanitizeTriggerLabel(info.label),
+              label: cleanLbl,
               kind: String(info.trigger_kind || "click"),
+              is_primary_view: isPrimary,
+              active_view: activeView,
               ts: Date.now(),
               page_key: trigKey,
             };
+            if (isPrimary && cleanLbl) {
+              tabSess.latestPageCtx.active_view = cleanLbl;
+            }
           }
         } else if (info.kind === "page") {
           const infoUrl = String(info.page_url || "");
@@ -1180,6 +1476,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
             page_title: String(info.page_title || ""),
             heading: String(info.heading || ""),
             active_nav: String(info.active_nav || ""),
+            active_view: sanitizeTriggerLabel(info.active_view || ""),
             breadcrumb: bc,
             menu_name: derivedMenu,
           };
@@ -1266,6 +1563,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
       }
       const record = tabSess.tracker.consumeRecord(params.requestId, bodyText);
       if (record) {
+        record.role_label = runtimeState.roleLabel || "";
         uploadQueue.enqueue(record).catch((err) => {
           if (runtimeState.status === "active" || runtimeState.status === "paused") {
             runtimeState.errors += 1;
@@ -1426,6 +1724,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     (async () => {
       if (msg.type === "GET_STATE") {
+        await restoreStatePromise;
         sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
         return;
       }
@@ -1462,6 +1761,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
         runtimeState.scopeOrigin = msg.scopeOrigin;
         runtimeState.includeSubdomains = Boolean(msg.includeSubdomains);
         runtimeState.autoAttachNewTabs = Boolean(msg.autoAttachNewTabs);
+        runtimeState.roleLabel = sanitizeRoleLabel(msg.roleLabel);
         runtimeState.captured = 0;
         runtimeState.errors = 0;
         runtimeState.lastError = "";
@@ -1470,6 +1770,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
           project_id: runtimeState.projectId,
           scope_origin: runtimeState.scopeOrigin,
           include_subdomains: runtimeState.includeSubdomains,
+          role_label: runtimeState.roleLabel,
         });
         const createdSessionId = data.session.id;
         let attachedTabId = null;
@@ -1510,6 +1811,19 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.debugger) {
           }
           throw err;
         }
+        return;
+      }
+      if (msg.type === "SET_ROLE") {
+        const nextRole = sanitizeRoleLabel(msg.roleLabel);
+        if (runtimeState.sessionId && (runtimeState.status === "active" || runtimeState.status === "paused")) {
+          await apiPost(`/api/v1/chrome/sessions/${runtimeState.sessionId}/role`, {
+            role_label: nextRole,
+          });
+        }
+        runtimeState.roleLabel = nextRole;
+        runtimeState.lastError = "";
+        await saveState();
+        sendResponse({ ok: true, state: runtimeState, queue: uploadQueue.stats() });
         return;
       }
       if (msg.type === "SET_OPTIONS") {
@@ -1623,6 +1937,10 @@ if (typeof module !== "undefined" && module.exports) {
     formatProjectOptionLabel,
     pickSelectedProjectId,
     sanitizeTriggerLabel,
+    composeHierarchicalTrigger,
+    hasActiveClassToken,
+    detectSiblingClassToggle,
+    sanitizeRoleLabel,
     normalizePageKey,
     pagePathFromUrl,
     isNavigationTargetUrl,

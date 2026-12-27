@@ -47,9 +47,9 @@ export const state = {
     order: "desc", // "desc" | "asc"
     collapseDuplicateAssets: true,
   },
-  captureDiffSessions: [],
-  captureDiffSessionA: "",
-  captureDiffSessionB: "",
+  captureDiffRoles: [],
+  captureDiffRoleA: "",
+  captureDiffRoleB: "",
   captureDiffData: null,
   captureDiffLoading: false,
   captureDiffFilter: "all", // "all" | "suspect" | "only_a" | "status_diff" | "only_b" | "same_access"

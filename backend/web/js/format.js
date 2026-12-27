@@ -825,6 +825,7 @@ export function buildSessionPollSignature(projectId, session) {
     pid,
     session.id || "",
     session.status || "",
+    session.role_label || "",
     Number(c.captured || 0),
     Number(c.deduped || 0),
     Number(c.skipped_scope || 0),
@@ -929,7 +930,7 @@ export function buildRecordsSignature(records, analysisSummary = null) {
   const listSig = buildCollectionSignature(
     records,
     (r) =>
-      `${r?.id || ""}:${r?.seq ?? 0}:${r?.status ?? ""}:${r?.analysis_status || ""}:${r?.analysis_progress ?? ""}:${r?.script_location_count ?? 0}:${r?.audited_at || ""}`
+      `${r?.id || ""}:${r?.seq ?? 0}:${r?.status ?? ""}:${r?.role_label || ""}:${r?.analysis_status || ""}:${r?.analysis_progress ?? ""}:${r?.script_location_count ?? 0}:${r?.audited_at || ""}`
   );
   if (!analysisSummary) return listSig;
   const s = analysisSummary;
@@ -1503,6 +1504,7 @@ export function filterCaptureRecords(records, opts = {}) {
         rec?.query_string || "",
         rec?.mime_type || "",
         rec?.status != null ? String(rec.status) : "",
+        rec?.role_label || "",
         rec?.analysis_status || "",
       ]
         .join(" ")
@@ -1598,6 +1600,7 @@ export function buildCaptureTree(records) {
         count: 0,
         latest: rec,
         recordIds: rec?.id ? [rec.id] : [],
+        roles: rec?.role_label ? [String(rec.role_label)] : [],
         statuses: [],
         route_id: rec?.route_id || "",
         script_id: rec?.script_id || "",
@@ -1615,6 +1618,9 @@ export function buildCaptureTree(records) {
     g.count += 1;
     if (rec?.id && !g.recordIds.includes(rec.id)) {
       g.recordIds.push(rec.id);
+    }
+    if (rec?.role_label && !g.roles.includes(String(rec.role_label))) {
+      g.roles.push(String(rec.role_label));
     }
     if (rec?.audited_at && (!g.audited_at || String(rec.audited_at) > String(g.audited_at))) {
       g.audited_at = rec.audited_at;
@@ -1856,8 +1862,10 @@ export function findAllTextMatches(text, query, maxMatches = 500) {
 
 export function computeEffectivePageStats(page, { hideCommonApis = false } = {}) {
   const allRoutes = Array.isArray(page?.routes) ? page.routes : [];
+  const isCommonApi = (r) =>
+    Number(r?.shared_page_count || 1) > 1 || Number(r?.shared_trigger_count || 1) >= 3;
   const shownRoutes = hideCommonApis
-    ? allRoutes.filter((r) => Number(r?.shared_page_count || 1) <= 1)
+    ? allRoutes.filter((r) => !isCommonApi(r))
     : allRoutes;
   const hiddenCommonCount = allRoutes.length - shownRoutes.length;
   const routeCount = hideCommonApis
@@ -1876,6 +1884,146 @@ export function computeEffectivePageStats(page, { hideCommonApis = false } = {})
     routeCount,
     highRiskCount,
   };
+}
+
+export function groupPageRoutesByTrigger(routes) {
+  const groupsMap = new Map();
+  for (const r of Array.isArray(routes) ? routes : []) {
+    if (!r || typeof r !== "object") continue;
+    const label = String(r.trigger_label || "페이지 로드").trim() || "페이지 로드";
+    const kind = String(r.trigger_kind || "load").trim() || "load";
+    let grp = groupsMap.get(label);
+    if (!grp) {
+      grp = {
+        triggerLabel: label,
+        triggerKind: kind,
+        routes: [],
+        highRiskCount: 0,
+      };
+      groupsMap.set(label, grp);
+    } else if (grp.triggerKind === "load" && kind !== "load") {
+      grp.triggerKind = kind;
+    }
+    grp.routes.push(r);
+    if (
+      Number(r.triage_score || 0) >= 25 ||
+      ["high", "critical"].includes(String(r.review_priority || "").toLowerCase())
+    ) {
+      grp.highRiskCount += 1;
+    }
+  }
+
+  const groups = Array.from(groupsMap.values());
+  for (const grp of groups) {
+    grp.routes.sort(
+      (a, b) =>
+        String(a?.path_template || "").localeCompare(String(b?.path_template || "")) ||
+        String(a?.method || "").localeCompare(String(b?.method || ""))
+    );
+  }
+  groups.sort((a, b) => {
+    const aLoad = a.triggerLabel === "페이지 로드" ? 0 : 1;
+    const bLoad = b.triggerLabel === "페이지 로드" ? 0 : 1;
+    if (aLoad !== bLoad) return aLoad - bLoad;
+    return (
+      b.routes.length - a.routes.length ||
+      a.triggerLabel.localeCompare(b.triggerLabel)
+    );
+  });
+  return groups;
+}
+
+export function buildPageActionTree(routes) {
+  const isHighRiskRoute = (r) =>
+    Number(r?.triage_score || 0) >= 25 ||
+    ["high", "critical"].includes(String(r?.review_priority || "").toLowerCase());
+
+  const sortRoutes = (list) =>
+    list.sort(
+      (a, b) =>
+        String(a?.path_template || "").localeCompare(String(b?.path_template || "")) ||
+        String(a?.method || "").localeCompare(String(b?.method || ""))
+    );
+
+  const parentMap = new Map();
+  for (const r of Array.isArray(routes) ? routes : []) {
+    if (!r || typeof r !== "object") continue;
+    const rawLabel = String(r.trigger_label || "페이지 로드").trim() || "페이지 로드";
+    const parts = rawLabel.split(/\s*>\s*/).map((s) => s.trim()).filter(Boolean);
+    const parentLabel = parts[0] || "페이지 로드";
+    const childLabel = parts.length >= 2 ? parts.slice(1).join(" > ") : "";
+
+    let node = parentMap.get(parentLabel);
+    if (!node) {
+      node = {
+        key: parentLabel,
+        label: parentLabel,
+        directRoutes: [],
+        childMap: new Map(),
+        allRoutes: [],
+        highRiskCount: 0,
+      };
+      parentMap.set(parentLabel, node);
+    }
+    node.allRoutes.push(r);
+    if (isHighRiskRoute(r)) node.highRiskCount += 1;
+
+    if (!childLabel) {
+      node.directRoutes.push(r);
+    } else {
+      const fullLabel = `${parentLabel} > ${childLabel}`;
+      let child = node.childMap.get(fullLabel);
+      if (!child) {
+        child = {
+          key: fullLabel,
+          label: childLabel,
+          fullLabel,
+          parentLabel,
+          routes: [],
+          highRiskCount: 0,
+        };
+        node.childMap.set(fullLabel, child);
+      }
+      child.routes.push(r);
+      if (isHighRiskRoute(r)) child.highRiskCount += 1;
+    }
+  }
+
+  const parents = [];
+  for (const node of parentMap.values()) {
+    sortRoutes(node.directRoutes);
+    sortRoutes(node.allRoutes);
+    const children = Array.from(node.childMap.values());
+    for (const ch of children) sortRoutes(ch.routes);
+    children.sort(
+      (a, b) =>
+        b.routes.length - a.routes.length ||
+        a.label.localeCompare(b.label)
+    );
+    parents.push({
+      key: node.key,
+      label: node.label,
+      directRoutes: node.directRoutes,
+      children,
+      allRoutes: node.allRoutes,
+      routeCount: node.allRoutes.length,
+      highRiskCount: node.highRiskCount,
+    });
+  }
+
+  parents.sort((a, b) => {
+    const aLoad = a.label === "페이지 로드" ? 0 : 1;
+    const bLoad = b.label === "페이지 로드" ? 0 : 1;
+    if (aLoad !== bLoad) return aLoad - bLoad;
+    const aHasChild = a.children.length > 0 ? 0 : 1;
+    const bHasChild = b.children.length > 0 ? 0 : 1;
+    if (aHasChild !== bHasChild) return aHasChild - bHasChild;
+    return (
+      b.routeCount - a.routeCount ||
+      a.label.localeCompare(b.label)
+    );
+  });
+  return parents;
 }
 
 export function buildPageMenuGroups(pages, { hideCommonApis = false } = {}) {
