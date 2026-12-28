@@ -1483,6 +1483,115 @@ body.is-resizing * {
   padding: 4px 8px;
   font-size: 11.5px;
 }
+.pages-tree-card {
+  padding: 8px 10px;
+}
+.pages-tree-node {
+  display: flex;
+  flex-direction: column;
+}
+.pages-tree-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+.pages-tree-head:hover {
+  background: rgba(255, 255, 255, 0.045);
+}
+.pages-tree-head.is-group {
+  font-weight: 700;
+  color: var(--text-strong);
+  background: rgba(255, 255, 255, 0.025);
+  margin-top: 2px;
+}
+.pages-tree-head.is-page {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.pages-tree-head.is-action {
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+.pages-tree-head.is-child {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  color: var(--text);
+}
+.pages-tree-title {
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pages-tree-path {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pages-tree-child-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.pages-tree-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.pages-tree-children {
+  margin-left: 14px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.pages-tree-api-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.pages-tree-api-row:hover {
+  background: rgba(56, 189, 248, 0.07);
+}
+.pages-tree-api-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.pages-tree-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.pages-tree-empty-row {
+  padding: 6px 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+:root[data-theme="light"] .pages-tree-head:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+:root[data-theme="light"] .pages-tree-head.is-group {
+  background: rgba(15, 23, 42, 0.03);
+}
 .page-trigger-chips {
   display: flex;
   align-items: center;

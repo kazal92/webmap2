@@ -19,6 +19,7 @@ export const state = {
   pagesAllSites: false,
   pageHideCommonApis: false,
   pageOnlyWithApis: false,
+  pageViewMode: "split", // "split" | "tree"
   scripts: [],
   scriptFilters: {
     search: "",

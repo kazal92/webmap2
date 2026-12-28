@@ -33,12 +33,18 @@ export function initPages({
   const collapsedGroups = new Set();
   const collapsedTriggers = new Set();
   const collapsedActionParents = new Set();
+  const collapsedTreeNodes = new Set();
   const selectedPageIds = new Set();
   let lastSiteId = "";
   let selectedTriggerLabel = "";
   let organizingTrigger = "";
+  let currentTreeNodeKeys = [];
   let toolbarHost = null;
   let bodyHost = null;
+  let btnSplitView = null;
+  let btnTreeView = null;
+  let btnExpandAll = null;
+  let btnCollapseAll = null;
   let searchInput = null;
   let allSitesChk = null;
   let hideCommonChk = null;
@@ -64,6 +70,52 @@ export function initPages({
 
     toolbarHost = document.createElement("div");
     toolbarHost.className = "ws-toolbar";
+
+    const modeGroup = document.createElement("div");
+    modeGroup.className = "view-seg-group";
+    btnSplitView = document.createElement("button");
+    btnSplitView.type = "button";
+    btnSplitView.className = "view-seg";
+    btnSplitView.textContent = "분할";
+    btnSplitView.title = "왼쪽 화면 목록 · 오른쪽 상세 분할 보기";
+    btnSplitView.addEventListener("click", () => {
+      if ((state.pageViewMode || "split") === "split") return;
+      state.pageViewMode = "split";
+      syncToolbar();
+      renderBodyOnly();
+    });
+    btnTreeView = document.createElement("button");
+    btnTreeView.type = "button";
+    btnTreeView.className = "view-seg";
+    btnTreeView.textContent = "트리";
+    btnTreeView.title = "화면 → 1차 메뉴 → 2차 탭 → API 전체 계층 트리 보기";
+    btnTreeView.addEventListener("click", () => {
+      if (state.pageViewMode === "tree") return;
+      state.pageViewMode = "tree";
+      syncToolbar();
+      renderBodyOnly();
+    });
+    modeGroup.append(btnSplitView, btnTreeView);
+
+    btnExpandAll = document.createElement("button");
+    btnExpandAll.type = "button";
+    btnExpandAll.className = "btn btn-ghost btn-xs";
+    btnExpandAll.textContent = "펼침";
+    btnExpandAll.title = "모든 화면 · 메뉴 · 하위 탭 노드 펼치기";
+    btnExpandAll.addEventListener("click", () => {
+      collapsedTreeNodes.clear();
+      renderBodyOnly();
+    });
+
+    btnCollapseAll = document.createElement("button");
+    btnCollapseAll.type = "button";
+    btnCollapseAll.className = "btn btn-ghost btn-xs";
+    btnCollapseAll.textContent = "접음";
+    btnCollapseAll.title = "모든 화면 · 메뉴 · 하위 탭 노드 접기";
+    btnCollapseAll.addEventListener("click", () => {
+      for (const k of currentTreeNodeKeys) collapsedTreeNodes.add(k);
+      renderBodyOnly();
+    });
 
     searchInput = document.createElement("input");
     searchInput.type = "search";
@@ -140,6 +192,9 @@ export function initPages({
     });
 
     toolbarHost.append(
+      modeGroup,
+      btnExpandAll,
+      btnCollapseAll,
       searchInput,
       allSitesLabel,
       hideCommonLabel,
@@ -157,6 +212,11 @@ export function initPages({
   function syncToolbar() {
     if (!toolbarHost) return;
     toolbarHost.classList.toggle("hidden", !state.siteId);
+    const isTree = state.pageViewMode === "tree";
+    if (btnSplitView) btnSplitView.classList.toggle("active", !isTree);
+    if (btnTreeView) btnTreeView.classList.toggle("active", isTree);
+    if (btnExpandAll) btnExpandAll.classList.toggle("hidden", !isTree);
+    if (btnCollapseAll) btnCollapseAll.classList.toggle("hidden", !isTree);
     if (document.activeElement !== searchInput && searchInput.value !== (state.pageSearch || "")) {
       searchInput.value = state.pageSearch || "";
     }
@@ -410,6 +470,357 @@ export function initPages({
     return entryWrap;
   }
 
+  function renderTreeView(visiblePages, { hideCommon, multiOrigin, isSearching }) {
+    currentTreeNodeKeys = [];
+    const card = document.createElement("div");
+    card.className = "card pages-tree-card";
+
+    const renderApiLeafRow = (r, activePage) => {
+      const row = document.createElement("div");
+      row.className = "pages-tree-api-row";
+
+      const left = document.createElement("div");
+      left.className = "pages-tree-api-main";
+
+      const mB = document.createElement("span");
+      mB.className = `badge m-${r.method}`;
+      mB.textContent = r.method;
+
+      const pTxt = document.createElement("span");
+      pTxt.className = "route-path";
+      pTxt.textContent = r.path_template;
+      pTxt.title = `${r.route_origin}${r.path_template}`;
+      left.append(mB, pTxt);
+
+      if (r.route_origin && (multiOrigin || r.route_origin !== activePage.origin)) {
+        const origB = document.createElement("span");
+        origB.className = "badge src-STRING";
+        origB.textContent = r.route_origin;
+        left.appendChild(origB);
+      }
+
+      if (r.last_status != null) {
+        const stB = document.createElement("span");
+        stB.className = `badge ${r.last_status >= 400 ? "st-4xx" : "st-2xx"}`;
+        stB.textContent = String(r.last_status);
+        left.appendChild(stB);
+      }
+
+      if (r.shared_page_count > 1) {
+        const shB = document.createElement("span");
+        shB.className = "badge src-CALL";
+        shB.textContent = `공통 · ${r.shared_page_count}화면`;
+        left.appendChild(shB);
+      } else if (Number(r.shared_trigger_count || 1) >= 3) {
+        const trB = document.createElement("span");
+        trB.className = "badge src-CALL";
+        trB.textContent = `공통 · ${r.shared_trigger_count}액션`;
+        left.appendChild(trB);
+      }
+
+      for (const tag of r.auto_tags || []) {
+        const tb = document.createElement("span");
+        tb.className = `badge tag-${tag}`;
+        tb.textContent = TRIAGE_TAG_LABELS[tag] || tag;
+        left.appendChild(tb);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "pages-tree-row-actions";
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn btn-ghost btn-xs";
+      openBtn.textContent = "상세";
+      openBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (onOpenRoute) onOpenRoute({ route_id: r.route_id, site_id: r.route_site_id });
+      });
+      actions.appendChild(openBtn);
+
+      if (onDeletePageRoute) {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger-ghost btn-xs";
+        delBtn.textContent = "×";
+        delBtn.title = "이 화면에서 연결된 API 제거";
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          onDeletePageRoute(r.id, r.path_template);
+        });
+        actions.appendChild(delBtn);
+      }
+
+      row.append(left, actions);
+      row.addEventListener("click", () => {
+        if (onOpenRoute) onOpenRoute({ route_id: r.route_id, site_id: r.route_site_id });
+      });
+      return row;
+    };
+
+    const renderPageTreeNode = (pg, leafName, { routeCount, highRiskCount }) => {
+      const stats = computeEffectivePageStats(pg, { hideCommonApis: hideCommon });
+      const actionTree = buildPageActionTree(stats.shownRoutes);
+      const pageKey = `page:${pg.id}`;
+      currentTreeNodeKeys.push(pageKey);
+      const isPageOpen = isSearching || !collapsedTreeNodes.has(pageKey);
+
+      const nodeWrap = document.createElement("div");
+      nodeWrap.className = "pages-tree-node";
+
+      const head = document.createElement("div");
+      head.className = "pages-tree-head is-page";
+
+      const caret = document.createElement("span");
+      caret.className = "tree-caret";
+      caret.textContent = isPageOpen ? "▾" : "▸";
+
+      const selChk = document.createElement("input");
+      selChk.type = "checkbox";
+      selChk.style.flexShrink = "0";
+      selChk.checked = selectedPageIds.has(pg.id);
+      selChk.title = "삭제할 화면 선택";
+      selChk.addEventListener("click", (ev) => ev.stopPropagation());
+      selChk.addEventListener("change", () => {
+        if (selChk.checked) selectedPageIds.add(pg.id);
+        else selectedPageIds.delete(pg.id);
+        syncToolbar();
+      });
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "pages-tree-title";
+      titleEl.textContent = leafName;
+      titleEl.title = pg.display_name || pg.page_path || "/";
+
+      const pathEl = document.createElement("span");
+      pathEl.className = "pages-tree-path";
+      pathEl.textContent = shortPagePath(pg, multiOrigin);
+      pathEl.title = `${pg.origin || ""}${pg.page_path || ""}`;
+
+      const meta = document.createElement("div");
+      meta.className = "pages-tree-meta";
+      if (highRiskCount > 0) {
+        const rb = document.createElement("span");
+        rb.className = "badge sev-high";
+        rb.textContent = `위험 ${highRiskCount}`;
+        meta.appendChild(rb);
+      }
+      const apiB = document.createElement("span");
+      apiB.className = `badge ${routeCount > 0 ? "src-CALL" : "src-STRING"}`;
+      apiB.textContent = `API ${routeCount}`;
+      meta.appendChild(apiB);
+      if (stats.hiddenCommonCount > 0) {
+        const hidB = document.createElement("span");
+        hidB.className = "badge src-STRING";
+        hidB.textContent = `공통 ${stats.hiddenCommonCount} 숨김`;
+        meta.appendChild(hidB);
+      }
+
+      head.append(caret, selChk, titleEl, pathEl, meta);
+      head.addEventListener("click", () => {
+        if (collapsedTreeNodes.has(pageKey)) collapsedTreeNodes.delete(pageKey);
+        else collapsedTreeNodes.add(pageKey);
+        renderBodyOnly();
+      });
+      nodeWrap.appendChild(head);
+
+      if (isPageOpen) {
+        const childrenBox = document.createElement("div");
+        childrenBox.className = "pages-tree-children";
+
+        if (actionTree.length === 0) {
+          const emptyRow = document.createElement("div");
+          emptyRow.className = "pages-tree-empty-row";
+          emptyRow.textContent =
+            stats.hiddenCommonCount > 0
+              ? `공통 API ${stats.hiddenCommonCount}건이 숨겨져 있습니다.`
+              : "기록된 API 호출이 없습니다.";
+          childrenBox.appendChild(emptyRow);
+        } else {
+          for (const act of actionTree) {
+            const actKey = `action:${pg.id}|${act.key}`;
+            currentTreeNodeKeys.push(actKey);
+            const isActOpen = isSearching || !collapsedTreeNodes.has(actKey);
+
+            const actWrap = document.createElement("div");
+            actWrap.className = "pages-tree-node";
+
+            const actHead = document.createElement("div");
+            actHead.className = "pages-tree-head is-action";
+
+            const actCaret = document.createElement("span");
+            actCaret.className = "tree-caret";
+            actCaret.textContent = isActOpen ? "▾" : "▸";
+
+            const actTitle = document.createElement("span");
+            actTitle.className = "trigger-badge";
+            actTitle.textContent = act.label;
+
+            const actMeta = document.createElement("div");
+            actMeta.className = "pages-tree-meta";
+            if (act.highRiskCount > 0) {
+              const rb = document.createElement("span");
+              rb.className = "badge sev-high";
+              rb.textContent = `위험 ${act.highRiskCount}`;
+              actMeta.appendChild(rb);
+            }
+            const cntB = document.createElement("span");
+            cntB.className = "badge src-STRING";
+            cntB.textContent = `${act.routeCount}건`;
+            actMeta.appendChild(cntB);
+
+            actHead.append(actCaret, actTitle, actMeta);
+            actHead.addEventListener("click", () => {
+              if (collapsedTreeNodes.has(actKey)) collapsedTreeNodes.delete(actKey);
+              else collapsedTreeNodes.add(actKey);
+              renderBodyOnly();
+            });
+            actWrap.appendChild(actHead);
+
+            if (isActOpen) {
+              const actBody = document.createElement("div");
+              actBody.className = "pages-tree-children";
+
+              for (const r of act.directRoutes) {
+                actBody.appendChild(renderApiLeafRow(r, pg));
+              }
+
+              for (const ch of act.children) {
+                const chKey = `child:${pg.id}|${ch.fullLabel}`;
+                currentTreeNodeKeys.push(chKey);
+                const isChOpen = isSearching || !collapsedTreeNodes.has(chKey);
+
+                const chWrap = document.createElement("div");
+                chWrap.className = "pages-tree-node";
+
+                const chHead = document.createElement("div");
+                chHead.className = "pages-tree-head is-child";
+
+                const chCaret = document.createElement("span");
+                chCaret.className = "tree-caret";
+                chCaret.textContent = isChOpen ? "▾" : "▸";
+
+                const chTitle = document.createElement("span");
+                chTitle.className = "pages-tree-child-label";
+                chTitle.textContent = ch.label;
+                chTitle.title = ch.fullLabel;
+
+                const chMeta = document.createElement("div");
+                chMeta.className = "pages-tree-meta";
+                if (ch.highRiskCount > 0) {
+                  const crb = document.createElement("span");
+                  crb.className = "badge sev-high";
+                  crb.textContent = `위험 ${ch.highRiskCount}`;
+                  chMeta.appendChild(crb);
+                }
+                const cCnt = document.createElement("span");
+                cCnt.className = "badge src-STRING";
+                cCnt.textContent = `${ch.routes.length}건`;
+                chMeta.appendChild(cCnt);
+
+                chHead.append(chCaret, chTitle, chMeta);
+                chHead.addEventListener("click", () => {
+                  if (collapsedTreeNodes.has(chKey)) collapsedTreeNodes.delete(chKey);
+                  else collapsedTreeNodes.add(chKey);
+                  renderBodyOnly();
+                });
+                chWrap.appendChild(chHead);
+
+                if (isChOpen) {
+                  const chBody = document.createElement("div");
+                  chBody.className = "pages-tree-children";
+                  for (const r of ch.routes) {
+                    chBody.appendChild(renderApiLeafRow(r, pg));
+                  }
+                  chWrap.appendChild(chBody);
+                }
+
+                actBody.appendChild(chWrap);
+              }
+
+              actWrap.appendChild(actBody);
+            }
+
+            childrenBox.appendChild(actWrap);
+          }
+        }
+
+        nodeWrap.appendChild(childrenBox);
+      }
+
+      return nodeWrap;
+    };
+
+    const { standalone, groups } = buildPageMenuGroups(visiblePages, { hideCommonApis: hideCommon });
+    for (const item of standalone) {
+      card.appendChild(
+        renderPageTreeNode(item.page, item.leafName, {
+          routeCount: item.effectiveRouteCount,
+          highRiskCount: item.effectiveHighRiskCount,
+        })
+      );
+    }
+
+    for (const g of groups) {
+      const grpKey = `group:${g.name}`;
+      currentTreeNodeKeys.push(grpKey);
+      const isGrpOpen = isSearching || !collapsedTreeNodes.has(grpKey);
+
+      const grpWrap = document.createElement("div");
+      grpWrap.className = "pages-tree-node";
+
+      const grpHead = document.createElement("div");
+      grpHead.className = "pages-tree-head is-group";
+
+      const caret = document.createElement("span");
+      caret.className = "tree-caret";
+      caret.textContent = isGrpOpen ? "▾" : "▸";
+
+      const gName = document.createElement("span");
+      gName.className = "pages-tree-title";
+      gName.textContent = g.name;
+
+      const gMeta = document.createElement("div");
+      gMeta.className = "pages-tree-meta";
+      const cntB = document.createElement("span");
+      cntB.className = "badge src-STRING";
+      cntB.textContent = `${g.pageCount}화면`;
+      gMeta.appendChild(cntB);
+      if (g.totalApis > 0) {
+        const apiSumB = document.createElement("span");
+        apiSumB.className = "badge src-CALL";
+        apiSumB.textContent = `API ${g.totalApis}`;
+        gMeta.appendChild(apiSumB);
+      }
+
+      grpHead.append(caret, gName, gMeta);
+      grpHead.addEventListener("click", () => {
+        if (collapsedTreeNodes.has(grpKey)) collapsedTreeNodes.delete(grpKey);
+        else collapsedTreeNodes.add(grpKey);
+        renderBodyOnly();
+      });
+      grpWrap.appendChild(grpHead);
+
+      if (isGrpOpen) {
+        const grpBody = document.createElement("div");
+        grpBody.className = "pages-tree-children";
+        for (const item of g.items) {
+          grpBody.appendChild(
+            renderPageTreeNode(item.page, item.leafName, {
+              routeCount: item.effectiveRouteCount,
+              highRiskCount: item.effectiveHighRiskCount,
+            })
+          );
+        }
+        grpWrap.appendChild(grpBody);
+      }
+
+      card.appendChild(grpWrap);
+    }
+
+    return card;
+  }
+
   function renderBodyOnly() {
     if (!bodyHost) return;
     const prevListScroll = bodyHost.querySelector(".page-list-card")?.scrollTop ?? 0;
@@ -466,13 +877,27 @@ export function initPages({
       state.selectedPageId = visiblePages[0].id;
     }
 
+    const multiOrigin = new Set(visiblePages.map((p) => p.origin || "")).size > 1;
+    if (state.pageViewMode === "tree") {
+      bodyHost.appendChild(
+        renderTreeView(visiblePages, {
+          hideCommon,
+          multiOrigin,
+          isSearching: Boolean(q),
+        })
+      );
+      if (rightPane && state.activeTab === "pages") {
+        rightPane.scrollTop = prevRightScroll;
+      }
+      return;
+    }
+
     const layout = document.createElement("div");
     layout.className = "pages-layout";
 
     // Left: Grouped Screen/Menu List
     const listCard = document.createElement("div");
     listCard.className = "page-list-card";
-    const multiOrigin = new Set(visiblePages.map((p) => p.origin || "")).size > 1;
     const { standalone, groups } = buildPageMenuGroups(visiblePages, { hideCommonApis: hideCommon });
 
     const expandSubAll = visiblePages.length <= 2;
@@ -1131,6 +1556,7 @@ export function initPages({
       selectedPageIds.clear();
       collapsedTriggers.clear();
       collapsedActionParents.clear();
+      collapsedTreeNodes.clear();
       selectedTriggerLabel = "";
       organizingTrigger = "";
       editingPageId = "";
