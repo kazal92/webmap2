@@ -31,8 +31,54 @@ _IGNORED_EMAIL_DOMAINS = frozenset(
 _ASSET_EMAIL_TLDS = frozenset({"png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "css", "js", "map", "woff", "woff2"})
 
 
+_SPACY_EN_MODELS = ("en_core_web_lg", "en_core_web_md", "en_core_web_sm")
+_PRESIDIO_ANALYZER_CACHE: Any = None
+_PRESIDIO_INIT_FAILED = False
+
+
+def _find_installed_spacy_en_model() -> str | None:
+    """Return the first locally installed spaCy English model without triggering downloads."""
+    for model_name in _SPACY_EN_MODELS:
+        try:
+            if importlib.util.find_spec(model_name) is not None:
+                return model_name
+        except (ValueError, ModuleNotFoundError):
+            continue
+    return None
+
+
 def presidio_available() -> bool:
-    return importlib.util.find_spec("presidio_analyzer") is not None
+    if importlib.util.find_spec("presidio_analyzer") is None:
+        return False
+    return _find_installed_spacy_en_model() is not None
+
+
+def _get_presidio_analyzer() -> Any:
+    """Lazily initialize and cache Presidio AnalyzerEngine using a locally installed spaCy model."""
+    global _PRESIDIO_ANALYZER_CACHE, _PRESIDIO_INIT_FAILED
+    if _PRESIDIO_ANALYZER_CACHE is not None:
+        return _PRESIDIO_ANALYZER_CACHE
+    if _PRESIDIO_INIT_FAILED:
+        return None
+    model_name = _find_installed_spacy_en_model()
+    if not model_name:
+        _PRESIDIO_INIT_FAILED = True
+        return None
+    try:
+        from presidio_analyzer import AnalyzerEngine  # type: ignore
+        from presidio_analyzer.nlp_engine import NlpEngineProvider  # type: ignore
+
+        nlp_engine = NlpEngineProvider(
+            nlp_configuration={
+                "nlp_engine_name": "spacy",
+                "models": [{"lang_code": "en", "model_name": model_name}],
+            }
+        ).create_engine()
+        _PRESIDIO_ANALYZER_CACHE = AnalyzerEngine(nlp_engine=nlp_engine, supported_languages=["en"])
+        return _PRESIDIO_ANALYZER_CACHE
+    except (Exception, SystemExit):
+        _PRESIDIO_INIT_FAILED = True
+        return None
 
 
 def _is_valid_kr_rrn(front: str, back: str) -> bool:
@@ -248,39 +294,38 @@ def scan_pii(text: str, *, use_presidio: bool = True) -> dict[str, Any]:
 
     if use_presidio and presidio_available():
         try:
-            from presidio_analyzer import AnalyzerEngine  # type: ignore
-
-            analyzer = AnalyzerEngine()
-            sample = text[:200_000]
-            results = analyzer.analyze(
-                text=sample,
-                entities=["EMAIL_ADDRESS", "CREDIT_CARD", "PHONE_NUMBER"],
-                language="en",
-            )
-            engine = "presidio+builtin"
-            existing_offsets = {(f["start_offset"], f["end_offset"]) for f in findings}
-            for res in results[:50]:
-                if (res.start, res.end) in existing_offsets:
-                    continue
-                val = sample[res.start : res.end]
-                line, col, snippet = _line_and_snippet(sample, res.start, res.end)
-                masked = _mask_middle(val)
-                findings.append(
-                    {
-                        "category": "pii",
-                        "rule_id": f"presidio_{res.entity_type.lower()}",
-                        "severity": "medium" if res.score >= 0.7 else "low",
-                        "title": f"Presidio PII 탐지: {res.entity_type}",
-                        "detail": f"신뢰도 {res.score:.2f}",
-                        "line": line,
-                        "col": col,
-                        "start_offset": res.start,
-                        "end_offset": res.end,
-                        "snippet": snippet.replace(val, masked),
-                        "masked_value": masked,
-                    }
+            analyzer = _get_presidio_analyzer()
+            if analyzer is not None:
+                sample = text[:200_000]
+                results = analyzer.analyze(
+                    text=sample,
+                    entities=["EMAIL_ADDRESS", "CREDIT_CARD", "PHONE_NUMBER"],
+                    language="en",
                 )
-        except Exception:
+                engine = "presidio+builtin"
+                existing_offsets = {(f["start_offset"], f["end_offset"]) for f in findings}
+                for res in results[:50]:
+                    if (res.start, res.end) in existing_offsets:
+                        continue
+                    val = sample[res.start : res.end]
+                    line, col, snippet = _line_and_snippet(sample, res.start, res.end)
+                    masked = _mask_middle(val)
+                    findings.append(
+                        {
+                            "category": "pii",
+                            "rule_id": f"presidio_{res.entity_type.lower()}",
+                            "severity": "medium" if res.score >= 0.7 else "low",
+                            "title": f"Presidio PII 탐지: {res.entity_type}",
+                            "detail": f"신뢰도 {res.score:.2f}",
+                            "line": line,
+                            "col": col,
+                            "start_offset": res.start,
+                            "end_offset": res.end,
+                            "snippet": snippet.replace(val, masked),
+                            "masked_value": masked,
+                        }
+                    )
+        except (Exception, SystemExit):
             engine = "builtin"
 
     return {"engine": engine, "findings": findings}

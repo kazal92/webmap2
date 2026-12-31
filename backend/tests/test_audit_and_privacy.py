@@ -735,3 +735,28 @@ def test_audit_targets_coverage_and_single_target_audit(client: TestClient) -> N
         json={"target_kind": "invalid", "target_id": "x"},
     )
     assert bad_res.status_code == 400
+
+
+def test_presidio_missing_spacy_model_and_system_exit_fallback(monkeypatch) -> None:
+    """Presidio without a locally installed spaCy model or raising SystemExit must fall back to builtin cleanly."""
+    from backend.app.analyzers import http_privacy
+
+    # 1. presidio_analyzer installed, but no spaCy en_core_web_* model installed -> presidio_available() is False
+    monkeypatch.setattr(
+        http_privacy.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "presidio_analyzer" else None,
+    )
+    assert http_privacy.presidio_available() is False
+
+    # 2. Even if presidio_available() returns True and _get_presidio_analyzer raises SystemExit(1)
+    #    (like spacy.cli.download under PEP 668 externally-managed-environment), scan_pii must not crash.
+    monkeypatch.setattr(http_privacy, "presidio_available", lambda: True)
+
+    def _boom():
+        raise SystemExit(1)
+
+    monkeypatch.setattr(http_privacy, "_get_presidio_analyzer", _boom)
+    res = http_privacy.scan_pii("contact admin@corp.co.kr for details")
+    assert res["engine"] == "builtin"
+    assert any(f["rule_id"] == "pii_email" for f in res["findings"])
